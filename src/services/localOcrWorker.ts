@@ -25,7 +25,7 @@ import {
 } from '../utils/highFreqCapture.ts';
 
 const TESSERACT_CDN_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js@7.0.0/dist/tesseract.esm.min.js';
-const OCR_WORKER_POOL_SIZE = 2;
+const OCR_WORKER_POOL_SIZE = 1;
 
 const OEM = {
   LSTM_ONLY: 1,
@@ -75,8 +75,8 @@ interface CachedEntry<T> {
   value: T;
 }
 
-const FRAME_CACHE_TTL_MS = 1500;
-const FRAME_CACHE_MAX_KEYS = 32;
+const FRAME_CACHE_TTL_MS = 8000;
+const FRAME_CACHE_MAX_KEYS = 48;
 
 function roiCacheKey(prefix: string, roi: SensorRoiRect, extra = ''): string {
   return `${prefix}|${roi.x.toFixed(3)}:${roi.y.toFixed(3)}:${roi.w.toFixed(3)}:${roi.h.toFixed(3)}|${extra}`;
@@ -351,7 +351,7 @@ export class LocalOcrWorker {
     const stats = computeLumaStats(rData);
     const pillSide = detectPillSide(rData);
 
-    if (stats.pmax < 112 && stats.mean < 80) {
+    if (pillSide === null && stats.pmax < 105 && stats.mean < 75) {
       const zeroRes: QtdOcrReading = { state: 'ZERADO', qty: 0, raw: '-', diffRatio: 1, pillSide };
       this.setCached(cacheKey, frameSig, zeroRes);
       return zeroRes;
@@ -524,7 +524,7 @@ export class LocalOcrWorker {
   /**
    * Pre-warms parallel Tesseract Web Workers while the trader is flat (2 max to avoid CPU/RAM contention with Profit Pro).
    */
-  async warmupPool(desiredSize = 2): Promise<void> {
+  async warmupPool(desiredSize = 1): Promise<void> {
     try {
       await this.ensureReady();
       const target = Math.max(1, Math.min(OCR_WORKER_POOL_SIZE, Math.floor(desiredSize)));
@@ -646,7 +646,7 @@ export class LocalOcrWorker {
     const stats = computeLumaStats(rData);
     const pillSide = detectPillSide(rData);
 
-    if (stats.pmax < 112 && stats.mean < 80) {
+    if (pillSide === null && stats.pmax < 105 && stats.mean < 75) {
       const zeroRes: QtdOcrReading = { state: 'ZERADO', qty: 0, raw: '-', diffRatio: occ.ratioFull, pillSide };
       this.setCached(cacheKey, frameSig, zeroRes);
       return zeroRes;

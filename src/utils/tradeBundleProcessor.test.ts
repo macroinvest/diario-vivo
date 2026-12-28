@@ -4,6 +4,7 @@ import {
   computeRobustMedian,
   filterPlausibleQtdSamples,
   reconstructTradeFromBundle,
+  selectBundleDecodeIndices,
 } from './tradeBundleProcessor.ts';
 
 const WDO_WORKSPACE = {
@@ -185,5 +186,57 @@ describe('tradeBundleProcessor (Lossless Capture-Only -> Offline High-Precision 
     });
     assert.ok(resMath.draft);
     assert.equal(resMath.draft.corretora?.lado, 'VENDA');
+  });
+
+  it('caps and deduplicates keyframes via selectBundleDecodeIndices while preserving first 3 and last 3 frames', () => {
+    const frames = Array.from({ length: 40 }, (_, i) => ({
+      tsMs: 1000 + i * 20,
+      hash: i % 2 === 0 ? `h-${i}` : `h-${i - 1}`, // every 2nd frame duplicates previous hash
+    }));
+    const selected = selectBundleDecodeIndices(frames, 10);
+    assert.ok(selected.length <= 10);
+    assert.equal(selected[0], 0);
+    assert.ok(selected.includes(2));
+    assert.ok(selected.includes(38)); // last unique frame preserved
+  });
+
+  it('reconstructs a WIN Replay trade even when the workspace active asset defaults to WDO', () => {
+    const t0 = 1_700_000_060_000;
+    const multiWorkspace = {
+      ativos: [
+        ...WDO_WORKSPACE.ativos,
+        { ticker: 'WIN', nome: 'Mini Índice', tick: 5, valor_ponto: 0.2, custo_contrato: 0 },
+      ],
+    };
+    const res = reconstructTradeFromBundle({
+      bundleId: 5,
+      side: 'COMPRA',
+      startedMs: t0,
+      closedMs: t0 + 8000,
+      ativo: 'WDOFUT',
+      ativoBase: 'WDO',
+      rdBeforeValues: [0, 0],
+      rdAfterValues: [100, 100],
+      qtdSamples: [{ tsMs: t0, qty: 5, side: 'COMPRA' }],
+      medioSamples: [{ tsMs: t0, value: 129000 }],
+      ultimoSamples: [
+        { tsMs: t0 + 1000, value: 128950 }, // -50 pts MEN
+        { tsMs: t0 + 5000, value: 129150 }, // +150 pts MEP
+        { tsMs: t0 + 7500, value: 129100 }, // +100 pts exit
+      ],
+      resAbertoSamples: [
+        { tsMs: t0 + 1000, value: -50 },
+        { tsMs: t0 + 5000, value: 150 },
+        { tsMs: t0 + 7500, value: 100 },
+      ],
+      workspace: multiWorkspace,
+      mode: 'TREINO',
+      activeOpKey: null,
+    });
+    assert.ok(res.draft);
+    assert.equal(res.draft.corretora?.ativo, 'WINFUT');
+    assert.equal(res.draft.corretora?.preco_entrada, 129000);
+    assert.equal(res.draft.corretora?.res_pontos, 100);
+    assert.equal(res.draft.corretora?.res_bruto, 100);
   });
 });

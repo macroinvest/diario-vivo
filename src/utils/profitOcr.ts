@@ -43,25 +43,28 @@ export function normPosRaw(raw: string): string {
  * Detects trade side from Profit Pro's colored position pill (green/olive/blue = COMPRA, red/pink = VENDA).
  */
 export function detectPillSide(buf: RgbaBuffer): 'COMPRA' | 'VENDA' | null {
-  const { data } = buf;
+  const { data, width, height } = buf;
   let redPx = 0;
   let buyPx = 0;
   for (let i = 0; i < data.length; i += 4) {
     const r = data[i];
     const g = data[i + 1];
     const b = data[i + 2];
-    if (r > 95 && r - g > 28 && r - b > 22) {
+    if (r > 82 && r - g > 22 && r - b > 18) {
       redPx++;
     } else if (
-      (g > 80 && g - r > 12) ||
-      (g > 90 && r > 70 && g - b > 25) ||
-      (b > 110 && b - r > 28)
+      (g > 72 && g - r > 12) ||
+      (g > 85 && r > 65 && g - b > 22) ||
+      (b > 85 && b - r > 22) ||
+      (g > 70 && b > 70 && r < 55)
     ) {
       buyPx++;
     }
   }
-  if (redPx >= 18 && redPx > buyPx * 1.4) return 'VENDA';
-  if (buyPx >= 18 && buyPx > redPx * 1.4) return 'COMPRA';
+  const area = Math.max(1, (width || 1) * (height || 1));
+  const minPx = Math.max(8, Math.min(18, Math.round(area * 0.025)));
+  if (redPx >= minPx && redPx > buyPx * 1.35) return 'VENDA';
+  if (buyPx >= minPx && buyPx > redPx * 1.35) return 'COMPRA';
   return null;
 }
 
@@ -126,12 +129,13 @@ export function detectQtdOpenSignal(
       const r = data[i];
       const g = data[i + 1];
       const b = data[i + 2];
-      if (r > 95 && r - g > 28 && r - b > 22) {
+      if (r > 82 && r - g > 22 && r - b > 18) {
         redPx++;
       } else if (
-        (g > 80 && g - r > 12) ||
-        (g > 90 && r > 70 && g - b > 25) ||
-        (b > 110 && b - r > 28)
+        (g > 72 && g - r > 12) ||
+        (g > 85 && r > 65 && g - b > 22) ||
+        (b > 85 && b - r > 22) ||
+        (g > 70 && b > 70 && r < 55)
       ) {
         buyPx++;
       }
@@ -144,9 +148,11 @@ export function detectQtdOpenSignal(
     }
   }
 
+  const rightArea = Math.max(1, (width - xStart) * height);
+  const minColorPx = Math.max(7, Math.min(14, Math.round(rightArea * 0.02)));
   let colorHint: 'COMPRA' | 'VENDA' | null = null;
-  if (redPx >= 14 && redPx > buyPx * 1.35) colorHint = 'VENDA';
-  else if (buyPx >= 14 && buyPx > redPx * 1.35) colorHint = 'COMPRA';
+  if (redPx >= minColorPx && redPx > buyPx * 1.35) colorHint = 'VENDA';
+  else if (buyPx >= minColorPx && buyPx > redPx * 1.35) colorHint = 'COMPRA';
 
   if (colorHint !== null) {
     return { inPosition: true, colorHint, brightGlyphPx };
@@ -155,7 +161,6 @@ export function detectQtdOpenSignal(
   // Fallback for monochrome/dark-theme pills without strong saturation:
   // bright white/gray digits appearing where flat baseline had none
   const newBright = hasMatchingBaseline ? brightGlyphPx - baseBrightPx : brightGlyphPx;
-  const rightArea = Math.max(1, (width - xStart) * height);
   // Guard against white window occlusion (bright ratio >= 30% of the right slice is a white window, not digits)
   const brightRatio = brightGlyphPx / rightArea;
   const hasNeutralDigits = newBright >= 10 && brightRatio < 0.28;
@@ -334,12 +339,17 @@ export function shouldRejectUnconfirmedOcrOpen(params: {
   hasResAbertoRoi: boolean;
   precoMedio: number | null;
   resAberto: number | null;
+  hasExplicitQtdSide?: boolean;
+  pillSide?: 'COMPRA' | 'VENDA' | null;
 }): boolean {
-  const { hasMedioRoi, hasResAbertoRoi, precoMedio, resAberto } = params;
+  const { hasMedioRoi, hasResAbertoRoi, precoMedio, resAberto, hasExplicitQtdSide, pillSide } = params;
   const hasValidMedio = precoMedio != null && Number.isFinite(precoMedio) && precoMedio > 0;
   const hasNonZeroRa = resAberto != null && Number.isFinite(resAberto) && Math.abs(resAberto) >= 0.05;
+  // In Replay/Simulator right on the entry tick, Res. Aberto can legitimately be R$ 0,00:
+  // if Qtd explicitly read C/V AND colored pill is present AND Res. Aberto rendered a number (not occluded), confirm open!
+  const hasExplicitPillWithRa = Boolean(hasExplicitQtdSide && pillSide != null && resAberto != null && Number.isFinite(resAberto));
   if (hasMedioRoi) {
-    return !hasValidMedio && !hasNonZeroRa;
+    return !hasValidMedio && !hasNonZeroRa && !hasExplicitPillWithRa;
   }
   if (hasResAbertoRoi) {
     return resAberto == null;
@@ -498,6 +508,31 @@ export function isPlausiblePrice(val: number | null | undefined, ativoBase = 'WD
     if (Math.abs(val - refPx) > Math.max(120, refPx * 0.04)) return false;
   }
   return true;
+}
+
+/**
+ * Resolves the effective asset ticker for an observed price when the user switches Profit Replay
+ * between B3 instruments (e.g. WIN @ 129.000 while workspace default was WDO) without updating the selector.
+ */
+export function resolveMatchedAssetForPrice(
+  val: number | null | undefined,
+  preferredAsset: string,
+  extraTickers: string[] = []
+): string | null {
+  if (val == null || !Number.isFinite(val) || val <= 0) return null;
+  const pref = (preferredAsset || 'WDO').toUpperCase().trim();
+  if (isPlausiblePrice(val, pref)) return pref;
+
+  for (const cand of extraTickers) {
+    const up = (cand || '').toUpperCase().trim();
+    if (!up || up === pref) continue;
+    if ((up === 'WDO' || up === 'DOL' || up === 'WIN' || up === 'IND') && isPlausiblePrice(val, up)) {
+      return up;
+    }
+  }
+  if (isPlausiblePrice(val, 'WIN')) return 'WIN';
+  if (isPlausiblePrice(val, 'WDO')) return 'WDO';
+  return null;
 }
 
 export function parsePriceOcr(raw: string): number | null {

@@ -73,8 +73,10 @@ import {
   computeRgbaSimilarityMae,
   detectQtdOpenSignal,
   extractVideoRoiImageData,
+  isBoletaRowOccludedBuffer,
   isLikelyWhiteOccludedFrame,
   isPlausiblePrice,
+  resolveMatchedAssetForPrice,
   shouldRejectUnconfirmedOcrOpen,
   type OcrFrameSource,
   type RgbaBuffer,
@@ -196,6 +198,7 @@ import {
 } from '../utils/highFreqCapture.ts';
 import {
   reconstructTradeFromBundle,
+  selectBundleDecodeIndices,
   type DecodedNumericPoint,
   type DecodedQtdPoint,
 } from '../utils/tradeBundleProcessor.ts';
@@ -2852,7 +2855,11 @@ export function AoVivoView({
       const opKey = activeOpKeyRef.current;
       const activeOp = opKey ? ws.operacionais?.[opKey] ?? null : null;
       const cur = trackedRef.current;
-      const activeAsset = ocrAssetRef.current || ws.ativos?.[0]?.ticker || 'WDO';
+      let activeAsset =
+        (cur.inPosition && cur.ativoBase ? cur.ativoBase : null) ||
+        ocrAssetRef.current ||
+        ws.ativos?.[0]?.ticker ||
+        'WDO';
       const nowMs = Date.now();
       const iso = nowIso();
 
@@ -2921,9 +2928,16 @@ export function AoVivoView({
       } else {
         // Ultra-light idle pre-check (<0.2ms, 0% OCR CPU when clearly flat and baseline already learned)
         const flatCap = qtdBaselineRef.current ? extractVideoRoiImageData(qtdSource, qtdTarget.roi) : null;
-        const flatSig = flatCap ? detectQtdOpenSignal(flatCap.imageData, qtdBaselineRef.current) : null;
-        if (flatSig && !flatSig.inPosition && flatRdHistRef.current.length > 0) {
-          qtdRes = { state: 'ZERADO', qty: 0, raw: '-', diffRatio: 0, pillSide: null };
+        const flatOcc =
+          flatCap && qtdBaselineRef.current
+            ? isBoletaRowOccludedBuffer(flatCap.imageData, qtdBaselineRef.current)
+            : null;
+        const flatSig =
+          flatCap && !(flatOcc && flatOcc.occluded)
+            ? detectQtdOpenSignal(flatCap.imageData, qtdBaselineRef.current)
+            : null;
+        if (flatSig && !flatSig.inPosition && !(flatOcc && flatOcc.occluded)) {
+          qtdRes = { state: 'ZERADO', qty: 0, raw: '-', diffRatio: flatOcc?.ratioFull ?? 0, pillSide: null };
         } else {
           // Flat -> opening: allow color+digit fallback (crucial for tight dark-green/red Profit pills)
           qtdRes = await worker.readQtd(qtdSource, qtdTarget.roi, qtdBaselineRef.current, true);
@@ -3026,12 +3040,29 @@ export function AoVivoView({
         }
 
         raRes = raOut;
-        if (medOut.value != null && isPlausiblePrice(medOut.value, activeAsset, cur.precoEntrada)) {
-          precoMedio = medOut.value;
+        if (medOut.value != null) {
+          const matchedAsset =
+            !cur.inPosition && !isPlausiblePrice(medOut.value, activeAsset, cur.precoEntrada)
+              ? resolveMatchedAssetForPrice(
+                  medOut.value,
+                  activeAsset,
+                  (ws.ativos ?? []).map((a) => a.ticker)
+                )
+              : null;
+          if (matchedAsset) {
+            activeAsset = matchedAsset;
+            precoMedio = medOut.value;
+          } else if (isPlausiblePrice(medOut.value, activeAsset, cur.precoEntrada)) {
+            precoMedio = medOut.value;
+          }
         }
 
         // Cross-ROI guard: when flat, reject phantom Qtd reads (e.g. browser window grazing Qtd)
-        // unless sibling boleta ROIs corroborate a real open position (valid Médio or non-zero Res. Aberto).
+        // unless sibling boleta ROIs corroborate a real open position (valid Médio, non-zero RA, or explicit pill + readable RA).
+        const hasExplicitQtdSide =
+          (qtdRes.state === 'COMPRA' || qtdRes.state === 'VENDA') &&
+          Boolean(qtdRes.raw) &&
+          !qtdRes.raw.endsWith('*');
         if (
           !cur.inPosition &&
           shouldRejectUnconfirmedOcrOpen({
@@ -3039,6 +3070,8 @@ export function AoVivoView({
             hasResAbertoRoi: Boolean(raTarget && raSource),
             precoMedio,
             resAberto: raRes.value,
+            hasExplicitQtdSide,
+            pillSide: qtdRes.pillSide,
           })
         ) {
           if (medOut.value == null && raOut.value == null) {
@@ -3266,15 +3299,15 @@ export function AoVivoView({
           }
         }
       } else {
-        // Flat state: keep rolling Res. do Dia baseline every 1.6s
+        // Flat state: keep rolling Res. do Dia baseline every 2.8s (avoid hammering OCR every 450ms when flat or blank)
         const shouldReadRdFlat =
           qtdRes.state === 'ZERADO' &&
           rdTarget &&
           rdSource &&
-          (flatRdHistRef.current.length === 0 || nowMs - lastRdReadMsRef.current >= 1600);
+          nowMs - lastRdReadMsRef.current >= 2800;
         if (shouldReadRdFlat && rdTarget && rdSource) {
-          const rdFlat = await worker.readMoney(rdSource, rdTarget.roi);
           lastRdReadMsRef.current = nowMs;
+          const rdFlat = await worker.readMoney(rdSource, rdTarget.roi);
           if (rdFlat.value != null) {
             setLiveResDia(rdFlat.value);
             flatRdHistRef.current = [...flatRdHistRef.current.slice(-29), { ms: nowMs, value: rdFlat.value }];
@@ -3596,7 +3629,7 @@ export function AoVivoView({
         await readLocalOcrOnce();
       }
       if (!cancelled && !bundleModeActiveRef.current) {
-        const nextDelay = trackedRef.current.inPosition ? 280 : 450;
+        const nextDelay = trackedRef.current.inPosition ? 380 : 550;
         timerId = window.setTimeout(() => void tick(), nextDelay);
       }
     };
@@ -3729,12 +3762,11 @@ export function AoVivoView({
     const lastSampleMsByKind: Record<HighFreqRoiKind, number> = { ultimo: 0, res_aberto: 0 };
 
     const sampleKindFromVideo = (kind: HighFreqRoiKind) => {
-      // Only sample high-freq ROIs while IN POSITION (~8 Hz throttled), 0 Hz while flat
+      // Lightweight ~4 Hz sampling while IN POSITION, 0 Hz while flat; prioritize sub-ms FastDigitReader
       if (!trackedRef.current.inPosition) return;
       const nowPerf = performance.now();
-      if (nowPerf - lastSampleMsByKind[kind] < 120) return;
+      if (nowPerf - lastSampleMsByKind[kind] < 240) return;
       lastSampleMsByKind[kind] = nowPerf;
-      // Skip duplicate browser work if native Windows Turbo (30 Hz idle / 90 Hz active) is streaming
       if (hfTurboEnabledRef.current && bridgeReachableRef.current && hfActualHzRef.current >= 20) {
         return;
       }
@@ -3766,13 +3798,31 @@ export function AoVivoView({
       const hash = computeRoiChangeHash(buf, kind === 'res_aberto');
       if (hash && hash !== hfLastBrowserHashRef.current[kind]) {
         hfLastBrowserHashRef.current[kind] = hash;
-        // Clone pixel bytes only when changed so the tiny canvas can be reused immediately
-        const cloned: RgbaBuffer = {
-          data: new Uint8ClampedArray(imgData.data),
-          width: sw,
-          height: sh,
-        };
-        ingestHighFreqBuffer(kind, cloned, hash, Date.now(), 'BROWSER_RVFC');
+        const worker = ocrWorkerRef.current;
+        const tsNow = Date.now();
+        if (worker) {
+          const fast = worker.tryFastDecodeBuffer(kind, buf, hash);
+          if (fast) {
+            recordHfDecodedSample({
+              kind,
+              tsMs: tsNow,
+              value: fast.value,
+              source: fast.source,
+              origin: 'BROWSER_RVFC',
+            });
+            return;
+          }
+        }
+        // Only queue async Tesseract warmup when queue is nearly empty so live OCR never stalls
+        if (hfQueueRef.current.length() < 3 && tsNow - hfLastFlatWarmupMsRef.current[kind] >= 750) {
+          hfLastFlatWarmupMsRef.current[kind] = tsNow;
+          const cloned: RgbaBuffer = {
+            data: new Uint8ClampedArray(imgData.data),
+            width: sw,
+            height: sh,
+          };
+          ingestHighFreqBuffer(kind, cloned, hash, tsNow, 'BROWSER_RVFC');
+        }
       }
     };
 
@@ -3886,7 +3936,7 @@ export function AoVivoView({
         !forceNow &&
         sessionActiveRef.current &&
         bundleLastClosedMsRef.current > 0 &&
-        Date.now() - bundleLastClosedMsRef.current < 8000
+        Date.now() - bundleLastClosedMsRef.current < 2500
       ) {
         return;
       }
@@ -3899,6 +3949,7 @@ export function AoVivoView({
           await new Promise((r) => window.setTimeout(r, 400));
         }
       };
+      const yieldUiFrame = () => new Promise<void>((r) => window.setTimeout(r, 4));
 
       try {
         const worker = getOrCreateOcrWorker();
@@ -3921,8 +3972,17 @@ export function AoVivoView({
             'WDO'
           ).trim();
 
+          let ocrOpsSinceYield = 0;
+          const maybeYield = async () => {
+            ocrOpsSinceYield += 1;
+            if (ocrOpsSinceYield >= 6) {
+              ocrOpsSinceYield = 0;
+              await yieldUiFrame();
+            }
+          };
+
           const rdBeforeValues: number[] = [];
-          for (const fr of b.rdBefore) {
+          for (const fr of b.rdBefore.slice(-3)) {
             await waitIfTrading();
             const buf = decodeBase64RgbaBuffer(fr.rgbaB64, fr.width, fr.height);
             if (!buf) continue;
@@ -3930,10 +3990,11 @@ export function AoVivoView({
             if (res.value != null && Number.isFinite(res.value)) {
               rdBeforeValues.push(res.value);
             }
+            await maybeYield();
           }
 
           const rdAfterValues: number[] = [];
-          for (const fr of b.rdAfter) {
+          for (const fr of b.rdAfter.slice(0, 3)) {
             await waitIfTrading();
             const buf = decodeBase64RgbaBuffer(fr.rgbaB64, fr.width, fr.height);
             if (!buf) continue;
@@ -3941,24 +4002,26 @@ export function AoVivoView({
             if (res.value != null && Number.isFinite(res.value)) {
               rdAfterValues.push(res.value);
             }
+            await maybeYield();
           }
 
           const qtdSamples: DecodedQtdPoint[] = [];
-          for (const fr of b.frames.qtd) {
+          for (const idx of selectBundleDecodeIndices(b.frames.qtd, 18)) {
+            const fr = b.frames.qtd[idx];
             await waitIfTrading();
             const buf = decodeBase64RgbaBuffer(fr.rgbaB64, fr.width, fr.height);
             if (!buf) continue;
             const res = await worker.readQtdFromBuffer(buf, true, fr.hash);
             if ((res.state === 'COMPRA' || res.state === 'VENDA') && res.qty != null && res.qty > 0) {
-              // Only count explicit C/V letters (not color-fallback '*') as side votes because
-              // Profit Pro colors profitable SHORT ('2 V') pills green!
               const explicitSide = res.raw && !res.raw.endsWith('*') ? res.state : null;
               qtdSamples.push({ tsMs: fr.tsMs, qty: res.qty, side: explicitSide });
             }
+            await maybeYield();
           }
 
           const medioSamples: DecodedNumericPoint[] = [];
-          for (const fr of b.frames.medio) {
+          for (const idx of selectBundleDecodeIndices(b.frames.medio, 10)) {
+            const fr = b.frames.medio[idx];
             await waitIfTrading();
             const buf = decodeBase64RgbaBuffer(fr.rgbaB64, fr.width, fr.height);
             if (!buf) continue;
@@ -3966,29 +4029,81 @@ export function AoVivoView({
             if (res.value != null && res.value > 0) {
               medioSamples.push({ tsMs: fr.tsMs, value: res.value });
             }
+            await maybeYield();
           }
 
-          const resAbertoSamples: DecodedNumericPoint[] = [];
-          for (const fr of b.frames.res_aberto) {
-            await waitIfTrading();
-            const buf = decodeBase64RgbaBuffer(fr.rgbaB64, fr.width, fr.height);
-            if (!buf) continue;
-            const res = await worker.readMoneyFromBuffer(buf, fr.hash, 'res_aberto');
-            if (res.value != null && Number.isFinite(res.value)) {
-              resAbertoSamples.push({ tsMs: fr.tsMs, value: res.value });
-            }
-          }
+          // Two-phase 90 Hz decoding for Res. Aberto & Ultimo:
+          // Phase 1 (<0.3ms): tryFastDecodeBuffer on all frames
+          // Phase 2: capped keyframe Tesseract pass (<=24 frames, also trains FastDigitReader)
+          // Phase 3 (<0.3ms): re-try FastDigitReader on skipped frames
+          const decodeHighFreqStream = async (
+            frames: typeof b.frames.res_aberto,
+            kind: 'res_aberto' | 'ultimo'
+          ): Promise<DecodedNumericPoint[]> => {
+            const decodedMap = new Map<number, DecodedNumericPoint>();
+            const decodedBufs: Array<RgbaBuffer | null> = new Array(frames.length).fill(null);
+            const unresolved: Array<{ idx: number; hash: string }> = [];
 
-          const ultimoSamples: DecodedNumericPoint[] = [];
-          for (const fr of b.frames.ultimo) {
-            await waitIfTrading();
-            const buf = decodeBase64RgbaBuffer(fr.rgbaB64, fr.width, fr.height);
-            if (!buf) continue;
-            const res = await worker.readPriceFromBuffer(buf, activeAsset, fr.hash, 'ultimo');
-            if (res.value != null && res.value > 0) {
-              ultimoSamples.push({ tsMs: fr.tsMs, value: res.value });
+            for (let i = 0; i < frames.length; i++) {
+              const fr = frames[i];
+              const buf = decodeBase64RgbaBuffer(fr.rgbaB64, fr.width, fr.height);
+              decodedBufs[i] = buf;
+              if (!buf) continue;
+              const fast = worker.tryFastDecodeBuffer(kind, buf, fr.hash);
+              if (fast) {
+                decodedMap.set(i, { tsMs: fr.tsMs, value: fast.value });
+              } else {
+                unresolved.push({ idx: i, hash: fr.hash });
+              }
             }
-          }
+
+            if (unresolved.length > 0) {
+              const keyPositions = selectBundleDecodeIndices(unresolved, 24);
+              const trainedSet = new Set<number>();
+              for (const pos of keyPositions) {
+                const origIdx = unresolved[pos].idx;
+                trainedSet.add(origIdx);
+                const fr = frames[origIdx];
+                const buf = decodedBufs[origIdx];
+                if (!buf) continue;
+                await waitIfTrading();
+                if (kind === 'res_aberto') {
+                  const res = await worker.readMoneyFromBuffer(buf, fr.hash, 'res_aberto');
+                  if (res.value != null && Number.isFinite(res.value)) {
+                    decodedMap.set(origIdx, { tsMs: fr.tsMs, value: res.value });
+                  }
+                } else {
+                  const res = await worker.readPriceFromBuffer(buf, activeAsset, fr.hash, 'ultimo');
+                  if (res.value != null && res.value > 0) {
+                    decodedMap.set(origIdx, { tsMs: fr.tsMs, value: res.value });
+                  }
+                }
+                await maybeYield();
+              }
+
+              // Phase 3: fast pass on any remaining frames now that FastDigitReader learned digits
+              for (const item of unresolved) {
+                if (trainedSet.has(item.idx)) continue;
+                const buf = decodedBufs[item.idx];
+                const fr = frames[item.idx];
+                if (!buf) continue;
+                const fast = worker.tryFastDecodeBuffer(kind, buf, fr.hash);
+                if (fast) {
+                  decodedMap.set(item.idx, { tsMs: fr.tsMs, value: fast.value });
+                }
+              }
+            }
+
+            const out: DecodedNumericPoint[] = [];
+            for (let i = 0; i < frames.length; i++) {
+              const pt = decodedMap.get(i);
+              if (pt) out.push(pt);
+            }
+            return out;
+          };
+
+          const resAbertoSamples = await decodeHighFreqStream(b.frames.res_aberto, 'res_aberto');
+          const ultimoSamples = await decodeHighFreqStream(b.frames.ultimo, 'ultimo');
 
           const curOpKey = activeOpKeyRef.current || null;
           const curOpObj = curOpKey ? workspaceRef.current.operacionais?.[curOpKey] ?? null : null;
@@ -4047,12 +4162,15 @@ export function AoVivoView({
                 enqueueBackgroundAiFicha(created);
               }
             }
+          } else {
+            pushFeed('sistema', `Aviso: pacote #${b.bundleId} sem dados suficientes para criar registro.`);
           }
 
           if (data.remaining === 0) break;
         }
-      } catch {
-        // Ignore transient connector decode errors; remaining bundles stay safely queued on connector
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'erro inesperado';
+        pushFeed('sistema', `Aviso ao processar operação em fila (${msg}).`);
       } finally {
         bundleDrainingRef.current = false;
         setProcessingBundleNow(false);
@@ -4370,12 +4488,12 @@ export function AoVivoView({
                   }
                 }
 
-                // Drain sealed bundles strictly when trader has been flat >= 8 seconds
+                // Drain sealed bundles promptly when trader has been flat >= 2.5 seconds
                 if (
                   st.sealedCount > 0 &&
                   !nowInPos &&
                   !bundleDrainingRef.current &&
-                  Date.now() - bundleLastClosedMsRef.current >= 8000
+                  Date.now() - bundleLastClosedMsRef.current >= 2500
                 ) {
                   void drainSealedBundles(false);
                 }

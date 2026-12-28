@@ -242,15 +242,18 @@ describe('rtdBridge', () => {
     assert.doesNotMatch(py, /flip_candidate_side/);
   });
 
-  it('tracks connector version 1.0.8, tolerates transient localhost failures, and exposes pill diagnostics', () => {
-    assert.equal(CONNECTOR_VERSION, '1.0.8');
+  it('tracks connector version 1.0.9, tolerates transient localhost failures, exposes pill diagnostics, and includes CPU optimizations', () => {
+    assert.equal(CONNECTOR_VERSION, '1.0.9');
     assert.equal(shouldMarkBridgeUnreachable(1), false);
     assert.equal(shouldMarkBridgeUnreachable(2), false);
     assert.equal(shouldMarkBridgeUnreachable(3), true);
 
     const py = buildWindowsRtdBridgeScript(8765);
-    assert.match(py, /CONNECTOR_VERSION = "1\.0\.8"/);
+    assert.match(py, /CONNECTOR_VERSION = "1\.0\.9"/);
     assert.match(py, /def _inspect_pill_metrics\(/);
+    assert.match(py, /def _get_tls_gdi_cache\(/);
+    assert.match(py, /skip_if_hash/);
+    assert.match(py, /backoff_sec/);
     assert.match(py, /lastError/);
     assert.match(py, /lastBuyPx/);
     assert.match(py, /lastRedPx/);

@@ -14,6 +14,7 @@ import {
   parsePriceToken,
   parseQtdText,
   isPlausiblePrice,
+  resolveMatchedAssetForPrice,
   shiftBoletaRois,
   shouldRejectUnconfirmedOcrOpen,
   type RgbaBuffer,
@@ -153,6 +154,30 @@ describe('profitOcr', () => {
       }),
       false
     );
+    // Replay entry at breakeven (Res. Aberto = 0.00, Médio missed 1 frame) WITH explicit C/V + colored pill -> allowed
+    assert.equal(
+      shouldRejectUnconfirmedOcrOpen({
+        hasMedioRoi: true,
+        hasResAbertoRoi: true,
+        precoMedio: null,
+        resAberto: 0,
+        hasExplicitQtdSide: true,
+        pillSide: 'COMPRA',
+      }),
+      false
+    );
+    // Without explicit Qtd C/V + pill confirmation, Res. Aberto = 0 & Médio = null stays rejected
+    assert.equal(
+      shouldRejectUnconfirmedOcrOpen({
+        hasMedioRoi: true,
+        hasResAbertoRoi: true,
+        precoMedio: null,
+        resAberto: 0,
+        hasExplicitQtdSide: false,
+        pillSide: 'COMPRA',
+      }),
+      true
+    );
   });
 
   it('parses PT-BR monetary values and uses red-text fallback when minus is lost', () => {
@@ -173,6 +198,8 @@ describe('profitOcr', () => {
     assert.equal(isPlausiblePrice(68.33, 'WDO'), false);
     assert.equal(isPlausiblePrice(5668.5, 'WDO'), true);
     assert.equal(isPlausiblePrice(168345, 'WIN'), true);
+    assert.equal(resolveMatchedAssetForPrice(129000, 'WDO', ['WDO', 'WIN']), 'WIN');
+    assert.equal(resolveMatchedAssetForPrice(5668.5, 'WDO', ['WDO', 'WIN']), 'WDO');
 
     assert.deepEqual(parseBidAskText('Bid: 5.747,50  Ask: 5.748,00', 'WDO'), {
       bid: 5747.5,

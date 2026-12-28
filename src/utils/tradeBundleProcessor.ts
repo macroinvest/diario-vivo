@@ -6,7 +6,7 @@ import {
   type ScreenSnapshot,
 } from './liveSessionTracker.ts';
 import { filterPlausibleHighFreqMoney, filterPlausibleHighFreqPrices } from './highFreqCapture.ts';
-import { isPlausiblePrice } from './profitOcr.ts';
+import { isPlausiblePrice, resolveMatchedAssetForPrice } from './profitOcr.ts';
 import { getTickSize, getValorPonto, resolveBaseTicker, roundHalfUp } from './tradingMath.ts';
 
 export interface DecodedNumericPoint {
@@ -81,6 +81,49 @@ export function computeRobustMedian(values: number[]): number | null {
   const mid = Math.floor(pool.length / 2);
   const median = pool.length % 2 === 1 ? pool[mid] : (pool[mid - 1] + pool[mid]) / 2;
   return roundHalfUp(median, 2);
+}
+
+/**
+ * Selects unique-hash frame indices capped at `maxCount` while ALWAYS preserving
+ * the first 3 frames (entry), last 3 frames (exit), and evenly spaced interior points.
+ * Prevents 400+ frame Replay bundles from stalling Tesseract WASM for minutes.
+ */
+export function selectBundleDecodeIndices<T extends { hash: string }>(
+  frames: T[],
+  maxCount: number
+): number[] {
+  if (!Array.isArray(frames) || frames.length === 0 || maxCount <= 0) return [];
+  const uniqueIdx: number[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < frames.length; i++) {
+    const h = frames[i]?.hash || String(i);
+    if (seen.has(h)) continue;
+    seen.add(h);
+    uniqueIdx.push(i);
+  }
+  if (uniqueIdx.length <= maxCount) return uniqueIdx;
+
+  const picked = new Set<number>();
+  const n = uniqueIdx.length;
+  for (let k = 0; k < Math.min(3, n); k++) picked.add(uniqueIdx[k]);
+  for (let k = Math.max(0, n - 3); k < n; k++) picked.add(uniqueIdx[k]);
+
+  const remainingSlots = maxCount - picked.size;
+  if (remainingSlots > 0 && n > 6) {
+    const interior = uniqueIdx.slice(3, n - 3);
+    if (interior.length <= remainingSlots) {
+      for (const idx of interior) picked.add(idx);
+    } else {
+      for (let s = 0; s < remainingSlots; s++) {
+        const pos = Math.min(
+          interior.length - 1,
+          Math.floor(((s + 0.5) * interior.length) / remainingSlots)
+        );
+        picked.add(interior[pos]);
+      }
+    }
+  }
+  return Array.from(picked).sort((a, b) => a - b);
 }
 
 /**
@@ -216,7 +259,19 @@ export function reconstructTradeFromBundle(input: DecodedTradeBundleInput): Reco
   } = input;
 
   const safeClosedMs = Math.max(startedMs + 100, closedMs);
-  const ativoBase = (input.ativoBase || resolveBaseTicker(workspace, ativo) || ativo || 'WDO').toUpperCase();
+  let resolvedAtivo = ativo;
+  let ativoBase = (input.ativoBase || resolveBaseTicker(workspace, ativo) || ativo || 'WDO').toUpperCase();
+  const wsTickers = (workspace.ativos ?? []).map((a) => a.ticker);
+  const priceProbe =
+    input.medioSamples.find((s) => Number.isFinite(s.value) && s.value > 0) ??
+    input.ultimoSamples.find((s) => Number.isFinite(s.value) && s.value > 0);
+  if (priceProbe && !isPlausiblePrice(priceProbe.value, ativoBase)) {
+    const matched = resolveMatchedAssetForPrice(priceProbe.value, ativoBase, wsTickers);
+    if (matched && matched !== ativoBase) {
+      ativoBase = matched;
+      resolvedAtivo = `${matched}FUT`;
+    }
+  }
 
   const rdBefore = computeRobustMedian(input.rdBeforeValues);
   const rdAfter = computeRobustMedian(input.rdAfterValues);
@@ -332,7 +387,7 @@ export function reconstructTradeFromBundle(input: DecodedTradeBundleInput): Reco
 
     const snap: ScreenSnapshot = {
       em_posicao: true,
-      ativo,
+      ativo: resolvedAtivo,
       ativo_base: ativoBase,
       lado: side,
       contratos: curQtd,
@@ -369,7 +424,7 @@ export function reconstructTradeFromBundle(input: DecodedTradeBundleInput): Reco
   // Finalize trade at exact closedMs with isolated post-close Res. do Dia
   const closeSnap: ScreenSnapshot = {
     em_posicao: false,
-    ativo,
+    ativo: resolvedAtivo,
     ativo_base: ativoBase,
     lado: null,
     contratos: 0,

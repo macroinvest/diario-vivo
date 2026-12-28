@@ -15,7 +15,7 @@ export const DEFAULT_BUNDLE_POP_URL = 'http://127.0.0.1:8765/bundle-pop';
 export const DEFAULT_BUNDLE_PROBE_URL = 'http://127.0.0.1:8765/bundle-probe';
 export const TURBO_IDLE_HZ = 30;
 export const TURBO_IN_POSITION_HZ = 90;
-export const CONNECTOR_VERSION = '1.0.8';
+export const CONNECTOR_VERSION = '1.0.9';
 
 export function computeTurboTargetHz(inPosition: boolean): number {
   return inPosition ? TURBO_IN_POSITION_HZ : TURBO_IDLE_HZ;
@@ -914,8 +914,37 @@ def _configure_gdi_signatures():
     _gdi_configured = True
 
 
-def capture_rect_rgba(screen_dc, left, top, width, height):
-    """Captures a tiny desktop rectangle (<1ms) via native Win32 GDI BitBlt and returns top-down RGBA bytes."""
+_gdi_tls = threading.local()
+
+
+def _get_tls_gdi_cache(gdi32, screen_dc, w, h):
+    cache = getattr(_gdi_tls, "ctx", None)
+    if cache is None:
+        mem_dc = gdi32.CreateCompatibleDC(screen_dc)
+        if not mem_dc:
+            return None
+        cache = {"mem_dc": mem_dc, "bmp": None, "old_obj": None, "w": 0, "h": 0, "buf": None}
+        _gdi_tls.ctx = cache
+    if cache["bmp"] is None or cache["w"] != w or cache["h"] != h:
+        if cache["old_obj"] is not None:
+            gdi32.SelectObject(cache["mem_dc"], cache["old_obj"])
+            cache["old_obj"] = None
+        if cache["bmp"] is not None:
+            gdi32.DeleteObject(cache["bmp"])
+            cache["bmp"] = None
+        bmp = gdi32.CreateCompatibleBitmap(screen_dc, w, h)
+        if not bmp:
+            return None
+        cache["old_obj"] = gdi32.SelectObject(cache["mem_dc"], bmp)
+        cache["bmp"] = bmp
+        cache["w"] = w
+        cache["h"] = h
+        cache["buf"] = (ctypes.c_ubyte * (w * h * 4))()
+    return cache
+
+
+def capture_rect_rgba(screen_dc, left, top, width, height, skip_if_hash=None):
+    """Captures a tiny desktop rectangle (<0.3ms) via cached Win32 GDI BitBlt and returns top-down RGBA bytes."""
     _configure_gdi_signatures()
     gdi32 = ctypes.windll.gdi32
     SRCCOPY = 0x00CC0020
@@ -924,42 +953,42 @@ def capture_rect_rgba(screen_dc, left, top, width, height):
 
     w = max(8, min(640, int(width)))
     h = max(8, min(160, int(height)))
-    mem_dc = gdi32.CreateCompatibleDC(screen_dc)
-    if not mem_dc:
+    cache = _get_tls_gdi_cache(gdi32, screen_dc, w, h)
+    if cache is None:
         return None
-    bmp = None
-    old_obj = None
-    try:
-        bmp = gdi32.CreateCompatibleBitmap(screen_dc, w, h)
-        if not bmp:
+
+    mem_dc = cache["mem_dc"]
+    bmp = cache["bmp"]
+    buf = cache["buf"]
+    ok = gdi32.BitBlt(mem_dc, 0, 0, w, h, screen_dc, int(left), int(top), SRCCOPY | CAPTUREBLT)
+    if not ok:
+        return None
+
+    bmi = BITMAPINFO()
+    bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+    bmi.bmiHeader.biWidth = w
+    bmi.bmiHeader.biHeight = -h  # top-down DIB
+    bmi.bmiHeader.biPlanes = 1
+    bmi.bmiHeader.biBitCount = 32
+    bmi.bmiHeader.biCompression = 0  # BI_RGB
+    lines = gdi32.GetDIBits(mem_dc, bmp, 0, h, buf, byref(bmi), DIB_RGB_COLORS)
+    if lines <= 0:
+        return None
+
+    raw_bytes = bytes(buf)
+    if skip_if_hash is not None:
+        step = max(4, (len(raw_bytes) // 4 // 192) * 4)
+        sampled = bytes((raw_bytes[i + 2] & 0xF8) for i in range(0, len(raw_bytes), step))
+        digest = hashlib.blake2b(sampled, digest_size=8).hexdigest()
+        if digest == skip_if_hash:
             return None
-        old_obj = gdi32.SelectObject(mem_dc, bmp)
-        ok = gdi32.BitBlt(mem_dc, 0, 0, w, h, screen_dc, int(left), int(top), SRCCOPY | CAPTUREBLT)
-        if not ok:
-            return None
-        bmi = BITMAPINFO()
-        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        bmi.bmiHeader.biWidth = w
-        bmi.bmiHeader.biHeight = -h  # top-down DIB
-        bmi.bmiHeader.biPlanes = 1
-        bmi.bmiHeader.biBitCount = 32
-        bmi.bmiHeader.biCompression = 0  # BI_RGB
-        buf = (ctypes.c_ubyte * (w * h * 4))()
-        lines = gdi32.GetDIBits(mem_dc, bmp, 0, h, buf, byref(bmi), DIB_RGB_COLORS)
-        if lines <= 0:
-            return None
-        rgba = bytearray(buf)
-        b_chan = rgba[0::4]
-        rgba[0::4] = rgba[2::4]
-        rgba[2::4] = b_chan
-        rgba[3::4] = bytes([255]) * (w * h)
-        return bytes(rgba), w, h
-    finally:
-        if old_obj:
-            gdi32.SelectObject(mem_dc, old_obj)
-        if bmp:
-            gdi32.DeleteObject(bmp)
-        gdi32.DeleteDC(mem_dc)
+
+    rgba = bytearray(raw_bytes)
+    b_chan = rgba[0::4]
+    rgba[0::4] = rgba[2::4]
+    rgba[2::4] = b_chan
+    rgba[3::4] = bytes([255]) * (w * h)
+    return bytes(rgba), w, h
 
 
 def compute_fast_roi_digest(rgba_bytes, width, height):
@@ -1094,14 +1123,14 @@ def _inspect_pill_metrics(rgba_bytes, width, height, idle_bright_px=None):
             r = rgba_bytes[i]
             g = rgba_bytes[i + 1]
             b = rgba_bytes[i + 2]
-            if r > 95 and (r - g) > 28 and (r - b) > 22:
+            if r > 82 and (r - g) > 22 and (r - b) > 18:
                 red_px += 1
-            elif (g > 80 and (g - r) > 12) or (g > 90 and r > 70 and (g - b) > 25) or (b > 110 and (b - r) > 28):
+            elif (g > 72 and (g - r) > 12) or (g > 85 and r > 65 and (g - b) > 22) or (b > 85 and (b - r) > 22) or (g > 70 and b > 70 and r < 55):
                 buy_px += 1
             if (r * 3 + g * 6 + b) >= 1450:
                 bright_px += 1
     bright_ratio = bright_px / float(sampled_px) if sampled_px > 0 else 0.0
-    threshold = 7 if step == 8 else 14
+    threshold = max(6, min(14, int(sampled_px * 0.03)))
     if red_px >= threshold and red_px > buy_px * 1.35:
         return "VENDA", buy_px, red_px, bright_px, bright_ratio
     if buy_px >= threshold and buy_px > red_px * 1.35:
@@ -1191,7 +1220,7 @@ def bundle_capture_loop():
     ticks_in_sec = 0
     sec_start = time.perf_counter()
 
-    def _cap_frame(screen_dc, rect, now_ms):
+    def _cap_frame(screen_dc, rect, now_ms, skip_if_hash=None):
         if not rect:
             return None
         cap = capture_rect_rgba(
@@ -1200,6 +1229,7 @@ def bundle_capture_loop():
             rect.get("top", 0),
             rect.get("width", 0),
             rect.get("height", 0),
+            skip_if_hash=skip_if_hash,
         )
         if not cap:
             return None
@@ -1390,8 +1420,9 @@ def bundle_capture_loop():
                                         continue
                                     if len(active_bundle["frames"][kind]) >= 600:
                                         continue
-                                    fr = _cap_frame(screen_dc, rois_copy.get(kind), now_ms)
-                                    if fr and fr["hash"] and active_last_hashes.get(kind) != fr["hash"]:
+                                    prev_h = active_last_hashes.get(kind)
+                                    fr = _cap_frame(screen_dc, rois_copy.get(kind), now_ms, skip_if_hash=prev_h)
+                                    if fr and fr["hash"] and prev_h != fr["hash"]:
                                         active_last_hashes[kind] = fr["hash"]
                                         active_bundle["frames"][kind].append(fr)
 
@@ -1883,6 +1914,7 @@ def call_refresh_data(server):
 def rtd_worker_loop():
     global latest_payload
     comtypes.CoInitialize()
+    backoff_sec = 2.0
     while True:
         server = None
         try:
@@ -1935,6 +1967,7 @@ def rtd_worker_loop():
             if connected_topics == 0:
                 raise RuntimeError(f"Nenhum tópico RTD aceito ({first_connect_err or 'verifique Profit Pro RTD'})")
 
+            backoff_sec = 2.0
             print(f"[RTD] Conectado a RTDTrading.RTDServer ({connected_topics} tópicos ativos).")
             if first_connect_err:
                 print(f"[RTD] Aviso em tópico opcional: {first_connect_err}")
@@ -2025,8 +2058,9 @@ def rtd_worker_loop():
                     "quotes": {},
                     "error": f"Profit RTD indisponível: {exc}",
                 }
-            print(f"[RTD] Aguardando Profit Pro ({exc})... tentando novamente em 2s")
-            time.sleep(2.0)
+            print(f"[RTD] Aguardando Profit Pro ({exc})... tentando novamente em {backoff_sec:.0f}s")
+            time.sleep(backoff_sec)
+            backoff_sec = min(15.0, backoff_sec * 1.5)
         finally:
             if server is not None:
                 try:

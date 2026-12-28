@@ -283,10 +283,15 @@ export function createSingleScreenRecordingStream(
     const canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { alpha: false });
     if (ctx) {
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = profile.isPrimary ? 'medium' : 'low';
+      const sameScale = width === srcW && height === srcH;
+      ctx.imageSmoothingEnabled = !sameScale;
+      if (!sameScale) {
+        ctx.imageSmoothingQuality = profile.isPrimary ? 'medium' : 'low';
+      }
+      ctx.fillStyle = '#0B0F14';
+      ctx.fillRect(0, 0, width, height);
     }
 
     const draw = () => {
@@ -295,8 +300,6 @@ export function createSingleScreenRecordingStream(
       if (!v || v.readyState < 2 || v.videoWidth <= 0) {
         return;
       }
-      ctx.fillStyle = '#0B0F14';
-      ctx.fillRect(0, 0, width, height);
       ctx.drawImage(v, 0, 0, width, height);
       if (hasPrivacy) {
         applyPrivacyMasksToCanvas(ctx, 0, 0, width, height, rois);
