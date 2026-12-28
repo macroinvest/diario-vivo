@@ -7,12 +7,12 @@ export const COMPOSITE_HEIGHT = 900;
 export const PRIMARY_RECORD_MAX_WIDTH = 1920;
 export const PRIMARY_RECORD_MAX_HEIGHT = 1080;
 export const PRIMARY_RECORD_FPS = 16;
-export const PRIMARY_RECORD_BITRATE = 1_800_000;
+export const PRIMARY_RECORD_BITRATE = 1_400_000;
 
 export const AUX_RECORD_MAX_WIDTH = 1920;
 export const AUX_RECORD_MAX_HEIGHT = 1080;
 export const AUX_RECORD_FPS = 8;
-export const AUX_RECORD_BITRATE = 900_000;
+export const AUX_RECORD_BITRATE = 650_000;
 
 export interface ScreenRecordingProfile {
   slot: 1 | 2 | 3 | 4;
@@ -211,9 +211,27 @@ export function captureFrameAsJpeg(
   return canvas.toDataURL('image/jpeg', quality);
 }
 
+export function shouldUseDirectTrackForRecording(params: {
+  hasPrivacy: boolean;
+  trackReady: boolean;
+  srcW: number;
+  srcH: number;
+  maxWidth: number;
+  maxHeight: number;
+  trackFps?: number | null;
+  targetFps: number;
+}): boolean {
+  const { hasPrivacy, trackReady, srcW, srcH, maxWidth, maxHeight, trackFps, targetFps } = params;
+  if (hasPrivacy || !trackReady) return false;
+  if (srcW > maxWidth || srcH > maxHeight) return false;
+  // Only bypass FPS throttling if the OS capture track is confirmed to be within targetFps (+3 headroom).
+  // Otherwise Windows WGC 30-60 FPS tracks would multiply 4-screen Full HD encoder load by 4-7x!
+  return typeof trackFps === 'number' && Number.isFinite(trackFps) && trackFps > 0 && trackFps <= targetFps + 3;
+}
+
 /**
  * Creates a crisp, dedicated MediaStream for a SINGLE monitor at its target
- * resolution and FPS (e.g. 1920x1080 @ 18fps for boleta, 1280x720 @ 5fps for aux).
+ * resolution and FPS (e.g. 1920x1080 @ 16fps for boleta, 1920x1080 @ 8fps for aux).
  * Applies privacy masks strictly when configured for that slot.
  * Attaches mixed mic/system audio ONLY when profile.withAudio is true.
  */
@@ -233,19 +251,26 @@ export function createSingleScreenRecordingStream(
   const { width, height } = computeScaledDimensions(srcW, srcH, profile.maxWidth, profile.maxHeight);
   const resolution = `${width}×${height}`;
 
-  const canUseDirectTrack =
-    !hasPrivacy &&
-    videoTrack &&
-    videoTrack.readyState === 'live' &&
-    srcW <= profile.maxWidth &&
-    srcH <= profile.maxHeight;
+  const canUseDirectTrack = shouldUseDirectTrackForRecording({
+    hasPrivacy,
+    trackReady: Boolean(videoTrack && videoTrack.readyState === 'live'),
+    srcW,
+    srcH,
+    maxWidth: profile.maxWidth,
+    maxHeight: profile.maxHeight,
+    trackFps: typeof settings.frameRate === 'number' ? settings.frameRate : null,
+    targetFps: profile.fps,
+  });
 
   let cleanupCanvas: () => void = () => undefined;
   let videoOutTracks: MediaStreamTrack[] = [];
 
-  if (canUseDirectTrack) {
-    // Cloned raw track keeps native pixel crispness with zero canvas overhead.
+  if (canUseDirectTrack && videoTrack) {
+    // Cloned raw track keeps native pixel crispness with zero canvas overhead when FPS is already <= targetFps.
     const cloned = videoTrack.clone();
+    if (typeof cloned.applyConstraints === 'function') {
+      void cloned.applyConstraints({ frameRate: { ideal: profile.fps, max: profile.fps } }).catch(() => undefined);
+    }
     videoOutTracks = [cloned];
     cleanupCanvas = () => {
       try {

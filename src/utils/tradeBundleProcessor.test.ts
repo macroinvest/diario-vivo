@@ -127,4 +127,63 @@ describe('tradeBundleProcessor (Lossless Capture-Only -> Offline High-Precision 
     assert.equal(res.draft.ficha?.mep, 5.33);
     assert.equal(res.draft.ficha?.men, -1.17);
   });
+
+  it('classifies a profitable SHORT (2 V) inside a Profit green pill as VENDA via Qtd OCR or price-vs-PnL math', () => {
+    const t0 = 1_700_000_040_000;
+    // Case A: pill color hint says COMPRA (green pill in Profit Pro), Qtd OCR reads explicit VENDA ('2 V')
+    const resExplicit = reconstructTradeFromBundle({
+      bundleId: 3,
+      side: 'COMPRA', // green pill hint!
+      startedMs: t0,
+      closedMs: t0 + 18_000,
+      ativo: 'WDOFUT',
+      ativoBase: 'WDO',
+      rdBeforeValues: [0, 0, 0],
+      rdAfterValues: [302.28, 302.28],
+      qtdSamples: [
+        { tsMs: t0, qty: 2, side: 'VENDA' },
+        { tsMs: t0 + 6000, qty: 1, side: 'VENDA' },
+      ],
+      medioSamples: [
+        { tsMs: t0, value: 5051.5 },
+        { tsMs: t0 + 6000, value: 5068.5 },
+      ],
+      ultimoSamples: [
+        { tsMs: t0 + 500, value: 5039.0 },
+        { tsMs: t0 + 6500, value: 5038.5 },
+      ],
+      resAbertoSamples: [
+        { tsMs: t0 + 500, value: 245.46 },
+        { tsMs: t0 + 6500, value: 297.73 },
+      ],
+      workspace: WDO_WORKSPACE,
+      mode: 'GESTAO',
+      activeOpKey: null,
+    });
+    assert.ok(resExplicit.draft);
+    assert.equal(resExplicit.draft.corretora?.lado, 'VENDA');
+    assert.equal(resExplicit.draft.corretora?.qtd, 2);
+
+    // Case B: Qtd OCR missed C/V letter (side: null), pill color hint says COMPRA (green),
+    // but ultimo (5039.0) < medio (5051.5) while resAberto (+245.46) > 0 => mathematically VENDA!
+    const resMath = reconstructTradeFromBundle({
+      bundleId: 4,
+      side: 'COMPRA',
+      startedMs: t0,
+      closedMs: t0 + 12_000,
+      ativo: 'WDOFUT',
+      ativoBase: 'WDO',
+      rdBeforeValues: [0, 0],
+      rdAfterValues: [245, 245],
+      qtdSamples: [{ tsMs: t0, qty: 2, side: null }],
+      medioSamples: [{ tsMs: t0, value: 5051.5 }],
+      ultimoSamples: [{ tsMs: t0 + 500, value: 5039.0 }],
+      resAbertoSamples: [{ tsMs: t0 + 500, value: 245.46 }],
+      workspace: WDO_WORKSPACE,
+      mode: 'GESTAO',
+      activeOpKey: null,
+    });
+    assert.ok(resMath.draft);
+    assert.equal(resMath.draft.corretora?.lado, 'VENDA');
+  });
 });

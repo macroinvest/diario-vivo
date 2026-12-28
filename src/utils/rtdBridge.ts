@@ -12,6 +12,7 @@ export const DEFAULT_HF_FRAMES_URL = 'http://127.0.0.1:8765/hf-frames';
 export const DEFAULT_BUNDLE_CONFIG_URL = 'http://127.0.0.1:8765/bundle-config';
 export const DEFAULT_BUNDLE_STATUS_URL = 'http://127.0.0.1:8765/bundle-status';
 export const DEFAULT_BUNDLE_POP_URL = 'http://127.0.0.1:8765/bundle-pop';
+export const DEFAULT_BUNDLE_PROBE_URL = 'http://127.0.0.1:8765/bundle-probe';
 export const TURBO_IDLE_HZ = 30;
 export const TURBO_IN_POSITION_HZ = 90;
 
@@ -178,6 +179,20 @@ export interface WindowsBundlePopResponse {
   ok: boolean;
   bundle: WindowsSealedBundlePayload | null;
   remaining: number;
+}
+
+export interface WindowsBundleProbeItem {
+  monitorIndex: number;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  rgbaB64: string;
+}
+
+export interface WindowsBundleProbeResponse {
+  ok: boolean;
+  probes: WindowsBundleProbeItem[];
 }
 
 /**
@@ -1028,14 +1043,21 @@ def hf_capture_loop():
                 pass
 
 
-def _detect_pill_side(rgba_bytes, width, height):
-    """Sub-millisecond RGB pill classifier matching profitOcr.detectPillSide (zero OCR CPU)."""
+def _detect_pill_side(rgba_bytes, width, height, idle_bright_px=None):
+    """
+    Sub-millisecond RGB + bright-glyph pill presence detector (<0.15ms, zero OCR CPU).
+    NOTE: In Profit Pro, Qtd pill color reflects P&L (green = in profit, red = drawdown) even on
+    SHORT ('2 V') trades! So any detected color (or neutral bright glyph over a dark idle baseline)
+    reliably signals IN_POSITION, while true COMPRA/VENDA side is decoded offline from Qtd text.
+    """
     if not rgba_bytes or width <= 0 or height <= 0:
         return None
     wide = width >= 115 and width >= height * 4.2
-    x_start = int(width * 0.56) if (wide and width - int(width * 0.56) >= 44) else 0
+    x_start = int(width * 0.56) if (wide and width - int(width * 0.56) >= 40) else 0
     red_px = 0
     buy_px = 0
+    bright_px = 0
+    sampled_px = 0
     row_stride = width * 4
     # Sample every pixel (or stride 2 on very large boxes) for <0.15ms classification
     step = 8 if (width - x_start) * height > 4500 else 4
@@ -1044,6 +1066,7 @@ def _detect_pill_side(rgba_bytes, width, height):
         start = row_off + x_start * 4
         end = row_off + row_stride
         for i in range(start, end, step):
+            sampled_px += 1
             r = rgba_bytes[i]
             g = rgba_bytes[i + 1]
             b = rgba_bytes[i + 2]
@@ -1051,12 +1074,38 @@ def _detect_pill_side(rgba_bytes, width, height):
                 red_px += 1
             elif (g > 80 and (g - r) > 12) or (g > 90 and r > 70 and (g - b) > 25) or (b > 110 and (b - r) > 28):
                 buy_px += 1
-    threshold = 9 if step == 8 else 18
-    if red_px >= threshold and red_px > buy_px * 1.4:
+            if (r * 3 + g * 6 + b) >= 1450:
+                bright_px += 1
+    threshold = 7 if step == 8 else 14
+    if red_px >= threshold and red_px > buy_px * 1.35:
         return "VENDA"
-    if buy_px >= threshold and buy_px > red_px * 1.4:
+    if buy_px >= threshold and buy_px > red_px * 1.35:
         return "COMPRA"
+    # Neutral/monochrome pill fallback when idle baseline was dark (guards against bright white window occlusion)
+    if idle_bright_px is not None and sampled_px > 0:
+        bright_ratio = bright_px / float(sampled_px)
+        min_delta = 5 if step == 8 else 10
+        if (bright_px - idle_bright_px) >= min_delta and bright_ratio < 0.28:
+            return "COMPRA"
     return None
+
+
+def _count_right_bright_px(rgba_bytes, width, height):
+    if not rgba_bytes or width <= 0 or height <= 0:
+        return 0
+    wide = width >= 115 and width >= height * 4.2
+    x_start = int(width * 0.56) if (wide and width - int(width * 0.56) >= 40) else 0
+    row_stride = width * 4
+    step = 8 if (width - x_start) * height > 4500 else 4
+    bright_px = 0
+    for y in range(height):
+        row_off = y * row_stride
+        start = row_off + x_start * 4
+        end = row_off + row_stride
+        for i in range(start, end, step):
+            if (rgba_bytes[i] * 3 + rgba_bytes[i + 1] * 6 + rgba_bytes[i + 2]) >= 1450:
+                bright_px += 1
+    return bright_px
 
 
 def _encode_bundle_frame(frame):
@@ -1100,6 +1149,7 @@ def bundle_capture_loop():
 
     pre_rd_ring = collections.deque(maxlen=10)
     last_pre_rd_ms = 0
+    idle_bright_baseline = None
     active_bundle = None
     settling_bundle = None
     open_streak = 0
@@ -1107,8 +1157,6 @@ def bundle_capture_loop():
     open_first_ms = 0
     flat_streak = 0
     flat_first_ms = 0
-    flip_streak = 0
-    flip_candidate_side = None
     active_last_hashes = {}
     ticks_in_sec = 0
     sec_start = time.perf_counter()
@@ -1159,7 +1207,7 @@ def bundle_capture_loop():
                     settling_bundle = None
                 open_streak = 0
                 flat_streak = 0
-                flip_streak = 0
+                idle_bright_baseline = None
                 active_last_hashes.clear()
                 pre_rd_ring.clear()
                 with bundle_lock:
@@ -1185,7 +1233,7 @@ def bundle_capture_loop():
                     now_ms = int(time.time() * 1000)
                     qtd_frame = _cap_frame(screen_dc, rois_copy.get("qtd"), now_ms)
                     detected_side = (
-                        _detect_pill_side(qtd_frame["rgba"], qtd_frame["width"], qtd_frame["height"])
+                        _detect_pill_side(qtd_frame["rgba"], qtd_frame["width"], qtd_frame["height"], idle_bright_baseline)
                         if qtd_frame
                         else None
                     )
@@ -1220,18 +1268,20 @@ def bundle_capture_loop():
                         if detected_side is None:
                             open_streak = 0
                             open_candidate_side = None
+                            if qtd_frame and idle_bright_baseline is None:
+                                idle_bright_baseline = _count_right_bright_px(
+                                    qtd_frame["rgba"], qtd_frame["width"], qtd_frame["height"]
+                                )
                             if "res_dia" in rois_copy and settling_bundle is None and (now_ms - last_pre_rd_ms >= 500):
                                 rd_snap = _cap_frame(screen_dc, rois_copy.get("res_dia"), now_ms)
                                 if rd_snap:
                                     pre_rd_ring.append(rd_snap)
                                     last_pre_rd_ms = now_ms
                         else:
-                            if open_candidate_side == detected_side:
-                                open_streak += 1
-                            else:
-                                open_candidate_side = detected_side
-                                open_streak = 1
+                            if open_streak == 0:
                                 open_first_ms = now_ms
+                            open_candidate_side = detected_side
+                            open_streak += 1
                             if open_streak >= 2:
                                 with bundle_lock:
                                     bid = bundle_state["nextBundleId"]
@@ -1243,7 +1293,7 @@ def bundle_capture_loop():
                                         fresh_before = [rd_now]
                                 active_bundle = {
                                     "bundleId": bid,
-                                    "side": detected_side,
+                                    "side": open_candidate_side or detected_side,
                                     "startedMs": open_first_ms or now_ms,
                                     "closedMs": 0,
                                     "rdBefore": fresh_before,
@@ -1259,7 +1309,6 @@ def bundle_capture_loop():
                                 active_last_hashes.clear()
                                 open_streak = 0
                                 flat_streak = 0
-                                flip_streak = 0
                                 # Immediately capture all 4 live ROIs on tick 0 so even 1-second scalps have complete data
                                 if qtd_frame:
                                     active_bundle["frames"]["qtd"].append(qtd_frame)
@@ -1272,12 +1321,13 @@ def bundle_capture_loop():
                                             active_last_hashes[kind] = fr["hash"]
 
                     # 3. IN_POSITION state (90 Hz): deduplicated lossless capture + 3-tick flat exit (~33ms)
+                    # IMPORTANT: Never split on pill color change (RED <-> GREEN) because Profit Pro colors the
+                    # Qtd pill by open P&L (a profitable SHORT '2 V' is green!). True side comes from offline Qtd OCR.
                     else:
                         if detected_side is None:
                             if flat_streak == 0:
                                 flat_first_ms = now_ms
                             flat_streak += 1
-                            flip_streak = 0
                             if flat_streak >= 3:
                                 active_bundle["closedMs"] = flat_first_ms or now_ms
                                 settling_bundle = active_bundle
@@ -1288,45 +1338,6 @@ def bundle_capture_loop():
                                     bundle_state["lastClosedMs"] = settling_bundle["closedMs"]
                         else:
                             flat_streak = 0
-                            # Direct side flip (COMPRA <-> VENDA without flat gap)
-                            if detected_side != active_bundle["side"]:
-                                if flip_candidate_side == detected_side:
-                                    flip_streak += 1
-                                else:
-                                    flip_candidate_side = detected_side
-                                    flip_streak = 1
-                                if flip_streak >= 3:
-                                    active_bundle["closedMs"] = now_ms
-                                    if "res_dia" in rois_copy:
-                                        rd_flip = _cap_frame(screen_dc, rois_copy.get("res_dia"), now_ms)
-                                        if rd_flip:
-                                            active_bundle["rdAfter"].append(rd_flip)
-                                            pre_rd_ring.append(rd_flip)
-                                    _finalize_settling(active_bundle)
-                                    with bundle_lock:
-                                        bundle_state["lastClosedMs"] = now_ms
-                                        bid = bundle_state["nextBundleId"]
-                                        bundle_state["nextBundleId"] += 1
-                                    active_bundle = {
-                                        "bundleId": bid,
-                                        "side": detected_side,
-                                        "startedMs": now_ms,
-                                        "closedMs": 0,
-                                        "rdBefore": list(pre_rd_ring)[-3:],
-                                        "rdAfter": [],
-                                        "checkpoints": [150, 450, 850],
-                                        "frames": {
-                                            "qtd": [],
-                                            "medio": [],
-                                            "res_aberto": [],
-                                            "ultimo": [],
-                                        },
-                                    }
-                                    active_last_hashes.clear()
-                                    flip_streak = 0
-                            else:
-                                flip_streak = 0
-
                             if active_bundle is not None:
                                 if (
                                     qtd_frame
@@ -1990,7 +2001,7 @@ class RtdHttpHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed_url = urlparse(self.path)
         route = parsed_url.path
-        if route not in ("/hf-config", "/bundle-config"):
+        if route not in ("/hf-config", "/bundle-config", "/bundle-probe"):
             self.send_response(404)
             self._send_cors_headers()
             self.end_headers()
@@ -1999,6 +2010,50 @@ class RtdHttpHandler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0") or "0")
             raw = self.rfile.read(min(length, 65536)) if length > 0 else b"{}"
             cfg = json.loads(raw.decode("utf-8"))
+            if route == "/bundle-probe":
+                rel = cfg.get("relRect") or {}
+                rx = max(0.0, min(0.99, float(rel.get("x", 0) or 0)))
+                ry = max(0.0, min(0.99, float(rel.get("y", 0) or 0)))
+                rw = max(0.01, min(1.0 - rx, float(rel.get("w", 0.05) or 0.05)))
+                rh = max(0.01, min(1.0 - ry, float(rel.get("h", 0.02) or 0.02)))
+                mons = enum_windows_monitors()
+                probes = []
+                screen_dc = None
+                try:
+                    _configure_gdi_signatures()
+                    screen_dc = ctypes.windll.user32.GetDC(None)
+                    if screen_dc:
+                        for mon in mons:
+                            left = int(round(mon["left"] + rx * mon["width"]))
+                            top = int(round(mon["top"] + ry * mon["height"]))
+                            w = max(8, min(640, int(round(rw * mon["width"]))))
+                            h = max(8, min(160, int(round(rh * mon["height"]))))
+                            cap = capture_rect_rgba(screen_dc, left, top, w, h)
+                            if cap:
+                                rgba_bytes, cw, ch = cap
+                                probes.append({
+                                    "monitorIndex": mon["index"],
+                                    "left": left,
+                                    "top": top,
+                                    "width": cw,
+                                    "height": ch,
+                                    "rgbaB64": base64.b64encode(rgba_bytes).decode("ascii"),
+                                })
+                finally:
+                    if screen_dc:
+                        try:
+                            ctypes.windll.user32.ReleaseDC(None, screen_dc)
+                        except Exception:
+                            pass
+                body = json.dumps({"ok": True, "probes": probes}, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self._send_cors_headers()
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
             if route == "/bundle-config":
                 enabled = bool(cfg.get("enabled", False))
                 idle_hz = max(15, min(60, int(cfg.get("idleHz", 30) or 30)))

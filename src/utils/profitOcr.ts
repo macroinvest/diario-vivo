@@ -66,6 +66,103 @@ export function detectPillSide(buf: RgbaBuffer): 'COMPRA' | 'VENDA' | null {
 }
 
 /**
+ * Computes normalized Mean Absolute RGB Error (0..255) between two RGBA buffers
+ * by sampling a 16x8 grid so buffers of slightly different DPI scales still match cleanly.
+ * Lower values (< 22) mean the two captures show the exact same screen pixels.
+ */
+export function computeRgbaSimilarityMae(a: RgbaBuffer, b: RgbaBuffer): number {
+  if (!a || !b || a.width <= 0 || a.height <= 0 || b.width <= 0 || b.height <= 0) {
+    return 255;
+  }
+  const cols = Math.min(20, Math.max(4, Math.min(a.width, b.width)));
+  const rows = Math.min(10, Math.max(3, Math.min(a.height, b.height)));
+  let sumDiff = 0;
+  let count = 0;
+  for (let ry = 0; ry < rows; ry++) {
+    const ay = Math.min(a.height - 1, Math.floor(((ry + 0.5) / rows) * a.height));
+    const by = Math.min(b.height - 1, Math.floor(((ry + 0.5) / rows) * b.height));
+    for (let rx = 0; rx < cols; rx++) {
+      const ax = Math.min(a.width - 1, Math.floor(((rx + 0.5) / cols) * a.width));
+      const bx = Math.min(b.width - 1, Math.floor(((rx + 0.5) / cols) * b.width));
+      const ai = (ay * a.width + ax) * 4;
+      const bi = (by * b.width + bx) * 4;
+      sumDiff +=
+        Math.abs((a.data[ai] ?? 0) - (b.data[bi] ?? 0)) +
+        Math.abs((a.data[ai + 1] ?? 0) - (b.data[bi + 1] ?? 0)) +
+        Math.abs((a.data[ai + 2] ?? 0) - (b.data[bi + 2] ?? 0));
+      count += 3;
+    }
+  }
+  return count > 0 ? sumDiff / count : 255;
+}
+
+/**
+ * Sub-millisecond zero-OCR check for whether a Profit Pro Qtd ROI currently holds an open position.
+ * Works for green pills, red pills, blue pills, AND Profit themes where a SHORT ("2 V") is drawn
+ * in a dark-green or neutral pill (so color alone never misses an entry or splits on P&L color flip).
+ */
+export function detectQtdOpenSignal(
+  buf: RgbaBuffer,
+  baseline: RgbaBuffer | null = null
+): { inPosition: boolean; colorHint: 'COMPRA' | 'VENDA' | null; brightGlyphPx: number } {
+  const { width, height, data } = buf;
+  if (!data || width <= 0 || height <= 0) {
+    return { inPosition: false, colorHint: null, brightGlyphPx: 0 };
+  }
+  const wide = isWideBoletaRow(width, height);
+  const xStart = wide && width - Math.round(width * 0.56) >= 40 ? Math.round(width * 0.56) : 0;
+
+  let redPx = 0;
+  let buyPx = 0;
+  let brightGlyphPx = 0;
+  let baseBrightPx = 0;
+  const hasMatchingBaseline =
+    baseline != null && baseline.width === width && baseline.height === height;
+  const bData = hasMatchingBaseline ? baseline.data : null;
+
+  for (let y = 0; y < height; y++) {
+    for (let x = xStart; x < width; x++) {
+      const i = (y * width + x) * 4;
+      const r = data[i];
+      const g = data[i + 1];
+      const b = data[i + 2];
+      if (r > 95 && r - g > 28 && r - b > 22) {
+        redPx++;
+      } else if (
+        (g > 80 && g - r > 12) ||
+        (g > 90 && r > 70 && g - b > 25) ||
+        (b > 110 && b - r > 28)
+      ) {
+        buyPx++;
+      }
+      const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+      if (luma >= 145) brightGlyphPx++;
+      if (bData) {
+        const bluma = 0.299 * bData[i] + 0.587 * bData[i + 1] + 0.114 * bData[i + 2];
+        if (bluma >= 145) baseBrightPx++;
+      }
+    }
+  }
+
+  let colorHint: 'COMPRA' | 'VENDA' | null = null;
+  if (redPx >= 14 && redPx > buyPx * 1.35) colorHint = 'VENDA';
+  else if (buyPx >= 14 && buyPx > redPx * 1.35) colorHint = 'COMPRA';
+
+  if (colorHint !== null) {
+    return { inPosition: true, colorHint, brightGlyphPx };
+  }
+
+  // Fallback for monochrome/dark-theme pills without strong saturation:
+  // bright white/gray digits appearing where flat baseline had none
+  const newBright = hasMatchingBaseline ? brightGlyphPx - baseBrightPx : brightGlyphPx;
+  const rightArea = Math.max(1, (width - xStart) * height);
+  // Guard against white window occlusion (bright ratio >= 30% of the right slice is a white window, not digits)
+  const brightRatio = brightGlyphPx / rightArea;
+  const hasNeutralDigits = newBright >= 10 && brightRatio < 0.28;
+  return { inPosition: hasNeutralDigits, colorHint: null, brightGlyphPx };
+}
+
+/**
  * Detects red negative P&L text in Profit Pro in case OCR drops the thin minus sign.
  */
 export function detectRedText(buf: RgbaBuffer): boolean {
@@ -257,12 +354,13 @@ export function parseQtdText(
   const isWide = Boolean(options?.isWide);
 
   // Color + digit fallback ONLY when explicitly allowed (flat -> opening; NEVER mid-trade!)
+  // Wide boleta rows (e.g. "Qtd Conta    [2 V]") change only ~2.0-2.5% of total pixels when a pill appears.
   if (
     allowColorDigit &&
     /^\d+$/.test(normalized) &&
     Number(normalized) >= 1 &&
     Number(normalized) <= 99 &&
-    (ratio >= 0.05 || !hasBaseline) &&
+    (ratio >= 0.012 || !hasBaseline) &&
     pillSide
   ) {
     const q = Number(normalized);

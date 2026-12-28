@@ -232,6 +232,13 @@ describe('rtdBridge', () => {
     const header = bat.split('::PAYLOAD_BASE64_START')[0];
     assert.doesNotMatch(header, /^\s*if\b.*\($/im);
   });
+
+  it('includes /bundle-probe pixel monitor verification and never splits trades on P&L pill color flips', () => {
+    const py = buildWindowsRtdBridgeScript(8765);
+    assert.match(py, /\/bundle-probe/);
+    assert.match(py, /_count_right_bright_px/);
+    assert.doesNotMatch(py, /flip_candidate_side/);
+  });
 });
 
 

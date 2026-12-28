@@ -15,6 +15,7 @@ import {
   pickPrimaryRecordingSlot,
   PRIMARY_RECORD_BITRATE,
   PRIMARY_RECORD_FPS,
+  shouldUseDirectTrackForRecording,
 } from './multiScreenCapture.ts';
 import { makeSlotVideoKey, parseSlotVideoKey } from '../services/videoStore.ts';
 
@@ -104,5 +105,60 @@ describe('multiScreenCapture', () => {
     assert.equal(key, 'op_abc123__T4');
     assert.deepEqual(parseSlotVideoKey(key), { baseOpId: 'op_abc123', slot: 4 });
     assert.equal(parseSlotVideoKey('op_legacy'), null);
+  });
+
+  it('blocks 30-60 FPS direct track leak in MediaRecorder and allows exact 8-16 FPS tracks', () => {
+    assert.equal(
+      shouldUseDirectTrackForRecording({
+        hasPrivacy: false,
+        trackReady: true,
+        srcW: 1920,
+        srcH: 1080,
+        maxWidth: 1920,
+        maxHeight: 1080,
+        trackFps: 60,
+        targetFps: 8,
+      }),
+      false
+    );
+    assert.equal(
+      shouldUseDirectTrackForRecording({
+        hasPrivacy: false,
+        trackReady: true,
+        srcW: 1920,
+        srcH: 1080,
+        maxWidth: 1920,
+        maxHeight: 1080,
+        trackFps: null,
+        targetFps: 16,
+      }),
+      false
+    );
+    assert.equal(
+      shouldUseDirectTrackForRecording({
+        hasPrivacy: false,
+        trackReady: true,
+        srcW: 1920,
+        srcH: 1080,
+        maxWidth: 1920,
+        maxHeight: 1080,
+        trackFps: 8,
+        targetFps: 8,
+      }),
+      true
+    );
+    assert.equal(
+      shouldUseDirectTrackForRecording({
+        hasPrivacy: false,
+        trackReady: true,
+        srcW: 1920,
+        srcH: 1080,
+        maxWidth: 1920,
+        maxHeight: 1080,
+        trackFps: 16,
+        targetFps: 16,
+      }),
+      true
+    );
   });
 });

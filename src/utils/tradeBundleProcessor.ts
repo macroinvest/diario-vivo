@@ -141,12 +141,69 @@ function filterPlausibleMedioSamples(
 }
 
 /**
+ * Resolves the true trade direction (COMPRA vs VENDA) for a sealed bundle.
+ * CRITICAL: In Profit Pro, the Qtd pill background color frequently reflects P&L (green = in profit,
+ * red = in drawdown) even on SHORT ("2 V") positions! Therefore:
+ *  1. Majority vote of explicit Qtd OCR letter ("C" vs "V") ALWAYS wins.
+ *  2. If Qtd OCR missed the letter, deduce direction mathematically from (ultimo - medio) * resAberto
+ *     (positive product => COMPRA, negative product => VENDA).
+ *  3. Only if neither is available, fall back to the pill color hint.
+ */
+export function resolveTrueBundleSide(params: {
+  fallbackSide: 'COMPRA' | 'VENDA';
+  qtdSamples: DecodedQtdPoint[];
+  medioSamples: DecodedNumericPoint[];
+  ultimoSamples: DecodedNumericPoint[];
+  resAbertoSamples: DecodedNumericPoint[];
+}): 'COMPRA' | 'VENDA' {
+  const { fallbackSide, qtdSamples, medioSamples, ultimoSamples, resAbertoSamples } = params;
+  let buyVotes = 0;
+  let sellVotes = 0;
+  for (const s of qtdSamples) {
+    if (s.side === 'COMPRA') buyVotes += 1;
+    else if (s.side === 'VENDA') sellVotes += 1;
+  }
+  if (buyVotes > sellVotes) return 'COMPRA';
+  if (sellVotes > buyVotes) return 'VENDA';
+
+  // Mathematical correlation fallback: compare (ultimo - medio) sign against resAberto sign
+  if (medioSamples.length > 0 && ultimoSamples.length > 0 && resAbertoSamples.length > 0) {
+    const med = computeRobustMedian(medioSamples.map((m) => m.value));
+    if (med != null && med > 0) {
+      let mathBuy = 0;
+      let mathSell = 0;
+      for (const ra of resAbertoSamples) {
+        if (!Number.isFinite(ra.value) || Math.abs(ra.value) < 5) continue;
+        // Find nearest ultimo sample within 600ms
+        let bestU: DecodedNumericPoint | null = null;
+        let bestDt = 601;
+        for (const u of ultimoSamples) {
+          const dt = Math.abs(u.tsMs - ra.tsMs);
+          if (dt < bestDt) {
+            bestDt = dt;
+            bestU = u;
+          }
+        }
+        if (bestU && Math.abs(bestU.value - med) >= 0.5) {
+          const prod = (bestU.value - med) * ra.value;
+          if (prod > 0) mathBuy += 1;
+          else if (prod < 0) mathSell += 1;
+        }
+      }
+      if (mathBuy > mathSell) return 'COMPRA';
+      if (mathSell > mathBuy) return 'VENDA';
+    }
+  }
+
+  return fallbackSide;
+}
+
+/**
  * Deterministically reconstructs an exact Operation draft offline from a sealed 90 Hz lossless trade bundle.
  * Runs when the trader is flat so 0% OCR CPU touches live Profit Pro execution, while preserving every tick.
  */
 export function reconstructTradeFromBundle(input: DecodedTradeBundleInput): ReconstructedTradeResult {
   const {
-    side,
     startedMs,
     closedMs,
     ativo,
@@ -164,8 +221,15 @@ export function reconstructTradeFromBundle(input: DecodedTradeBundleInput): Reco
   const rdBefore = computeRobustMedian(input.rdBeforeValues);
   const rdAfter = computeRobustMedian(input.rdAfterValues);
 
-  const qtdClean = filterPlausibleQtdSamples(input.qtdSamples, side);
   const medioClean = filterPlausibleMedioSamples(input.medioSamples, ativoBase, workspace);
+  const side = resolveTrueBundleSide({
+    fallbackSide: input.side,
+    qtdSamples: input.qtdSamples,
+    medioSamples: medioClean,
+    ultimoSamples: input.ultimoSamples,
+    resAbertoSamples: input.resAbertoSamples,
+  });
+  const qtdClean = filterPlausibleQtdSamples(input.qtdSamples, side);
 
   const refPrice = medioClean[0]?.value ?? null;
   const maxQtd = qtdClean.reduce((acc, s) => Math.max(acc, s.qty), 1);

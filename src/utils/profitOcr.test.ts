@@ -1,7 +1,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  computeRgbaSimilarityMae,
   detectPillSide,
+  detectQtdOpenSignal,
   detectRedText,
   isBoletaRowOccludedBuffer,
   normPosRaw,
@@ -192,5 +194,41 @@ describe('profitOcr', () => {
     assert.equal(shifted[2].y, 0.32);
     assert.equal(shifted[3].x, 0.5); // privacy unchanged
     assert.equal(shifted[3].y, 0.1);
+  });
+
+  it('computes RGBA similarity MAE for pixel-verified monitor matching and detects open Qtd signals including neutral pills', () => {
+    const darkFlat = makeSolidBuffer(140, 22, 30, 32, 36);
+    const sameDark = makeSolidBuffer(140, 22, 32, 34, 38);
+    const whiteMonitor = makeSolidBuffer(140, 22, 245, 245, 245);
+
+    assert.ok(computeRgbaSimilarityMae(darkFlat, sameDark) < 5);
+    assert.ok(computeRgbaSimilarityMae(darkFlat, whiteMonitor) > 180);
+
+    // Wide row with only 2.37% changed pixels (exact Video_Project_42 '2 V' ratio!) must open with allowColorDigit=true
+    const wideOpen = parseQtdText('2', {
+      pillSide: 'COMPRA',
+      allowColorDigit: true,
+      diffRatio: 0.0237,
+      hasBaseline: true,
+      isWide: true,
+    });
+    assert.equal(wideOpen.state, 'COMPRA');
+    assert.equal(wideOpen.qty, 2);
+    assert.equal(wideOpen.normalized, '2C*');
+
+    // Neutral monochrome digits (no green/red saturation) over dark baseline still trigger detectQtdOpenSignal
+    const neutralOpen = makeSolidBuffer(140, 22, 30, 32, 36);
+    for (let y = 5; y < 14; y++) {
+      for (let x = 115; x < 120; x++) {
+        const idx = (y * 140 + x) * 4;
+        neutralOpen.data[idx] = 220;
+        neutralOpen.data[idx + 1] = 220;
+        neutralOpen.data[idx + 2] = 220;
+      }
+    }
+    assert.equal(detectQtdOpenSignal(darkFlat, darkFlat).inPosition, false);
+    assert.equal(detectQtdOpenSignal(neutralOpen, darkFlat).inPosition, true);
+    // White window occlusion (>= 30% bright) must NOT trigger fake open
+    assert.equal(detectQtdOpenSignal(whiteMonitor, darkFlat).inPosition, false);
   });
 });

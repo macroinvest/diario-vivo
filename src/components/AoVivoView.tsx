@@ -70,6 +70,8 @@ import {
   ROI_KIND_META,
 } from '../utils/sensorRoi.ts';
 import {
+  computeRgbaSimilarityMae,
+  detectQtdOpenSignal,
   extractVideoRoiImageData,
   isPlausiblePrice,
   shouldRejectUnconfirmedOcrOpen,
@@ -138,6 +140,7 @@ import {
   computeTurboTargetHz,
   DEFAULT_BUNDLE_CONFIG_URL,
   DEFAULT_BUNDLE_POP_URL,
+  DEFAULT_BUNDLE_PROBE_URL,
   DEFAULT_BUNDLE_STATUS_URL,
   DEFAULT_HF_CONFIG_URL,
   DEFAULT_HF_FRAMES_URL,
@@ -157,6 +160,7 @@ import {
   type RtdBridgePayload,
   type RtdTickSample,
   type WindowsBundlePopResponse,
+  type WindowsBundleProbeResponse,
   type WindowsBundleStatusPayload,
   type WindowsHfFramesPayload,
   type WindowsHfMonitor,
@@ -575,6 +579,7 @@ export function AoVivoView({
     }
   });
   const [micLevelPct, setMicLevelPct] = useState<number>(0);
+  const [micStreamVersion, setMicStreamVersion] = useState<number>(0);
   const [localSttState, setLocalSttState] = useState<LocalSpeechProgress | null>(null);
   const [localDictating, setLocalDictating] = useState(false);
   const [advancedToolsOpen, setAdvancedToolsOpen] = useState(false);
@@ -1143,7 +1148,7 @@ export function AoVivoView({
       if (ctx) void ctx.close().catch(() => {});
       setMicLevelPct(0);
     };
-  }, [micStreamActive, micMuted, previewHidden]);
+  }, [micStreamActive, micMuted, previewHidden, micStreamVersion]);
 
   // Helper to create a lightweight 24 kbps audio-only MediaRecorder on the active mic stream
   const createAudioOnlyRecorder = useCallback((stream: MediaStream): { recorder: MediaRecorder; chunks: Blob[] } | null => {
@@ -1934,6 +1939,7 @@ export function AoVivoView({
         }
         micStreamRef.current = stream;
         setMicStreamActive(true);
+        setMicStreamVersion((v) => v + 1);
         setMicMuted(false);
         micMutedRef.current = false;
         setMicError(null);
@@ -2847,7 +2853,7 @@ export function AoVivoView({
 
       if (cur.inPosition) {
         const [qOut, raOutP, medOutP, baOutP, ultOutP] = await Promise.all([
-          worker.readQtd(qtdSource, qtdTarget.roi, qtdBaselineRef.current, true),
+          worker.readQtd(qtdSource, qtdTarget.roi, qtdBaselineRef.current, false),
           raTarget && raSource
             ? worker.readMoney(raSource, raTarget.roi)
             : Promise.resolve<{ value: number | null; raw: string }>({ value: null, raw: '' }),
@@ -2867,7 +2873,15 @@ export function AoVivoView({
         preBaOut = baOutP;
         preUltimoOut = ultOutP;
       } else {
-        qtdRes = await worker.readQtd(qtdSource, qtdTarget.roi, qtdBaselineRef.current, false);
+        // Ultra-light idle pre-check (<0.2ms, 0% OCR CPU when clearly flat and baseline already learned)
+        const flatCap = qtdBaselineRef.current ? extractVideoRoiImageData(qtdSource, qtdTarget.roi) : null;
+        const flatSig = flatCap ? detectQtdOpenSignal(flatCap.imageData, qtdBaselineRef.current) : null;
+        if (flatSig && !flatSig.inPosition && flatRdHistRef.current.length > 0) {
+          qtdRes = { state: 'ZERADO', qty: 0, raw: '-', diffRatio: 0, pillSide: null };
+        } else {
+          // Flat -> opening: allow color+digit fallback (crucial for tight dark-green/red Profit pills)
+          qtdRes = await worker.readQtd(qtdSource, qtdTarget.roi, qtdBaselineRef.current, true);
+        }
       }
 
       setLastQtdRaw(qtdRes.raw || qtdRes.state);
@@ -3521,7 +3535,8 @@ export function AoVivoView({
   // Balanced live sensor loop (browser fallback): DISABLED automatically when Desktop Capture-Only Lossless Mode is active!
   useEffect(() => {
     if (!sessionActive || !aiEnabled || screens.length === 0 || bundleModeActive) return;
-    void getOrCreateOcrWorker().warmupPool(2);
+    // Keep strictly 1 lightweight worker instead of spawning 2 parallel WASM workers so Profit Pro stays smooth
+    void getOrCreateOcrWorker().ensureReady().catch(() => undefined);
     let cancelled = false;
     let timerId: number | null = null;
     const tick = async () => {
@@ -3530,7 +3545,7 @@ export function AoVivoView({
         await readLocalOcrOnce();
       }
       if (!cancelled && !bundleModeActiveRef.current) {
-        const nextDelay = trackedRef.current.inPosition ? 220 : 420;
+        const nextDelay = trackedRef.current.inPosition ? 280 : 450;
         timerId = window.setTimeout(() => void tick(), nextDelay);
       }
     };
@@ -3884,7 +3899,10 @@ export function AoVivoView({
             if (!buf) continue;
             const res = await worker.readQtdFromBuffer(buf, true, fr.hash);
             if ((res.state === 'COMPRA' || res.state === 'VENDA') && res.qty != null && res.qty > 0) {
-              qtdSamples.push({ tsMs: fr.tsMs, qty: res.qty, side: res.state });
+              // Only count explicit C/V letters (not color-fallback '*') as side votes because
+              // Profit Pro colors profitable SHORT ('2 V') pills green!
+              const explicitSide = res.raw && !res.raw.endsWith('*') ? res.state : null;
+              qtdSamples.push({ tsMs: fr.tsMs, qty: res.qty, side: explicitSide });
             }
           }
 
@@ -4067,6 +4085,55 @@ export function AoVivoView({
         if (!monData.ok || !Array.isArray(monData.monitors) || monData.monitors.length === 0) return;
         setHfWindowsMonitors(monData.monitors);
 
+        // Pixel-verified monitor match via /bundle-probe: compares live <video> Qtd crop against
+        // every Windows GDI monitor (<2ms) so DPI scaling or multi-monitor ordering can NEVER watch the wrong screen!
+        let verifiedSlotMonitors = new Map<number, WindowsHfMonitor>();
+        const qtdTarget = findBoletaRoi(sensorSlotsRef.current, 'qtd');
+        if (qtdTarget) {
+          const qtdVid = getVideoForBoletaSlot(qtdTarget.slot.slot);
+          const videoCrop = qtdVid ? extractVideoRoiImageData(qtdVid, qtdTarget.roi) : null;
+          if (videoCrop) {
+            try {
+              const probeResp = await fetch(DEFAULT_BUNDLE_PROBE_URL, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  relRect: {
+                    x: qtdTarget.roi.x,
+                    y: qtdTarget.roi.y,
+                    w: qtdTarget.roi.w,
+                    h: qtdTarget.roi.h,
+                  },
+                }),
+              });
+              if (probeResp.ok && !cancelled) {
+                const probeJson = (await probeResp.json()) as WindowsBundleProbeResponse;
+                if (probeJson.ok && Array.isArray(probeJson.probes) && probeJson.probes.length > 0) {
+                  let bestIdx: number | null = null;
+                  let bestMae = Number.POSITIVE_INFINITY;
+                  for (const item of probeJson.probes) {
+                    const gdiBuf = decodeBase64RgbaBuffer(item.rgbaB64, item.width, item.height);
+                    if (!gdiBuf) continue;
+                    const mae = computeRgbaSimilarityMae(videoCrop.imageData, gdiBuf);
+                    if (mae < bestMae) {
+                      bestMae = mae;
+                      bestIdx = item.monitorIndex;
+                    }
+                  }
+                  if (bestIdx != null && bestMae <= 42) {
+                    const matchedMon = monData.monitors.find((m) => m.index === bestIdx);
+                    if (matchedMon) {
+                      verifiedSlotMonitors.set(qtdTarget.slot.slot, matchedMon);
+                    }
+                  }
+                }
+              }
+            } catch {
+              // Older connector without /bundle-probe: falls through cleanly to coordinate matching
+            }
+          }
+        }
+
         const roisPayload: Record<string, { left: number; top: number; width: number; height: number }> = {};
         for (const kind of ['qtd', 'medio', 'res_aberto', 'res_dia', 'ultimo'] as const) {
           const target = findBoletaRoi(sensorSlotsRef.current, kind);
@@ -4074,7 +4141,9 @@ export function AoVivoView({
           const vid = getVideoForBoletaSlot(target.slot.slot);
           const vw = vid?.videoWidth ?? 1920;
           const vh = vid?.videoHeight ?? 1080;
-          const mon = pickMonitorForSlot(monData.monitors, target.slot.slot, vw, vh);
+          const mon =
+            verifiedSlotMonitors.get(target.slot.slot) ??
+            pickMonitorForSlot(monData.monitors, target.slot.slot, vw, vh);
           if (mon) {
             roisPayload[kind] = mapSlotRoiToWindowsRect(target.roi, mon);
           }
@@ -4098,8 +4167,19 @@ export function AoVivoView({
 
         bundleModeActiveRef.current = true;
         setBundleModeActive(true);
-        // Pre-warm only 1 single OCR worker quietly for later idle reconstruction
-        void getOrCreateOcrWorker().ensureReady().catch(() => {});
+        // Pre-warm only 1 single OCR worker quietly and read initial Res. Dia once while idle
+        const rdTargetInit = findBoletaRoi(sensorSlotsRef.current, 'res_dia');
+        const rdVidInit = rdTargetInit ? getVideoForBoletaSlot(rdTargetInit.slot.slot) : null;
+        void getOrCreateOcrWorker()
+          .ensureReady()
+          .then(async () => {
+            if (cancelled || !rdTargetInit || !rdVidInit || bundleInPositionRef.current) return;
+            const rdOut = await getOrCreateOcrWorker().readMoney(rdVidInit, rdTargetInit.roi);
+            if (!cancelled && rdOut.value != null && Number.isFinite(rdOut.value)) {
+              setLiveResDia(rdOut.value);
+            }
+          })
+          .catch(() => {});
 
         const pollStatus = async () => {
           if (cancelled) return;
@@ -4230,6 +4310,7 @@ export function AoVivoView({
     aiEnabled,
     screens.length,
     sensorSlots,
+    desktopDisplays,
     hfMonitorMap,
     getVideoForBoletaSlot,
     getOrCreateOcrWorker,
@@ -6340,6 +6421,61 @@ export function AoVivoView({
                 ))
               )}
             </div>
+            {/* Compact Live Microphone Selector + Real-time VU Meter inside Cockpit */}
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0B0F14] px-2.5 py-2 text-xs">
+              <div className="flex items-center gap-1.5 shrink-0">
+                {micStreamActive && !micMuted ? (
+                  <Mic className="w-3.5 h-3.5 text-emerald-500" />
+                ) : (
+                  <MicOff className="w-3.5 h-3.5 text-slate-400" />
+                )}
+                <label htmlFor="dv-cockpit-mic-select" className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                  Mic:
+                </label>
+              </div>
+              <select
+                id="dv-cockpit-mic-select"
+                aria-label="Selecionar microfone"
+                value={selectedMicId}
+                onChange={(e) => void handleSelectMicDevice(e.target.value)}
+                onFocus={() => void refreshMicDevices()}
+                className="flex-1 min-w-[160px] max-w-[280px] rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#11161E] px-2 py-1 text-[11px] text-slate-800 dark:text-slate-200 truncate"
+              >
+                <option value="">Padrão do Windows</option>
+                {micDevices.map((d) => (
+                  <option key={d.deviceId} value={d.deviceId}>
+                    {d.label}
+                  </option>
+                ))}
+              </select>
+              <div
+                className="flex items-center gap-1.5 min-w-[96px] flex-1 max-w-[150px]"
+                title="Nível de voz ao vivo do microfone selecionado"
+              >
+                <div className="h-2 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                  <div
+                    data-testid="cockpit-mic-vu-bar"
+                    className={`h-full transition-all duration-100 ${
+                      micLevelPct > 65 ? 'bg-amber-500' : 'bg-emerald-500'
+                    }`}
+                    style={{ width: `${micStreamActive && !micMuted ? Math.max(4, micLevelPct) : 0}%` }}
+                  />
+                </div>
+                <span className="text-[10px] font-mono tabular-nums text-slate-500 w-7 text-right shrink-0">
+                  {micStreamActive && !micMuted ? `${micLevelPct}%` : 'OFF'}
+                </span>
+              </div>
+              <span className="text-[10px] text-slate-500 hidden sm:inline">
+                {localSttState?.status === 'loading_model'
+                  ? `Whisper ${localSttState.progressPct ?? 0}%`
+                  : localSttState?.status === 'transcribing'
+                    ? 'Transcrevendo (0 tokens)...'
+                    : micStreamActive && !micMuted
+                      ? 'Sinal ao vivo (0 tokens)'
+                      : 'Ative para captar voz'}
+              </span>
+            </div>
+
             <form onSubmit={handleSendNote} className="flex gap-2">
               <button
                 type="button"

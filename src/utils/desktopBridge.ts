@@ -254,8 +254,22 @@ export async function captureDesktopDisplayStream(
   }
 
   const maxFrameRate = options.isPrimaryOcr ? 16 : 8;
-  const maxWidth = Math.max(1920, display.width || 1920);
-  const maxHeight = Math.max(1080, display.height || 1080);
+  const maxWidth = Math.min(1920, Math.max(640, display.width || 1920));
+  const maxHeight = Math.min(1080, Math.max(360, display.height || 1080));
+
+  const enforceTrackFps = async (stream: MediaStream): Promise<MediaStream> => {
+    const vTrack = stream.getVideoTracks()[0];
+    if (vTrack && typeof vTrack.applyConstraints === 'function') {
+      try {
+        await vTrack.applyConstraints({
+          frameRate: { ideal: maxFrameRate, max: maxFrameRate },
+        });
+      } catch {
+        // Ignore driver-specific constraint rejections; recorder path still enforces exact FPS
+      }
+    }
+    return stream;
+  };
 
   // Electron desktopCapturer requires legacy Chromium mandatory constraints for silent monitor streams
   const preferredConstraints = {
@@ -272,7 +286,8 @@ export async function captureDesktopDisplayStream(
   } as unknown as MediaStreamConstraints;
 
   try {
-    return await navigator.mediaDevices.getUserMedia(preferredConstraints);
+    const stream = await navigator.mediaDevices.getUserMedia(preferredConstraints);
+    return await enforceTrackFps(stream);
   } catch {
     // Brief pause then retry with minimal desktop source constraints (resilient across Windows WGC/DPI quirks)
     await new Promise((resolve) => setTimeout(resolve, 180));
@@ -285,7 +300,8 @@ export async function captureDesktopDisplayStream(
         },
       },
     } as unknown as MediaStreamConstraints;
-    return navigator.mediaDevices.getUserMedia(fallbackConstraints);
+    const stream = await navigator.mediaDevices.getUserMedia(fallbackConstraints);
+    return await enforceTrackFps(stream);
   }
 }
 
