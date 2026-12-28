@@ -30,4 +30,6 @@ nsis:
   artifactName: DiarioVivo-Setup-${version}.${ext}
 publish:
   - provider: github
+    owner: macroinvest
+    repo: diario-vivo
     releaseType: release

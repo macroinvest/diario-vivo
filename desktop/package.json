@@ -5,6 +5,10 @@
   "main": "main.cjs",
   "private": true,
   "author": "Diário Vivo",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/macroinvest/diario-vivo.git"
+  },
   "scripts": {
     "start": "electron .",
     "start:dev": "DIARIO_VIVO_APP_URL=http://localhost:3000 electron .",

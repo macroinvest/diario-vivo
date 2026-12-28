@@ -238,6 +238,8 @@ export function sanitizeDesktopReplayFileName(fileName: string): string {
   return base.slice(0, 180);
 }
 
+export const DEFAULT_DESKTOP_RELEASES_URL = 'https://github.com/macroinvest/diario-vivo/releases/latest';
+
 /**
  * Resolves the configured download URL for the Windows Desktop installer (GitHub Releases).
  */
@@ -252,5 +254,5 @@ export function getDesktopDownloadUrl(overrideUrl?: string | null): string {
   if (envUrl && /^https?:\/\//i.test(envUrl.trim())) {
     return envUrl.trim();
   }
-  return '';
+  return DEFAULT_DESKTOP_RELEASES_URL;
 }
