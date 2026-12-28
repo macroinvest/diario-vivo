@@ -421,6 +421,35 @@ describe('profitFinancials', () => {
     assert.equal(zeroFee.qtd, 6);
     assert.equal(zeroFee.resBruto, 420);
   });
+
+  it('rejects noisy single OPEN_RA sample drifting near wrong fee tier when 50/11 hits exact cent grid (Video_Project_48 Trade 1)', () => {
+    // 297.28 + 5*(50/11) = 320.007 (err 0.007!) whereas 297.28 + 5*2.50 = 309.78 (err 0.22!)
+    // Even if 1 noisy OCR frame yields openFeeSamples=[2.54], it must snap to 50/11 -> R$320.00 (+6.40 pts).
+    const fin = resolveTradeFinancials({
+      deltaResDia: 297.28,
+      qtd: 5,
+      ativo: 'WDO',
+      ws: WDO_WS_AUTO,
+      openFeeSamples: [2.54],
+      priorFeeCt: null,
+    });
+    assert.equal(fin.resBruto, 320);
+    assert.equal(fin.resLiquido, 297.28);
+    assert.equal(fin.resPontos, 6.4);
+    assert.equal(fin.feeDetectSource, 'DEFAULT_FEE_SNAP');
+
+    // Genuine 2.50 broker fee where 297.50 + 5*2.50 = 310.00 (exact err 0.00) MUST still be honored!
+    const genuine = resolveTradeFinancials({
+      deltaResDia: 297.5,
+      qtd: 5,
+      ativo: 'WDO',
+      ws: WDO_WS_AUTO,
+      openFeeSamples: [2.5],
+      priorFeeCt: null,
+    });
+    assert.equal(genuine.resBruto, 310);
+    assert.equal(genuine.resPontos, 6.2);
+  });
 });
 
 

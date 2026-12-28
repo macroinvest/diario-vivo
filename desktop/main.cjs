@@ -110,8 +110,10 @@ let connectorState = {
 function resolveConnectorBinaryPath() {
   const candidates = [];
   if (app.isPackaged && process.resourcesPath) {
+    candidates.push(path.join(process.resourcesPath, 'connector', 'diario-vivo-connector', 'diario-vivo-connector.exe'));
     candidates.push(path.join(process.resourcesPath, 'connector', 'diario-vivo-connector.exe'));
   }
+  candidates.push(path.join(__dirname, 'connector-bin', 'diario-vivo-connector', 'diario-vivo-connector.exe'));
   candidates.push(path.join(__dirname, 'connector-bin', 'diario-vivo-connector.exe'));
   for (const p of candidates) {
     try {

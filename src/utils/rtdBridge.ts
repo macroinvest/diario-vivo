@@ -15,7 +15,7 @@ export const DEFAULT_BUNDLE_POP_URL = 'http://127.0.0.1:8765/bundle-pop';
 export const DEFAULT_BUNDLE_PROBE_URL = 'http://127.0.0.1:8765/bundle-probe';
 export const TURBO_IDLE_HZ = 30;
 export const TURBO_IN_POSITION_HZ = 90;
-export const CONNECTOR_VERSION = '1.0.12';
+export const CONNECTOR_VERSION = '1.0.13';
 
 export function computeTurboTargetHz(inPosition: boolean): number {
   return inPosition ? TURBO_IN_POSITION_HZ : TURBO_IDLE_HZ;
@@ -462,27 +462,58 @@ function isFactorAligned(
  *  - `ponto_interesse`: ['AJUSTE', 'EXTREMIDADE', 'PTEC'] when entry is near AJU/AJA, MAX/MIN, FEC/PTAX
  */
 export function deriveFichaFromRtd(params: {
-  payload: RtdBridgePayload | null | undefined;
+  payload?: RtdBridgePayload | null | undefined;
+  rtdEntrySnapshot?: Record<string, RtdEntrySnapshot> | null | undefined;
   ativoBase: string;
   lado: 'COMPRA' | 'VENDA' | null | undefined;
   entryPrice: number | null | undefined;
   preferReplay?: boolean;
   workspace?: Partial<Workspace> | null;
 }): Partial<FichaTecnica> {
-  const { payload, ativoBase, lado, entryPrice, preferReplay = false, workspace } = params;
-  if (!payload || !payload.quotes) return {};
+  const { payload, rtdEntrySnapshot, ativoBase, lado, entryPrice, preferReplay = false, workspace } = params;
+  const hasPayload = Boolean(payload && payload.quotes);
+  const hasSnapshot = Boolean(rtdEntrySnapshot && Object.keys(rtdEntrySnapshot).length > 0);
+  if (!hasPayload && !hasSnapshot) return {};
 
   const base = resolveBaseTicker(workspace, ativoBase) || (ativoBase || 'WDO').toUpperCase().trim();
-  const activeSel = selectRtdQuoteForAsset(payload, base, preferReplay);
-  if (!activeSel) return {};
+  const activeSel = hasPayload ? selectRtdQuoteForAsset(payload, base, preferReplay) : null;
 
-  const activeQ = activeSel.quote;
+  // Prefer frozen entry snapshot fields when available so post-trade drift never overwrites entry POI/aggressor
+  const pickSnapshot = (ticker: string): RtdEntrySnapshot | null => {
+    if (!rtdEntrySnapshot) return null;
+    const t = ticker.toUpperCase();
+    const candidates = Object.entries(rtdEntrySnapshot).filter(([sym]) => {
+      const up = sym.toUpperCase();
+      return up.startsWith(`${t}FUT_`) || up.startsWith(`${t}_`) || up === t;
+    });
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => {
+      const aRep = a[0].toUpperCase().endsWith('_G_0') || Boolean(a[1]?.isReplay);
+      const bRep = b[0].toUpperCase().endsWith('_G_0') || Boolean(b[1]?.isReplay);
+      if ((aRep === preferReplay) !== (bRep === preferReplay)) return aRep === preferReplay ? -1 : 1;
+      return 0;
+    });
+    return candidates[0][1] ?? null;
+  };
+
+  const snap = pickSnapshot(base);
+  const activeQ = activeSel?.quote ?? null;
+  if (!activeQ && !snap) return {};
+
+  const agrSaldo = snap?.agrSaldo ?? activeQ?.agrSaldo ?? null;
+  const aju = snap?.aju ?? activeQ?.aju ?? null;
+  const aja = activeQ?.aja ?? null;
+  const max = activeQ?.max ?? null;
+  const min = activeQ?.min ?? null;
+  const fec = snap?.fec ?? activeQ?.fec ?? null;
+  const ptax = snap?.ptax ?? activeQ?.ptax ?? null;
+
   const patch: Partial<FichaTecnica> = {};
 
   // 1. Saldo de Agressão (AGRSALDO)
-  if (activeQ.agrSaldo != null && Number.isFinite(activeQ.agrSaldo)) {
-    if (activeQ.agrSaldo > 0) patch.saldo_agressao = 'Positivo';
-    else if (activeQ.agrSaldo < 0) patch.saldo_agressao = 'Negativo';
+  if (agrSaldo != null && Number.isFinite(agrSaldo)) {
+    if (agrSaldo > 0) patch.saldo_agressao = 'Positivo';
+    else if (agrSaldo < 0) patch.saldo_agressao = 'Negativo';
     else patch.saldo_agressao = 'Neutro';
   }
 
@@ -491,7 +522,7 @@ export function deriveFichaFromRtd(params: {
     const corrMap = workspace?.matriz_ativo_fator?.[base] ?? DEFAULT_ATIVO_FATOR_B3[base] ?? {};
     const aligned: string[] = [];
 
-    const diSel = selectRtdQuoteForAsset(payload, 'DI1', preferReplay);
+    const diSel = hasPayload ? selectRtdQuoteForAsset(payload, 'DI1', preferReplay) : null;
     const diMove = diSel?.quote.varPct ?? diSel?.quote.varPts ?? null;
     if (diMove != null && Math.abs(diMove) > 1e-6) {
       if (isFactorAligned(lado, corrMap.DI1FUT ?? (base === 'WIN' || base === 'IND' ? 'INVERSO' : 'DIRETO'), Math.sign(diMove))) {
@@ -500,7 +531,7 @@ export function deriveFichaFromRtd(params: {
     }
 
     if (base !== 'WIN' && base !== 'IND') {
-      const winSel = selectRtdQuoteForAsset(payload, 'WIN', preferReplay);
+      const winSel = hasPayload ? selectRtdQuoteForAsset(payload, 'WIN', preferReplay) : null;
       const winMove = winSel?.quote.varPct ?? winSel?.quote.varPts ?? null;
       if (winMove != null && Math.abs(winMove) > 1e-6) {
         if (isFactorAligned(lado, corrMap.WINFUT ?? 'INVERSO', Math.sign(winMove))) {
@@ -509,8 +540,8 @@ export function deriveFichaFromRtd(params: {
       }
     }
 
-    if (activeQ.agrSaldo != null && Math.abs(activeQ.agrSaldo) > 1e-6) {
-      if (isFactorAligned(lado, 'DIRETO', Math.sign(activeQ.agrSaldo))) {
+    if (agrSaldo != null && Math.abs(agrSaldo) > 1e-6) {
+      if (isFactorAligned(lado, 'DIRETO', Math.sign(agrSaldo))) {
         aligned.push('Saldo Agressão');
       }
     }
@@ -521,18 +552,20 @@ export function deriveFichaFromRtd(params: {
   }
 
   // 3. Ponto de Interesse (Ajuste / Extremidade Máx-Mín / PTEC Fechamento-PTAX)
-  if (entryPrice != null && Number.isFinite(entryPrice) && entryPrice > 0) {
+  const effectiveEntryPrice = entryPrice != null && Number.isFinite(entryPrice) && entryPrice > 0 ? entryPrice : snap?.ult ?? null;
+  if (effectiveEntryPrice != null && Number.isFinite(effectiveEntryPrice) && effectiveEntryPrice > 0) {
     const proximity = base === 'WIN' || base === 'IND' ? 100 : 2.5;
     const pois: string[] = [];
-    const near = (ref: number | null) => ref != null && Number.isFinite(ref) && ref > 0 && Math.abs(entryPrice - ref) <= proximity;
+    const near = (ref: number | null) =>
+      ref != null && Number.isFinite(ref) && ref > 0 && Math.abs(effectiveEntryPrice - ref) <= proximity;
 
-    if (near(activeQ.aju) || near(activeQ.aja)) {
+    if (near(aju) || near(aja)) {
       pois.push('AJUSTE');
     }
-    if (near(activeQ.max) || near(activeQ.min)) {
+    if (near(max) || near(min)) {
       pois.push('EXTREMIDADE');
     }
-    if (near(activeQ.fec) || near(activeQ.ptax)) {
+    if (near(fec) || near(ptax)) {
       pois.push('PTEC');
     }
     if (pois.length > 0) {
@@ -1730,7 +1763,9 @@ def bundle_capture_loop():
     def _finalize_settling(bundle_to_seal):
         if not bundle_to_seal:
             return
-        bundle_to_seal["rtdTicksBySym"] = _rtd_fusion_detach_ticks()
+        if not bundle_to_seal.get("_rtdDetached"):
+            bundle_to_seal["rtdTicksBySym"] = _rtd_fusion_detach_ticks()
+            bundle_to_seal["_rtdDetached"] = True
         with bundle_lock:
             sealed_bundles.append(bundle_to_seal)
 
@@ -1969,6 +2004,8 @@ def bundle_capture_loop():
                             if flat_streak >= 3:
                                 active_bundle["closedMs"] = flat_first_ms or now_ms
                                 _rtd_fusion_mark_exited()
+                                active_bundle["rtdTicksBySym"] = _rtd_fusion_detach_ticks()
+                                active_bundle["_rtdDetached"] = True
                                 settling_bundle = active_bundle
                                 active_bundle = None
                                 flat_streak = 0

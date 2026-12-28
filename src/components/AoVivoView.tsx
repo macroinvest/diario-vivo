@@ -179,6 +179,7 @@ import {
 } from '../utils/localSpeech.ts';
 import {
   disposeLocalSpeechWorker,
+  preloadLocalSpeechWorker,
   transcribeAudioBlobLocally,
   type LocalSpeechProgress,
 } from '../services/localSpeechService.ts';
@@ -589,7 +590,10 @@ export function AoVivoView({
       return '';
     }
   });
-  const [micLevelPct, setMicLevelPct] = useState<number>(0);
+  const micBarSetupRef = useRef<HTMLDivElement | null>(null);
+  const micBarCockpitRef = useRef<HTMLDivElement | null>(null);
+  const micPctTextRef = useRef<HTMLSpanElement | null>(null);
+  const [bundleRetryNonce, setBundleRetryNonce] = useState<number>(0);
   const [micStreamVersion, setMicStreamVersion] = useState<number>(0);
   const [localSttState, setLocalSttState] = useState<LocalSpeechProgress | null>(null);
   const [localDictating, setLocalDictating] = useState(false);
@@ -804,6 +808,7 @@ export function AoVivoView({
       audioBlob: Blob;
       transcript: TranscriptLine[];
       ficha: Operation['ficha'];
+      skipCooldown?: boolean;
     }>
   >([]);
   const idleWhisperRunningRef = useRef(false);
@@ -1143,10 +1148,24 @@ export function AoVivoView({
     return () => md.removeEventListener('devicechange', onChange);
   }, [refreshMicDevices]);
 
-  // Lightweight VU volume meter (pauses automatically when minimized, muted, or away from Ao Vivo)
+  // Lightweight VU volume meter updating DOM refs directly (zero AoVivoView re-renders at 8.3 Hz)
   useEffect(() => {
+    const paintMicBar = (pct: number, active: boolean) => {
+      const widthStr = active ? `${Math.max(4, pct)}%` : '0%';
+      const isHot = pct > 65;
+      for (const el of [micBarSetupRef.current, micBarCockpitRef.current]) {
+        if (!el) continue;
+        el.style.width = widthStr;
+        el.classList.toggle('bg-amber-500', isHot);
+        el.classList.toggle('bg-emerald-500', !isHot);
+      }
+      if (micPctTextRef.current) {
+        micPctTextRef.current.textContent = active ? `${pct}%` : 'OFF';
+      }
+    };
+
     if (!micStreamActive || micMuted || previewHidden || !micStreamRef.current) {
-      setMicLevelPct(0);
+      paintMicBar(0, false);
       return;
     }
     const AudioCtx =
@@ -1174,16 +1193,16 @@ export function AoVivoView({
         }
         const rms = Math.sqrt(sumSq / data.length);
         const pct = Math.min(100, Math.round(rms * 320));
-        setMicLevelPct(pct);
+        paintMicBar(pct, true);
       }, 120);
     } catch {
-      setMicLevelPct(0);
+      paintMicBar(0, false);
     }
     return () => {
       closed = true;
       if (timerId != null) window.clearInterval(timerId);
       if (ctx) void ctx.close().catch(() => {});
-      setMicLevelPct(0);
+      paintMicBar(0, false);
     };
   }, [micStreamActive, micMuted, previewHidden, micStreamVersion]);
 
@@ -1281,7 +1300,10 @@ export function AoVivoView({
     }
     setMicStreamActive(false);
     setMicMuted(false);
-    setMicLevelPct(0);
+    for (const el of [micBarSetupRef.current, micBarCockpitRef.current]) {
+      if (el) el.style.width = '0%';
+    }
+    if (micPctTextRef.current) micPctTextRef.current.textContent = 'OFF';
   }, []);
 
   const stopAllScreens = useCallback(() => {
@@ -1700,8 +1722,14 @@ export function AoVivoView({
       return;
     }
     const lastCloseMs = Math.max(lastClosedTradeMsRef.current ?? 0, bundleLastClosedMsRef.current);
-    // During an active session, wait at least 15s of flat idle time before starting Whisper WASM
-    if (sessionActiveRef.current && lastCloseMs > 0 && Date.now() - lastCloseMs < 15_000) {
+    const head = idleWhisperQueueRef.current[0];
+    // During an active session, wait 15s flat unless the post-trade window already finished (skipCooldown)
+    if (
+      sessionActiveRef.current &&
+      !head?.skipCooldown &&
+      lastCloseMs > 0 &&
+      Date.now() - lastCloseMs < 15_000
+    ) {
       return;
     }
 
@@ -1782,12 +1810,19 @@ export function AoVivoView({
   }, [pendingAudioCount, pumpIdleWhisperQueue]);
 
   const enqueueIdleWhisperAudio = useCallback(
-    (op: Operation, audioBlob: Blob, transcript?: TranscriptLine[], ficha?: Operation['ficha']) => {
+    (
+      op: Operation,
+      audioBlob: Blob,
+      transcript?: TranscriptLine[],
+      ficha?: Operation['ficha'],
+      opts?: { skipCooldown?: boolean }
+    ) => {
       idleWhisperQueueRef.current.push({
         op,
         audioBlob,
         transcript: [...(transcript ?? op.live_transcript ?? [])],
         ficha: { ...(ficha ?? op.ficha ?? {}) },
+        skipCooldown: opts?.skipCooldown,
       });
       setPendingAudioCount(idleWhisperQueueRef.current.length);
       pushFeed('sistema', 'Áudio salvo — transcrição automática (0 tokens) será feita quando você ficar zerado.');
@@ -1817,7 +1852,9 @@ export function AoVivoView({
     if (voiceRecEntry) {
       void stopAudioOnlyRecorder(voiceRecEntry).then((audioBlob) => {
         if (audioBlob) {
-          enqueueIdleWhisperAudio(pending.op, audioBlob, pending.transcript, pending.ficha);
+          enqueueIdleWhisperAudio(pending.op, audioBlob, pending.transcript, pending.ficha, {
+            skipCooldown: true,
+          });
         } else {
           enqueueBackgroundAiFicha(pending.op);
         }
@@ -1993,6 +2030,9 @@ export function AoVivoView({
         });
         syncAllRecorderAudio();
         void refreshMicDevices();
+        if (desktopMode && !sessionActiveRef.current) {
+          preloadLocalSpeechWorker((prog) => setLocalSttState(prog));
+        }
         const activeLabel = stream.getAudioTracks()[0]?.label;
         pushFeed(
           'sistema',
@@ -3476,6 +3516,18 @@ export function AoVivoView({
       // Zero-token local keyframe capture (privacy-masked multi-screen composite)
       captureLiveKeyframesForStep(prevStateForKf, step.nextState, step.opened, Boolean(step.closedDraft), nowMs, iso);
 
+      const contractsReduced =
+        prevStateForKf.inPosition &&
+        step.nextState.inPosition &&
+        (prevStateForKf.currentContratos ?? 0) > (step.nextState.currentContratos ?? 0);
+      const shouldCancelPendingLot =
+        Boolean(step.closedDraft) || !step.nextState.inPosition || contractsReduced;
+
+      if (shouldCancelPendingLot && pendingLotSpeechRef.current?.timer != null) {
+        window.clearTimeout(pendingLotSpeechRef.current.timer);
+        pendingLotSpeechRef.current = null;
+      }
+
       if (step.events.length > 0) {
         setFeed((prev) => [...prev.slice(-90), ...step.events].slice(-100));
         if (voiceEnabledRef.current) {
@@ -3493,7 +3545,7 @@ export function AoVivoView({
               ritmo: activeOp?.ritmo_voz_gestao,
             });
             if (shortEntry) speakPtBr(shortEntry, { interrupt: true });
-          } else if (iaEvents.length > 0) {
+          } else if (iaEvents.length > 0 && !shouldCancelPendingLot) {
             const lotParsed =
               iaEvents.length === 1 ? parseLotAdditionEvent(iaEvents[0].text) : null;
             if (lotParsed) {
@@ -3505,14 +3557,14 @@ export function AoVivoView({
               const timer = window.setTimeout(() => {
                 const curPending = pendingLotSpeechRef.current;
                 pendingLotSpeechRef.current = null;
-                if (curPending && voiceEnabledRef.current) {
+                if (curPending && voiceEnabledRef.current && trackedRef.current.inPosition) {
                   // Interrupt cleanly so rapid lot additions never pile up old speech
                   speakPtBr(
                     buildCoalescedLotSpeech(curPending.from, curPending.to, curPending.total),
                     { interrupt: true }
                   );
                 }
-              }, 1100);
+              }, 450);
               pendingLotSpeechRef.current = {
                 from: mergedFrom,
                 to: lotParsed.to,
@@ -3971,7 +4023,7 @@ export function AoVivoView({
         queueReplayUpload(createdOp, recordedResult.tracks, recordedResult.screenCount);
       }
       if (audioBlob) {
-        enqueueIdleWhisperAudio(createdOp, audioBlob);
+        enqueueIdleWhisperAudio(createdOp, audioBlob, undefined, undefined, { skipCooldown: true });
       } else {
         enqueueBackgroundAiFicha(createdOp);
       }
@@ -4310,7 +4362,7 @@ export function AoVivoView({
                   queueReplayUpload(created, savedRec.tracks, savedRec.screenCount);
                 }
                 if (savedRec.audioBlob) {
-                  enqueueIdleWhisperAudio(created, savedRec.audioBlob);
+                  enqueueIdleWhisperAudio(created, savedRec.audioBlob, undefined, undefined, { skipCooldown: true });
                 } else {
                   enqueueBackgroundAiFicha(created);
                 }
@@ -4414,11 +4466,16 @@ export function AoVivoView({
       setBundleModeActive(false);
       bundleModeActiveRef.current = false;
       setBundleEngineError(reason);
-      if (startAttempts < 4) {
-        retryTimer = window.setTimeout(() => {
-          if (!cancelled) void startBundleEngine();
-        }, 1500);
-      }
+      // Fast retry (1.5s) during startup, then continuous 5s retry while flat/idle so slow Defender/PyInstaller startup never permanently strands the session in browser OCR
+      const delayMs = startAttempts < 4 ? 1500 : 5000;
+      retryTimer = window.setTimeout(() => {
+        if (cancelled) return;
+        if (startAttempts >= 4 && (trackedRef.current.inPosition || bundleInPositionRef.current)) {
+          scheduleRetry(reason);
+          return;
+        }
+        void startBundleEngine();
+      }, delayMs);
     };
 
     const startBundleEngine = async () => {
@@ -4713,6 +4770,7 @@ export function AoVivoView({
     screens.length,
     sensorSlots,
     hfMonitorMap,
+    bundleRetryNonce,
     getVideoForBoletaSlot,
     getOrCreateOcrWorker,
     startAutoRecorder,
@@ -6230,10 +6288,9 @@ export function AoVivoView({
               <div className="space-y-1">
                 <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
                   <div
-                    className={`h-full transition-all duration-100 ${
-                      micLevelPct > 65 ? 'bg-amber-500' : 'bg-emerald-500'
-                    }`}
-                    style={{ width: `${micStreamActive && !micMuted ? Math.max(4, micLevelPct) : 0}%` }}
+                    ref={micBarSetupRef}
+                    className="h-full bg-emerald-500 transition-[width] duration-100"
+                    style={{ width: micStreamActive && !micMuted ? '4%' : '0%' }}
                   />
                 </div>
                 <div className="flex items-center justify-between text-[10px] text-slate-500">
@@ -6487,25 +6544,36 @@ export function AoVivoView({
                   {screens.length}/4 telas
                 </span>
                 {sessionActive && aiEnabled && (
-                  <span
-                    data-testid="live-engine-badge"
-                    title={
-                      bundleModeActive
-                        ? `Conector nativo v${bundleDiag?.connectorVersion || '—'} · ${bundleDiag?.phase || 'IDLE'}${
-                            bundleDiag?.lastError ? ` · Aviso: ${bundleDiag.lastError}` : ''
-                          } · px(G:${bundleDiag?.lastBuyPx ?? 0} R:${bundleDiag?.lastRedPx ?? 0} B:${bundleDiag?.lastBrightPx ?? 0})`
-                        : bundleEngineError || 'Aguardando conector nativo Windows'
-                    }
-                    className={`text-[10px] font-bold px-1.5 py-0.5 rounded shrink-0 ${
-                      bundleModeActive
-                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                        : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                    }`}
-                  >
-                    {bundleModeActive
-                      ? `Nativo ${hfActualHz > 0 ? `${hfActualHz} Hz` : '30/90 Hz'}`
-                      : 'OCR Navegador'}
-                  </span>
+                  <>
+                    <span
+                      data-testid="live-engine-badge"
+                      title={
+                        bundleModeActive
+                          ? `Conector nativo v${bundleDiag?.connectorVersion || '—'} · ${bundleDiag?.phase || 'IDLE'}${
+                              bundleDiag?.lastError ? ` · Aviso: ${bundleDiag.lastError}` : ''
+                            } · px(G:${bundleDiag?.lastBuyPx ?? 0} R:${bundleDiag?.lastRedPx ?? 0} B:${bundleDiag?.lastBrightPx ?? 0})`
+                          : bundleEngineError || 'Aguardando conector nativo Windows'
+                      }
+                      className={`text-[10px] font-bold px-1.5 py-0.5 rounded shrink-0 ${
+                        bundleModeActive
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                          : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                      }`}
+                    >
+                      {bundleModeActive
+                        ? `Nativo ${hfActualHz > 0 ? `${hfActualHz} Hz` : '30/90 Hz'}`
+                        : 'OCR Navegador'}
+                    </span>
+                    {!bundleModeActive && (
+                      <button
+                        type="button"
+                        onClick={() => setBundleRetryNonce((n) => n + 1)}
+                        className="text-[10px] font-semibold px-1.5 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 shrink-0 transition"
+                      >
+                        Ativar Conector 90 Hz
+                      </button>
+                    )}
+                  </>
                 )}
                 {recordingNow && (
                   <span className="text-[10px] font-bold uppercase tracking-wider text-rose-500 animate-pulse shrink-0">
@@ -6852,6 +6920,12 @@ export function AoVivoView({
               data-testid="live-feed-scroll"
               className="h-56 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0B0F14] p-3 space-y-2 text-xs"
             >
+              {desktopMode && tracked.inPosition && micStreamActive && !micMuted && (
+                <div className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse shrink-0" />
+                  <span>Gravando áudio e tela — transcrição automática ao zerar (0 tokens)</span>
+                </div>
+              )}
               {feed.length === 0 ? (
                 <div className="text-slate-500 py-8 text-center">
                   Inicie a sessão para ativar a leitura paralela das telas e a voz da IA em tempo real.
@@ -6909,15 +6983,17 @@ export function AoVivoView({
               >
                 <div className="h-2 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
                   <div
+                    ref={micBarCockpitRef}
                     data-testid="cockpit-mic-vu-bar"
-                    className={`h-full transition-all duration-100 ${
-                      micLevelPct > 65 ? 'bg-amber-500' : 'bg-emerald-500'
-                    }`}
-                    style={{ width: `${micStreamActive && !micMuted ? Math.max(4, micLevelPct) : 0}%` }}
+                    className="h-full bg-emerald-500 transition-[width] duration-100"
+                    style={{ width: micStreamActive && !micMuted ? '4%' : '0%' }}
                   />
                 </div>
-                <span className="text-[10px] font-mono tabular-nums text-slate-500 w-7 text-right shrink-0">
-                  {micStreamActive && !micMuted ? `${micLevelPct}%` : 'OFF'}
+                <span
+                  ref={micPctTextRef}
+                  className="text-[10px] font-mono tabular-nums text-slate-500 w-7 text-right shrink-0"
+                >
+                  {micStreamActive && !micMuted ? 'ON' : 'OFF'}
                 </span>
               </div>
               <button
@@ -6937,7 +7013,9 @@ export function AoVivoView({
                   : localSttState?.status === 'transcribing'
                     ? 'Transcrevendo (0 tokens)...'
                     : micStreamActive && !micMuted
-                      ? 'Sinal ao vivo (0 tokens)'
+                      ? desktopMode
+                        ? 'Gravando voz local (transcreve ao zerar)'
+                        : 'Sinal ao vivo (0 tokens)'
                       : 'Ative para captar voz'}
               </span>
             </div>

@@ -70,6 +70,7 @@ interface WorkerSlot {
   busy: boolean;
   lastPsm: string | null;
   lastWhitelist: string | null;
+  retireOnRelease?: boolean;
 }
 
 interface CachedEntry<T> {
@@ -193,9 +194,19 @@ export class LocalOcrWorker {
 
   async releaseExtraWorkers(): Promise<void> {
     if (this.pool.length <= 1) return;
-    const extras = this.pool.splice(1);
+    const toTerminate: WorkerSlot[] = [];
+    for (let i = this.pool.length - 1; i >= 1; i--) {
+      const slot = this.pool[i];
+      if (slot.busy) {
+        slot.retireOnRelease = true;
+      } else {
+        this.pool.splice(i, 1);
+        toTerminate.push(slot);
+      }
+    }
+    if (toTerminate.length === 0) return;
     await Promise.allSettled(
-      extras.map(async (s) => {
+      toTerminate.map(async (s) => {
         try {
           await s.worker.terminate();
         } catch {
@@ -732,8 +743,15 @@ export class LocalOcrWorker {
   }
 
   private releaseSlot(slot: WorkerSlot): void {
-    if (!this.pool.includes(slot)) {
+    const idx = this.pool.indexOf(slot);
+    if (idx === -1) {
       slot.busy = false;
+      return;
+    }
+    if (slot.retireOnRelease && idx > 0) {
+      this.pool.splice(idx, 1);
+      slot.busy = false;
+      void slot.worker.terminate().catch(() => {});
       return;
     }
     const next = this.waiters.shift();

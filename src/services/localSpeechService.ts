@@ -53,8 +53,25 @@ async function getTranscriber(reportProgress) {
 }
 
 self.onmessage = async (event) => {
-  const { id, pcm } = event.data || {};
-  if (!id || !pcm) return;
+  const { id, type, pcm } = event.data || {};
+  if (!id) return;
+  if (type === 'preload') {
+    try {
+      self.postMessage({ id, type: 'progress', status: 'loading_model' });
+      await getTranscriber((pct) => {
+        self.postMessage({ id, type: 'progress', status: 'loading_model', progressPct: pct });
+      });
+      self.postMessage({ id, type: 'result', text: '' });
+    } catch (err) {
+      self.postMessage({
+        id,
+        type: 'error',
+        error: err && err.message ? String(err.message) : 'Falha ao pré-carregar Whisper local.',
+      });
+    }
+    return;
+  }
+  if (!pcm) return;
   try {
     self.postMessage({ id, type: 'progress', status: 'loading_model' });
     const asr = await getTranscriber((pct) => {
@@ -160,6 +177,31 @@ function getOrCreateWorker(): Worker {
 
 export function isLocalWhisperReady(): boolean {
   return modelLoadedOnce;
+}
+
+/**
+ * Warms up the local Whisper Tiny Web Worker in the background (non-blocking, zero tokens)
+ * so the first post-trade transcription starts immediately without download delay.
+ */
+export function preloadLocalSpeechWorker(onProgress?: (p: LocalSpeechProgress) => void): void {
+  if (typeof window === 'undefined' || modelLoadedOnce) return;
+  try {
+    clearIdleDisposeTimer();
+    const w = getOrCreateWorker();
+    const id = ++reqSeq;
+    pendingMap.set(id, {
+      onProgress,
+      resolve: () => {
+        scheduleIdleDispose();
+      },
+      reject: () => {
+        scheduleIdleDispose();
+      },
+    });
+    w.postMessage({ id, type: 'preload' });
+  } catch {
+    // Non-fatal preload failure — transcribeAudioBlobLocally will retry on demand
+  }
 }
 
 export function disposeLocalSpeechWorker(): void {

@@ -305,4 +305,27 @@ describe('tradeBundleProcessor (Lossless Capture-Only -> Offline High-Precision 
     });
     assert.equal(missingAsset, null);
   });
+
+  it('disambiguates _G_0 vs _F_0 RTD feeds using traded refPrice when both feeds carry live ticks', () => {
+    const disambig = extractMatchedRtdUltimoSamples({
+      rtdTicksBySym: {
+        WDOFUT_G_0: [
+          { tsMs: 1050, ult: 5690.0 }, // far from traded medio 5040.0
+          { tsMs: 1200, ult: 5690.5 },
+        ],
+        WDOFUT_F_0: [
+          { tsMs: 1050, ult: 5039.5 }, // matches traded medio 5040.0
+          { tsMs: 1200, ult: 5040.5 },
+        ],
+      },
+      ativoBase: 'WDO',
+      preferReplay: true,
+      startedMs: 1000,
+      closedMs: 2000,
+      refPrice: 5040.0,
+    });
+    assert.ok(disambig);
+    assert.equal(disambig.symbol, 'WDOFUT_F_0');
+    assert.equal(disambig.samples.length, 2);
+  });
 });

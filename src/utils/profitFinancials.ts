@@ -536,6 +536,20 @@ export function resolveTradeFinancials(params: {
       }
     }
 
+    const exactRefTol = Math.max(0.03, 0.008 * q);
+    let bestExactRefErr = Infinity;
+    for (const refFee of knownRefFees) {
+      const gRawRef = liqProfit + q * refFee;
+      const gSnapRef = Math.round(gRawRef / tickM) * tickM;
+      if (gSnapRef >= liqProfit - 0.05) {
+        const refErr = Math.abs(gRawRef - gSnapRef);
+        if (refErr <= exactRefTol && refErr < bestExactRefErr) {
+          bestExactRefErr = refErr;
+        }
+      }
+    }
+    const hasExactRefFit = Number.isFinite(bestExactRefErr);
+
     const hasCleanRefFit = knownRefFees.some((refFee) => {
       const gRawRef = liqProfit + q * refFee;
       const gSnapRef = Math.round(gRawRef / tickM) * tickM;
@@ -550,11 +564,30 @@ export function resolveTradeFinancials(params: {
       if (gSnap < liqProfit - 0.05) gSnap += tickM;
 
       const snapErr = Math.abs(gRaw - gSnap);
-      const minRefDist = knownRefFees.reduce((m, rf) => Math.min(m, Math.abs(feeVal - rf)), Infinity);
+      let nearestRefFee = knownRefFees[0] ?? feeVal;
+      let minRefDist = Infinity;
+      for (const rf of knownRefFees) {
+        const d = Math.abs(feeVal - rf);
+        if (d < minRefDist) {
+          minRefDist = d;
+          nearestRefFee = rf;
+        }
+      }
+      const gRawNearestRef = liqProfit + q * nearestRefFee;
+      const gSnapNearestRef = Math.round(gRawNearestRef / tickM) * tickM;
+      const nearestRefErr =
+        gSnapNearestRef >= liqProfit - 0.05 ? Math.abs(gRawNearestRef - gSnapNearestRef) : Infinity;
+
+      const failsExactGridVsRef =
+        cleanSamples.length < 3 &&
+        hasExactRefFit &&
+        (snapErr > Math.max(0.06, bestExactRefErr * 3) ||
+          (minRefDist <= 0.35 && nearestRefErr > exactRefTol));
       const isNoisySample =
         feeSource !== 'MANUAL_OVERRIDE' &&
         hasCleanRefFit &&
         (snapErr > Math.max(0.18, 0.05 * q) ||
+          failsExactGridVsRef ||
           (feeSource === 'OPEN_RA_SINGLE' && minRefDist > 0.35) ||
           (cleanSamples.length < 3 && minRefDist > 0.5));
 

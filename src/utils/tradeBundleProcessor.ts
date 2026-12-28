@@ -178,8 +178,9 @@ export function extractMatchedRtdUltimoSamples(params: {
   preferReplay: boolean;
   startedMs: number;
   closedMs: number;
+  refPrice?: number | null;
 }): { symbol: string; samples: DecodedNumericPoint[] } | null {
-  const { rtdTicksBySym, rtdEntrySnapshot, ativoBase, preferReplay, startedMs, closedMs } = params;
+  const { rtdTicksBySym, rtdEntrySnapshot, ativoBase, preferReplay, startedMs, closedMs, refPrice } = params;
   if (!rtdTicksBySym || typeof rtdTicksBySym !== 'object') return null;
 
   const base = (ativoBase || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -194,34 +195,70 @@ export function extractMatchedRtdUltimoSamples(params: {
     .filter((sym) => matchesSym(sym) && Array.isArray(rtdTicksBySym[sym]) && rtdTicksBySym[sym].length > 0);
   if (candidates.length === 0) return null;
 
-  candidates.sort((a, b) => {
-    const aRep = a.toUpperCase().endsWith('_G_0') || Boolean(rtdEntrySnapshot?.[a]?.isReplay);
-    const bRep = b.toUpperCase().endsWith('_G_0') || Boolean(rtdEntrySnapshot?.[b]?.isReplay);
-    const aPref = aRep === preferReplay ? 0 : 1;
-    const bPref = bRep === preferReplay ? 0 : 1;
-    if (aPref !== bPref) return aPref - bPref;
-    return (rtdTicksBySym[b]?.length ?? 0) - (rtdTicksBySym[a]?.length ?? 0);
-  });
-
-  const bestSym = candidates[0];
   const minTs = startedMs - 400;
   const maxTs = closedMs + 250;
-  const samples: DecodedNumericPoint[] = [];
-  for (const t of rtdTicksBySym[bestSym]) {
-    if (
-      t &&
-      typeof t.ult === 'number' &&
-      Number.isFinite(t.ult) &&
-      t.ult > 0 &&
-      t.tsMs >= minTs &&
-      t.tsMs <= maxTs
-    ) {
-      samples.push({ tsMs: t.tsMs, value: t.ult });
+
+  const collectWindow = (sym: string): DecodedNumericPoint[] => {
+    const out: DecodedNumericPoint[] = [];
+    for (const t of rtdTicksBySym[sym] || []) {
+      if (
+        t &&
+        typeof t.ult === 'number' &&
+        Number.isFinite(t.ult) &&
+        t.ult > 0 &&
+        t.tsMs >= minTs &&
+        t.tsMs <= maxTs
+      ) {
+        out.push({ tsMs: t.tsMs, value: t.ult });
+      }
     }
-  }
-  if (samples.length === 0) return null;
-  samples.sort((a, b) => a.tsMs - b.tsMs);
-  return { symbol: bestSym, samples };
+    return out;
+  };
+
+  const hasValidRef = refPrice != null && Number.isFinite(refPrice) && refPrice > 0;
+  const refTol = hasValidRef ? refPrice! * 0.02 : 0;
+
+  const scored = candidates
+    .map((sym) => {
+      const samples = collectWindow(sym);
+      const isRep = sym.toUpperCase().endsWith('_G_0') || Boolean(rtdEntrySnapshot?.[sym]?.isReplay);
+      const modePenalty = isRep === preferReplay ? 0 : 1;
+      let priceMatched = true;
+      let priceDist = 0;
+      if (hasValidRef) {
+        const prices =
+          samples.length > 0
+            ? samples.map((s) => s.value)
+            : rtdEntrySnapshot?.[sym]?.ult && rtdEntrySnapshot[sym].ult! > 0
+              ? [rtdEntrySnapshot[sym].ult!]
+              : [];
+        const med = computeRobustMedian(prices);
+        if (med != null) {
+          priceDist = Math.abs(med - refPrice!);
+          priceMatched = priceDist <= refTol;
+        }
+      }
+      return { sym, samples, modePenalty, priceMatched, priceDist };
+    })
+    .filter((c) => c.samples.length > 0);
+
+  if (scored.length === 0) return null;
+
+  scored.sort((a, b) => {
+    // Disambiguate _G_0 vs _F_0 by traded price proximity when one matches medio and the other is far off
+    if (hasValidRef && a.priceMatched !== b.priceMatched) {
+      return a.priceMatched ? -1 : 1;
+    }
+    if (a.modePenalty !== b.modePenalty) return a.modePenalty - b.modePenalty;
+    if (hasValidRef && Math.abs(a.priceDist - b.priceDist) > refTol * 0.25) {
+      return a.priceDist - b.priceDist;
+    }
+    return b.samples.length - a.samples.length;
+  });
+
+  const best = scored[0];
+  best.samples.sort((a, b) => a.tsMs - b.tsMs);
+  return { symbol: best.sym, samples: best.samples };
 }
 
 /**
@@ -394,6 +431,7 @@ export function reconstructTradeFromBundle(input: DecodedTradeBundleInput): Reco
     preferReplay: input.preferReplay ?? mode === 'TREINO',
     startedMs,
     closedMs: safeClosedMs,
+    refPrice,
   });
 
   // Prefer exact in-process RTD ticks for ultimo (zero OCR error, <0.5ms latency); fall back to OCR stream

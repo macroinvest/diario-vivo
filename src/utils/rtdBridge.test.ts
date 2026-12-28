@@ -242,14 +242,15 @@ describe('rtdBridge', () => {
     assert.doesNotMatch(py, /flip_candidate_side/);
   });
 
-  it('tracks connector version 1.0.12, tolerates transient localhost failures, exposes pill diagnostics, and eliminates DWM/CPU stalls', () => {
-    assert.equal(CONNECTOR_VERSION, '1.0.12');
+  it('tracks connector version 1.0.13, tolerates transient localhost failures, exposes pill diagnostics, detaches RTD immediately on 3-tick exit, and eliminates DWM/CPU stalls', () => {
+    assert.equal(CONNECTOR_VERSION, '1.0.13');
     assert.equal(shouldMarkBridgeUnreachable(1), false);
     assert.equal(shouldMarkBridgeUnreachable(2), false);
     assert.equal(shouldMarkBridgeUnreachable(3), true);
 
     const py = buildWindowsRtdBridgeScript(8765);
-    assert.match(py, /CONNECTOR_VERSION = "1\.0\.12"/);
+    assert.match(py, /CONNECTOR_VERSION = "1\.0\.13"/);
+    assert.match(py, /_rtdDetached/);
     assert.match(py, /POLL_INTERVAL_IDLE_SEC = 0\.20/);
     assert.match(py, /POLL_INTERVAL_ACTIVE_SEC = 0\.025/);
     assert.match(py, /MsgWaitForMultipleObjects/);
@@ -286,6 +287,32 @@ describe('rtdBridge', () => {
     assert.match(py, /lastBrightPx/);
     assert.match(py, /roiGen/);
     assert.match(py, /d_bright_ratio < 0\.25/);
+  });
+
+  it('derives Ficha Tecnica context directly from frozen rtdEntrySnapshot when live payload is absent', () => {
+    const patch = deriveFichaFromRtd({
+      payload: null,
+      rtdEntrySnapshot: {
+        WDOFUT_G_0: {
+          symbol: 'WDOFUT_G_0',
+          ult: 5040.0,
+          ocp: 5039.5,
+          ovd: 5040.0,
+          ptax: 5039.0,
+          aju: 5041.0,
+          fec: 5045.0,
+          agrSaldo: -1250,
+          isReplay: true,
+        },
+      },
+      ativoBase: 'WDO',
+      lado: 'VENDA',
+      entryPrice: 5040.0,
+      preferReplay: true,
+    });
+    assert.equal(patch.saldo_agressao, 'Negativo');
+    assert.deepEqual(patch.alinhamento_interno, ['Saldo Agressão']);
+    assert.deepEqual(patch.ponto_interesse, ['AJUSTE', 'PTEC']);
   });
 });
 
