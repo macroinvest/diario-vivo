@@ -1,5 +1,12 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js';
+import {
+  GoogleAuthProvider,
+  onAuthStateChanged,
+  signInWithCredential,
+  signInWithPopup,
+  signOut,
+  type User,
+} from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js';
 import { doc, getDoc, serverTimestamp, setDoc } from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js';
 import {
   auth,
@@ -11,6 +18,7 @@ import {
   OperationType,
 } from '../firebase.ts';
 import type { ThemeMode } from '../types/diario.ts';
+import { getDesktopApi } from '../utils/desktopBridge.ts';
 
 function formatGoogleAuthError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err ?? '');
@@ -36,8 +44,10 @@ interface AuthContextValue {
   user: User | null;
   authReady: boolean;
   signingIn: boolean;
+  waitingExternalAuth: boolean;
   authError: string | null;
   loginWithGoogle: () => Promise<void>;
+  cancelLogin: () => void;
   logout: () => Promise<void>;
 }
 
@@ -47,6 +57,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
+  const [waitingExternalAuth, setWaitingExternalAuth] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -106,7 +117,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const loginWithGoogle = async () => {
     setAuthError(null);
     setSigningIn(true);
+    const desktopApi = getDesktopApi();
     try {
+      if (desktopApi?.startGoogleSignIn) {
+        setWaitingExternalAuth(true);
+        const res = await desktopApi.startGoogleSignIn();
+        setWaitingExternalAuth(false);
+        if (!res.ok) {
+          if (res.error && res.error !== 'Login cancelado.') {
+            setAuthError(formatGoogleAuthError(res.error));
+          }
+          return;
+        }
+        const credential = GoogleAuthProvider.credential(res.idToken || null, res.accessToken || null);
+        await signInWithCredential(auth, credential);
+        return;
+      }
       await signInWithPopup(auth, googleProvider);
     } catch (err) {
       const code = String((err as { code?: string } | null)?.code ?? '');
@@ -114,8 +140,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setAuthError(formatGoogleAuthError(err));
       }
     } finally {
+      setWaitingExternalAuth(false);
       setSigningIn(false);
     }
+  };
+
+  const cancelLogin = () => {
+    const desktopApi = getDesktopApi();
+    if (desktopApi?.cancelGoogleSignIn) {
+      void desktopApi.cancelGoogleSignIn();
+    }
+    setWaitingExternalAuth(false);
+    setSigningIn(false);
   };
 
   const logout = async () => {
@@ -128,8 +164,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         user,
         authReady,
         signingIn,
+        waitingExternalAuth,
         authError,
         loginWithGoogle,
+        cancelLogin,
         logout,
       }}
     >

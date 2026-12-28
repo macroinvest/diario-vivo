@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   formatDesktopDisplayLabel,
   matchDesktopDisplayForSlot,
+  parseDesktopAuthHandoffParams,
   resolveWorkspaceDesktopAssignments,
   sanitizeDesktopReplayFileName,
   type DesktopDisplaySource,
@@ -121,5 +122,18 @@ describe('desktopBridge', () => {
       sanitizeDesktopReplayFileName('../../evil/2026-12-28_WDO:1?.webm'),
       '._._evil_2026-12-28_WDO_1_.webm'
     );
+  });
+
+  it('strictly validates desktop auth loopback handoff query parameters', () => {
+    const validState = '0123456789abcdef0123456789abcdef0123456789abcdef';
+    assert.deepEqual(
+      parseDesktopAuthHandoffParams(`?desktop_auth_port=54321&desktop_auth_state=${validState}`),
+      { port: 54321, state: validState }
+    );
+    assert.equal(parseDesktopAuthHandoffParams(`?desktop_auth_port=80&desktop_auth_state=${validState}`), null);
+    assert.equal(parseDesktopAuthHandoffParams(`?desktop_auth_port=70000&desktop_auth_state=${validState}`), null);
+    assert.equal(parseDesktopAuthHandoffParams('?desktop_auth_port=54321&desktop_auth_state=short'), null);
+    assert.equal(parseDesktopAuthHandoffParams('?desktop_auth_port=abc&desktop_auth_state=' + validState), null);
+    assert.equal(parseDesktopAuthHandoffParams(''), null);
   });
 });

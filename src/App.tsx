@@ -20,6 +20,7 @@ import { db, ensureFirestoreOnline, formatFirestoreErrorForUser } from './fireba
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { AuthProvider, useAuth } from './contexts/AuthContext.tsx';
 import { LoginScreen } from './components/LoginScreen.tsx';
+import { DesktopAuthHandoff } from './components/DesktopAuthHandoff.tsx';
 import { AoVivoView } from './components/AoVivoView.tsx';
 import { AnalyticsView } from './components/AnalyticsView.tsx';
 import { OperationsView } from './components/OperationsView.tsx';
@@ -59,7 +60,7 @@ import type {
 } from './types/diario.ts';
 import { makeSafeId, reconcileExecutions } from './utils/tradingMath.ts';
 import { canUpgradeAuditSource, type ProfitAuditSource } from './utils/profitAudit.ts';
-import { getDesktopApi, type DesktopUpdateState } from './utils/desktopBridge.ts';
+import { getDesktopApi, parseDesktopAuthHandoffParams, type DesktopUpdateState } from './utils/desktopBridge.ts';
 
 const NAV_TABS: Array<{ id: TabId; label: string; icon: typeof Radio; shortcut: string }> = [
   { id: 'live', label: 'Ao Vivo', icon: Radio, shortcut: 'Alt+1' },
@@ -946,6 +947,19 @@ function DiarioVivoShell() {
 }
 
 export default function App() {
+  const handoff =
+    typeof window !== 'undefined' && !getDesktopApi()
+      ? parseDesktopAuthHandoffParams(window.location.search)
+      : null;
+
+  if (handoff) {
+    return (
+      <ErrorBoundary>
+        <DesktopAuthHandoff port={handoff.port} state={handoff.state} />
+      </ErrorBoundary>
+    );
+  }
+
   return (
     <ErrorBoundary>
       <AuthProvider>

@@ -31,8 +31,17 @@ declare module 'https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js' {
     readonly currentUser: User | null;
   }
 
+  export interface OAuthCredential {
+    readonly providerId: string;
+    readonly signInMethod: string;
+    readonly idToken?: string;
+    readonly accessToken?: string;
+  }
+
   export class GoogleAuthProvider {
     setCustomParameters(customOAuthParameters: Record<string, string>): this;
+    static credential(idToken?: string | null, accessToken?: string | null): OAuthCredential;
+    static credentialFromResult(result: UserCredential): OAuthCredential | null;
   }
 
   export interface UserCredential {
@@ -48,6 +57,7 @@ declare module 'https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js' {
     completed?: () => void
   ): () => void;
   export function signInWithPopup(auth: Auth, provider: GoogleAuthProvider): Promise<UserCredential>;
+  export function signInWithCredential(auth: Auth, credential: OAuthCredential): Promise<UserCredential>;
   export function signOut(auth: Auth): Promise<void>;
 }
 

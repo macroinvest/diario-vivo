@@ -1,6 +1,6 @@
 {
   "name": "diario-vivo-desktop",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Diário Vivo Desktop para Windows — captura automática multi-tela, replays locais automáticos e auto-update.",
   "main": "main.cjs",
   "private": true,

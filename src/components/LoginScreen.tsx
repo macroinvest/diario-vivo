@@ -2,7 +2,7 @@ import { ArrowRight, BarChart3, BookOpenCheck, ShieldCheck, UploadCloud } from '
 import { useAuth } from '../contexts/AuthContext.tsx';
 
 export function LoginScreen() {
-  const { loginWithGoogle, signingIn, authError } = useAuth();
+  const { loginWithGoogle, cancelLogin, signingIn, waitingExternalAuth, authError } = useAuth();
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-[#0B0F14] text-slate-900 dark:text-slate-100 flex flex-col">
@@ -46,10 +46,30 @@ export function LoginScreen() {
               disabled={signingIn}
               className="inline-flex items-center gap-2.5 rounded-lg bg-emerald-600 dark:bg-emerald-500 text-white dark:text-slate-950 px-6 py-3 text-sm font-bold hover:opacity-90 disabled:opacity-60 transition"
             >
-              {signingIn ? 'Abrindo login...' : 'Começar com Google'}
+              {waitingExternalAuth
+                ? 'Aguardando login no navegador...'
+                : signingIn
+                  ? 'Abrindo login...'
+                  : 'Começar com Google'}
               <ArrowRight className="w-4 h-4" />
             </button>
+            {waitingExternalAuth && (
+              <button
+                type="button"
+                onClick={cancelLogin}
+                className="rounded-lg border border-slate-300 dark:border-slate-700 px-4 py-3 text-xs font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
+              >
+                Cancelar
+              </button>
+            )}
           </div>
+
+          {waitingExternalAuth && (
+            <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300 px-4 py-3 text-xs max-w-xl leading-relaxed">
+              Abrimos seu navegador padrão (Chrome/Edge/Brave) para login seguro com Google. Clique em{' '}
+              <strong>Continuar com Google</strong> lá e volte para cá automaticamente.
+            </div>
+          )}
 
           {authError && (
             <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300 px-4 py-3 text-sm max-w-xl">

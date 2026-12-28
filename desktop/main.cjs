@@ -1,6 +1,8 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
+const http = require('node:http');
 const path = require('node:path');
 const { Readable } = require('node:stream');
 const {
@@ -543,6 +545,203 @@ function registerIpcHandlers() {
     }
     return false;
   });
+
+  ipcMain.handle('desktop:google-sign-in', async (event) => {
+    assertTrustedIpc(event);
+    return startExternalGoogleSignIn();
+  });
+
+  ipcMain.handle('desktop:cancel-google-sign-in', (event) => {
+    assertTrustedIpc(event);
+    cancelActiveExternalGoogleSignIn();
+    return true;
+  });
+}
+
+let activeAuthSession = null;
+
+function cancelActiveExternalGoogleSignIn() {
+  if (!activeAuthSession) return;
+  const sessionToClose = activeAuthSession;
+  activeAuthSession = null;
+  clearTimeout(sessionToClose.timer);
+  try {
+    sessionToClose.server.close();
+  } catch {
+    // Ignore close error
+  }
+  sessionToClose.resolve({ ok: false, error: 'Login cancelado.' });
+}
+
+function escapeAuthHtml(value) {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function buildAuthCallbackHtml(success, message) {
+  const accent = success ? '#10B981' : '#F43F5E';
+  const title = success ? 'Login concluído!' : 'Falha no login';
+  const body = escapeAuthHtml(message);
+  return `<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Diário Vivo — ${title}</title>
+  <style>
+    body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0B0F14;color:#E2E8F0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:24px;}
+    .card{max-width:440px;width:100%;background:#11161E;border:1px solid #1E293B;border-radius:16px;padding:32px;text-align:center;box-shadow:0 20px 50px rgba(0,0,0,.45);}
+    .badge{width:48px;height:48px;border-radius:12px;background:${accent}22;color:${accent};font-weight:800;font-size:22px;display:inline-flex;align-items:center;justify-content:center;margin-bottom:16px;}
+    h1{margin:0 0 10px;font-size:20px;font-weight:700;color:#F8FAFC;}
+    p{margin:0;font-size:14px;line-height:1.55;color:#94A3B8;}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">${success ? '✓' : '!'}</div>
+    <h1>${title}</h1>
+    <p>${body}</p>
+  </div>
+  ${success ? '<script>setTimeout(function(){try{window.close();}catch(e){}},1200);</script>' : ''}
+</body>
+</html>`;
+}
+
+function safeStateMatch(expectedHex, received) {
+  if (typeof received !== 'string' || !expectedHex) return false;
+  const a = Buffer.from(expectedHex, 'utf8');
+  const b = Buffer.from(received, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function focusMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function startExternalGoogleSignIn() {
+  cancelActiveExternalGoogleSignIn();
+
+  return new Promise((resolve) => {
+    const state = crypto.randomBytes(24).toString('hex');
+    let settled = false;
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (activeAuthSession && activeAuthSession.server === server) {
+        activeAuthSession = null;
+      }
+      clearTimeout(timer);
+      try {
+        server.close();
+      } catch {
+        // Ignore close error
+      }
+      focusMainWindow();
+      resolve(result);
+    };
+
+    const server = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+      if (reqUrl.pathname !== '/callback') {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Not found');
+        return;
+      }
+
+      if (req.method === 'POST') {
+        const chunks = [];
+        let total = 0;
+        let aborted = false;
+
+        req.on('data', (chunk) => {
+          total += chunk.length;
+          if (total > 64 * 1024) {
+            aborted = true;
+            res.writeHead(413, { 'Content-Type': 'text/plain; charset=utf-8' });
+            res.end('Payload too large');
+            req.destroy();
+            return;
+          }
+          chunks.push(chunk);
+        });
+
+        req.on('end', () => {
+          if (aborted) return;
+          const rawBody = Buffer.concat(chunks).toString('utf8');
+          const params = new URLSearchParams(rawBody);
+          const gotState = params.get('state') || '';
+          if (!safeStateMatch(state, gotState)) {
+            res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' });
+            res.end(buildAuthCallbackHtml(false, 'Sessão de login inválida ou expirada. Volte ao Diário Vivo e tente novamente.'));
+            return;
+          }
+
+          const errMsg = (params.get('error') || '').trim();
+          const idToken = (params.get('idToken') || '').trim();
+          const accessToken = (params.get('accessToken') || '').trim();
+
+          if (errMsg || (!idToken && !accessToken)) {
+            const msg = errMsg || 'O Google não retornou as credenciais esperadas.';
+            res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+            res.end(buildAuthCallbackHtml(false, msg));
+            finish({ ok: false, error: msg });
+            return;
+          }
+
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.end(buildAuthCallbackHtml(true, 'Sua conta Google foi conectada com sucesso. Você já pode fechar esta aba e voltar ao Diário Vivo.'));
+          finish({ ok: true, idToken: idToken || undefined, accessToken: accessToken || undefined });
+        });
+        return;
+      }
+
+      if (req.method === 'GET') {
+        const gotState = reqUrl.searchParams.get('state') || '';
+        const errMsg = (reqUrl.searchParams.get('error') || '').trim();
+        if (safeStateMatch(state, gotState) && errMsg) {
+          res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(buildAuthCallbackHtml(false, errMsg));
+          finish({ ok: false, error: errMsg });
+          return;
+        }
+      }
+
+      res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Method not allowed');
+    });
+
+    const timer = setTimeout(() => {
+      finish({ ok: false, error: 'Tempo esgotado aguardando login no navegador. Tente novamente.' });
+    }, 3 * 60 * 1000);
+
+    server.on('error', (err) => {
+      finish({ ok: false, error: err instanceof Error ? err.message : 'Falha ao iniciar retorno de login local.' });
+    });
+
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      if (!addr || typeof addr === 'string') {
+        finish({ ok: false, error: 'Porta local indisponível para autenticação.' });
+        return;
+      }
+      activeAuthSession = { server, timer, resolve: finish };
+      const authUrl = `${CONFIG.appUrl.replace(/\/+$/, '')}/?desktop_auth_port=${addr.port}&desktop_auth_state=${state}`;
+      shell.openExternal(authUrl).catch((err) => {
+        finish({
+          ok: false,
+          error: err instanceof Error ? `Não foi possível abrir o navegador: ${err.message}` : 'Não foi possível abrir o navegador padrão.',
+        });
+      });
+    });
+  });
 }
 
 function createMainWindow() {
@@ -665,6 +864,10 @@ if (!gotSingleLock) {
     if (process.platform !== 'darwin') {
       app.quit();
     }
+  });
+
+  app.on('before-quit', () => {
+    cancelActiveExternalGoogleSignIn();
   });
 
   app.on('activate', () => {

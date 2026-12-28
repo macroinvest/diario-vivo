@@ -73,6 +73,13 @@ export interface DesktopAppInfo {
   releasesUrl?: string;
 }
 
+export interface DesktopGoogleSignInResult {
+  ok: boolean;
+  idToken?: string;
+  accessToken?: string;
+  error?: string;
+}
+
 export interface DiarioDesktopAPI {
   isDesktop: true;
   platform: string;
@@ -87,6 +94,8 @@ export interface DiarioDesktopAPI {
   checkForUpdates: () => Promise<DesktopUpdateState>;
   downloadUpdate: () => Promise<DesktopUpdateState>;
   installUpdateNow: () => Promise<boolean>;
+  startGoogleSignIn?: () => Promise<DesktopGoogleSignInResult>;
+  cancelGoogleSignIn?: () => Promise<boolean>;
   onUpdateStatus: (cb: (state: DesktopUpdateState) => void) => () => void;
 }
 
@@ -255,4 +264,28 @@ export function getDesktopDownloadUrl(overrideUrl?: string | null): string {
     return envUrl.trim();
   }
   return DEFAULT_DESKTOP_RELEASES_URL;
+}
+
+export interface DesktopAuthHandoffParams {
+  port: number;
+  state: string;
+}
+
+/**
+ * Parses and strictly validates the Electron desktop loopback OAuth handoff query params.
+ * Accepts only unprivileged TCP ports (1024..65535) and hex state tokens (32..128 chars).
+ */
+export function parseDesktopAuthHandoffParams(search: string): DesktopAuthHandoffParams | null {
+  try {
+    const params = new URLSearchParams(search || '');
+    const rawPort = (params.get('desktop_auth_port') || '').trim();
+    const state = (params.get('desktop_auth_state') || '').trim();
+    if (!/^\d{4,5}$/.test(rawPort)) return null;
+    const port = Number(rawPort);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) return null;
+    if (!/^[a-f0-9]{32,128}$/i.test(state)) return null;
+    return { port, state };
+  } catch {
+    return null;
+  }
 }

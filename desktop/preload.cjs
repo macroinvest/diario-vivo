@@ -22,6 +22,9 @@ contextBridge.exposeInMainWorld('diarioDesktop', {
   downloadUpdate: () => ipcRenderer.invoke('desktop:download-update'),
   installUpdateNow: () => ipcRenderer.invoke('desktop:install-update'),
 
+  startGoogleSignIn: () => ipcRenderer.invoke('desktop:google-sign-in'),
+  cancelGoogleSignIn: () => ipcRenderer.invoke('desktop:cancel-google-sign-in'),
+
   onUpdateStatus: (callback) => {
     if (typeof callback !== 'function') return () => {};
     const listener = (_event, state) => {
