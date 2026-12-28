@@ -222,7 +222,8 @@ export class LocalOcrWorker {
   async readPriceFromBuffer(
     img: RgbaBuffer,
     ativoBase: string,
-    hash?: string
+    hash?: string,
+    cacheKind: 'ultimo' | 'medio' = 'ultimo'
   ): Promise<{ value: number | null; raw: string; source: 'HASH_CACHE' | 'FAST_DIGIT' | 'TESSERACT_QUEUE' }> {
     const h = hash || computeRoiChangeHash(img, false);
     const fast = this.tryFastDecodeBuffer('ultimo', img, h);
@@ -236,32 +237,60 @@ export class LocalOcrWorker {
       wide && img.width - Math.round(img.width * 0.36) >= 48
         ? sliceCanvasRight(prepared.canvas, 0.36)
         : null;
-    const targetData = rightSlice ? rightSlice.imageData : prepared.imageData;
-    const stats = computeLumaStats(targetData);
-    if (stats.pmax < 75 && stats.mean < 42) {
-      return { value: null, raw: '', source: 'TESSERACT_QUEUE' };
-    }
-    const canvas = buildStandardOcrCanvas(targetData);
-    const raw = await this.runLineOcr(canvas, '0123456789., ', this.psmSingleLine);
-    const value = parsePriceOcr(raw);
-    const cacheKey = `ultimo|${h}`;
-    if (value != null && (!ativoBase || value > 0)) {
-      this.hfValueCache.set(cacheKey, value, raw);
-      if (/^\d[\d.,\s]*$/.test(raw.trim())) {
-        this.fastPriceReader.learn(targetData, raw);
+    const candidates = rightSlice
+      ? [
+          { canvas: rightSlice.canvas, data: rightSlice.imageData },
+          { canvas: prepared.canvas, data: prepared.imageData },
+        ]
+      : [{ canvas: prepared.canvas, data: prepared.imageData }];
+
+    let lastRaw = '';
+    for (const item of candidates) {
+      const stats = computeLumaStats(item.data);
+      if (stats.pmax < 75 && stats.mean < 42) continue;
+      const canvas = buildStandardOcrCanvas(item.data);
+      const raw = await this.runLineOcr(canvas, '0123456789., ', this.psmSingleLine);
+      lastRaw = raw;
+      const value = parsePriceOcr(raw);
+      const cacheKey = `${cacheKind}|${h}`;
+      if (value != null && (!ativoBase || value > 0)) {
+        this.hfValueCache.set(cacheKey, value, raw);
+        this.hfValueCache.set(`ultimo|${h}`, value, raw);
+        if (/^\d[\d.,\s]*$/.test(raw.trim())) {
+          this.fastPriceReader.learn(item.data, raw);
+        }
+        return { value, raw, source: 'TESSERACT_QUEUE' };
       }
-      return { value, raw, source: 'TESSERACT_QUEUE' };
+      if (stats.mean < 145) {
+        const glyphCanvas = buildGlyphOcrCanvas(item.canvas, item.data);
+        const rawGlyph = await this.runLineOcr(glyphCanvas, '0123456789., ', this.psmSingleLine);
+        const valGlyph = parsePriceOcr(rawGlyph);
+        if (valGlyph != null && (!ativoBase || valGlyph > 0)) {
+          this.hfValueCache.set(cacheKey, valGlyph, rawGlyph);
+          this.hfValueCache.set(`ultimo|${h}`, valGlyph, rawGlyph);
+          return { value: valGlyph, raw: rawGlyph, source: 'TESSERACT_QUEUE' };
+        }
+      }
     }
-    return { value: null, raw, source: 'TESSERACT_QUEUE' };
+    return { value: null, raw: lastRaw, source: 'TESSERACT_QUEUE' };
   }
 
   async readMoneyFromBuffer(
     img: RgbaBuffer,
-    hash?: string
+    hash?: string,
+    cacheKind: 'res_aberto' | 'res_dia' = 'res_aberto'
   ): Promise<{ value: number | null; raw: string; source: 'HASH_CACHE' | 'FAST_DIGIT' | 'TESSERACT_QUEUE' }> {
     const h = hash || computeRoiChangeHash(img, true);
-    const fast = this.tryFastDecodeBuffer('res_aberto', img, h);
-    if (fast) return fast;
+    const cacheKey = `${cacheKind}|${h}`;
+    const cachedKind = this.hfValueCache.get(cacheKey);
+    if (cachedKind && cachedKind.value != null) {
+      this.fastHitCount += 1;
+      return { value: cachedKind.value, raw: cachedKind.raw, source: 'HASH_CACHE' };
+    }
+    if (cacheKind === 'res_aberto') {
+      const fast = this.tryFastDecodeBuffer('res_aberto', img, h);
+      if (fast) return fast;
+    }
 
     const prepared = this.createCanvasFromBuffer(img);
     if (!prepared) return { value: null, raw: '', source: 'TESSERACT_QUEUE' };
@@ -271,24 +300,127 @@ export class LocalOcrWorker {
       wide && img.width - Math.round(img.width * 0.36) >= 48
         ? sliceCanvasRight(prepared.canvas, 0.36)
         : null;
-    const targetData = rightSlice ? rightSlice.imageData : prepared.imageData;
-    const isRed = detectRedText(targetData);
-    const stats = computeLumaStats(targetData);
-    if (!isRed && stats.pmax < 75 && stats.mean < 42) {
-      return { value: null, raw: '', source: 'TESSERACT_QUEUE' };
-    }
-    const canvas = buildStandardOcrCanvas(targetData);
-    const raw = await this.runLineOcr(canvas, '0123456789R$.,-+–— ', this.psmSingleLine);
-    const value = parseMoneyOcr(raw, isRed);
-    const cacheKey = `res_aberto|${h}`;
-    if (value != null) {
-      this.hfValueCache.set(cacheKey, value, raw);
-      if (/^(?:(?:US|R)\s*[$S]\s*)?[-–—+]?\s*\d[\d.,\s]*$/i.test(raw.trim())) {
-        this.fastMoneyReader.learn(targetData, raw);
+    const candidates = rightSlice ? [rightSlice.imageData, prepared.imageData] : [prepared.imageData];
+
+    let lastRaw = '';
+    for (const targetData of candidates) {
+      const isRed = detectRedText(targetData);
+      const stats = computeLumaStats(targetData);
+      if (!isRed && stats.pmax < 75 && stats.mean < 42) continue;
+      const canvas = buildStandardOcrCanvas(targetData);
+      const raw = await this.runLineOcr(canvas, '0123456789R$.,-+–— ', this.psmSingleLine);
+      lastRaw = raw;
+      const value = parseMoneyOcr(raw, isRed);
+      if (value != null) {
+        this.hfValueCache.set(cacheKey, value, raw);
+        if (cacheKind === 'res_aberto') {
+          this.hfValueCache.set(`res_aberto|${h}`, value, raw);
+        }
+        if (/^(?:(?:US|R)\s*[$S]\s*)?[-–—+]?\s*\d[\d.,\s]*$/i.test(raw.trim())) {
+          this.fastMoneyReader.learn(targetData, raw);
+        }
+        return { value, raw, source: 'TESSERACT_QUEUE' };
       }
-      return { value, raw, source: 'TESSERACT_QUEUE' };
     }
-    return { value: null, raw, source: 'TESSERACT_QUEUE' };
+    return { value: null, raw: lastRaw, source: 'TESSERACT_QUEUE' };
+  }
+
+  async readQtdFromBuffer(
+    img: RgbaBuffer,
+    allowColorDigit = true,
+    hash?: string
+  ): Promise<QtdOcrReading> {
+    const prepared = this.createCanvasFromBuffer(img);
+    if (!prepared) {
+      return { state: 'UNKNOWN', qty: null, raw: '', diffRatio: 0, pillSide: null };
+    }
+
+    const cacheKey = `qtd_buf|${allowColorDigit ? 1 : 0}`;
+    const frameSig = hash || computeFastFrameSignature(prepared.imageData);
+    const cached = this.getCached<QtdOcrReading>(cacheKey, frameSig);
+    if (cached) return cached;
+
+    const wide = isWideBoletaRow(img.width, img.height);
+    const rightSlice =
+      wide && img.width - Math.round(img.width * 0.56) >= 44
+        ? sliceCanvasRight(prepared.canvas, 0.56)
+        : null;
+    const rCanvas = rightSlice ? rightSlice.canvas : prepared.canvas;
+    const rData = rightSlice ? rightSlice.imageData : prepared.imageData;
+
+    const stats = computeLumaStats(rData);
+    const pillSide = detectPillSide(rData);
+
+    if (stats.pmax < 112 && stats.mean < 80) {
+      const zeroRes: QtdOcrReading = { state: 'ZERADO', qty: 0, raw: '-', diffRatio: 1, pillSide };
+      this.setCached(cacheKey, frameSig, zeroRes);
+      return zeroRes;
+    }
+
+    const whitelist = '0123456789CVcvIl|-–—';
+    const glyphCanvas = buildGlyphOcrCanvas(rCanvas, rData);
+    const raw1 = (await this.runLineOcr(glyphCanvas, whitelist, this.psmSingleLine)).replace(/\s+/g, '');
+    const p1 = parseQtdText(raw1, {
+      meanLuma: stats.mean,
+      p75: stats.p75,
+      pillSide,
+      allowColorDigit,
+      diffRatio: 1,
+      hasBaseline: false,
+      isWide: wide,
+    });
+    if (p1.state === 'COMPRA' || p1.state === 'VENDA') {
+      const res: QtdOcrReading = {
+        state: p1.state,
+        qty: p1.qty,
+        raw: p1.normalized,
+        diffRatio: 1,
+        pillSide,
+      };
+      this.setCached(cacheKey, frameSig, res);
+      return res;
+    }
+
+    const r2 = (await this.runLineOcr(buildStandardOcrCanvas(rData), whitelist, this.psmSingleLine)).replace(/\s+/g, '');
+    const p2 = parseQtdText(r2, {
+      meanLuma: stats.mean,
+      p75: stats.p75,
+      pillSide,
+      allowColorDigit,
+      diffRatio: 1,
+      hasBaseline: false,
+      isWide: wide,
+    });
+    if (p2.state === 'COMPRA' || p2.state === 'VENDA') {
+      const res: QtdOcrReading = {
+        state: p2.state,
+        qty: p2.qty,
+        raw: p2.normalized,
+        diffRatio: 1,
+        pillSide,
+      };
+      this.setCached(cacheKey, frameSig, res);
+      return res;
+    }
+
+    const finalParsed = parseQtdText(p1.normalized || r2, {
+      meanLuma: stats.mean,
+      p75: stats.p75,
+      pillSide,
+      allowColorDigit,
+      diffRatio: 1,
+      hasBaseline: false,
+      isWide: wide,
+    });
+    const finalRes: QtdOcrReading = {
+      state: finalParsed.state,
+      qty: finalParsed.qty,
+      raw: finalParsed.normalized,
+      diffRatio: 1,
+      pillSide,
+    };
+    this.setCached(cacheKey, frameSig, finalRes);
+    return finalRes;
   }
 
   private getCached<T>(key: string, sig: string): T | undefined {

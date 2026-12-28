@@ -1,0 +1,354 @@
+import type { Operacional, SessionMode, TranscriptLine, Workspace } from '../types/diario.ts';
+import {
+  applyScreenSnapshot,
+  emptyTrackedTrade,
+  type NewOperationDraft,
+  type ScreenSnapshot,
+} from './liveSessionTracker.ts';
+import { filterPlausibleHighFreqMoney, filterPlausibleHighFreqPrices } from './highFreqCapture.ts';
+import { isPlausiblePrice } from './profitOcr.ts';
+import { getTickSize, getValorPonto, resolveBaseTicker, roundHalfUp } from './tradingMath.ts';
+
+export interface DecodedNumericPoint {
+  tsMs: number;
+  value: number;
+}
+
+export interface DecodedQtdPoint {
+  tsMs: number;
+  qty: number;
+  side?: 'COMPRA' | 'VENDA' | null;
+}
+
+export interface DecodedTradeBundleInput {
+  bundleId: number;
+  side: 'COMPRA' | 'VENDA';
+  startedMs: number;
+  closedMs: number;
+  ativo: string;
+  ativoBase?: string | null;
+  rdBeforeValues: number[];
+  rdAfterValues: number[];
+  qtdSamples: DecodedQtdPoint[];
+  medioSamples: DecodedNumericPoint[];
+  resAbertoSamples: DecodedNumericPoint[];
+  ultimoSamples: DecodedNumericPoint[];
+  workspace: Partial<Workspace>;
+  mode: SessionMode;
+  activeOpKey: string | null;
+  activeOperacional?: Partial<Operacional> | null;
+  priorFeeCt?: number | null;
+  extraTranscript?: TranscriptLine[];
+}
+
+export interface ReconstructedTradeResult {
+  draft: NewOperationDraft | null;
+  rdBefore: number | null;
+  rdAfter: number | null;
+  usedSamples: {
+    qtd: number;
+    medio: number;
+    resAberto: number;
+    ultimo: number;
+  };
+}
+
+/**
+ * Computes a robust median from multiple OCR readings of the same static/settling field (e.g. Res. do Dia).
+ * Rejects single-frame OCR spikes (e.g., dropped comma/decimal like 240 -> 24000) when 3+ samples exist.
+ */
+export function computeRobustMedian(values: number[]): number | null {
+  const clean = values
+    .filter((v) => Number.isFinite(v))
+    .sort((a, b) => a - b);
+  if (clean.length === 0) return null;
+  if (clean.length === 1) return roundHalfUp(clean[0], 2);
+  if (clean.length === 2) {
+    // If 2 readings diverge massively (e.g. one dropped a decimal), prefer the smaller absolute magnitude
+    // only when one is >= 10x the other; otherwise average them.
+    const a = clean[0];
+    const b = clean[1];
+    if (Math.abs(a) > 0 && Math.abs(b) >= Math.abs(a) * 10) return roundHalfUp(a, 2);
+    if (Math.abs(b) > 0 && Math.abs(a) >= Math.abs(b) * 10) return roundHalfUp(b, 2);
+    return roundHalfUp((a + b) / 2, 2);
+  }
+
+  // For 3+ readings, compute raw median then trim outliers > max(150, |med| * 0.8) away from median
+  const rawMid = clean[Math.floor(clean.length / 2)];
+  const tolerance = Math.max(150, Math.abs(rawMid) * 0.8);
+  const inliers = clean.filter((v) => Math.abs(v - rawMid) <= tolerance);
+  const pool = inliers.length > 0 ? inliers : clean;
+  const mid = Math.floor(pool.length / 2);
+  const median = pool.length % 2 === 1 ? pool[mid] : (pool[mid - 1] + pool[mid]) / 2;
+  return roundHalfUp(median, 2);
+}
+
+/**
+ * Rejects single-frame OCR spikes in the Qtd timeline (e.g. [6, 6, 86, 6] -> removes 86).
+ */
+export function filterPlausibleQtdSamples(
+  samples: DecodedQtdPoint[],
+  bundleSide: 'COMPRA' | 'VENDA'
+): DecodedQtdPoint[] {
+  const sorted = [...samples]
+    .filter((s) => Number.isFinite(s.qty) && s.qty >= 1 && s.qty <= 500)
+    .filter((s) => !s.side || s.side === bundleSide)
+    .sort((a, b) => a.tsMs - b.tsMs);
+
+  if (sorted.length <= 2) return sorted;
+
+  const result: DecodedQtdPoint[] = [];
+  for (let i = 0; i < sorted.length; i++) {
+    const cur = sorted[i];
+    const prev = i > 0 ? sorted[i - 1].qty : null;
+    const next = i < sorted.length - 1 ? sorted[i + 1].qty : null;
+    // Reject isolated 1-frame spike that jumps >= 4x away from BOTH immediate neighbors
+    if (
+      prev != null &&
+      next != null &&
+      cur.qty !== prev &&
+      cur.qty !== next &&
+      (cur.qty >= Math.max(prev, next) * 4 || (cur.qty * 4 <= Math.min(prev, next) && prev === next))
+    ) {
+      continue;
+    }
+    result.push(cur);
+  }
+  return result.length > 0 ? result : sorted;
+}
+
+/**
+ * Filters Médio OCR samples to reject isolated OCR glitches while preserving real add-on / partial shifts.
+ */
+function filterPlausibleMedioSamples(
+  samples: DecodedNumericPoint[],
+  ativoBase: string,
+  workspace: Partial<Workspace>
+): DecodedNumericPoint[] {
+  const sorted = [...samples]
+    .filter((s) => Number.isFinite(s.value) && s.value > 0 && isPlausiblePrice(s.value, ativoBase, null))
+    .sort((a, b) => a.tsMs - b.tsMs);
+  if (sorted.length === 0) return [];
+
+  const medianPrice = computeRobustMedian(sorted.map((s) => s.value));
+  const maxAnchorDist = ativoBase === 'WIN' || ativoBase === 'IND' ? 1500 : 120;
+  const anchored =
+    medianPrice != null
+      ? sorted.filter((s) => Math.abs(s.value - medianPrice) <= maxAnchorDist)
+      : sorted;
+
+  return anchored.length > 0 ? anchored : sorted;
+}
+
+/**
+ * Deterministically reconstructs an exact Operation draft offline from a sealed 90 Hz lossless trade bundle.
+ * Runs when the trader is flat so 0% OCR CPU touches live Profit Pro execution, while preserving every tick.
+ */
+export function reconstructTradeFromBundle(input: DecodedTradeBundleInput): ReconstructedTradeResult {
+  const {
+    side,
+    startedMs,
+    closedMs,
+    ativo,
+    workspace,
+    mode,
+    activeOpKey,
+    activeOperacional,
+    priorFeeCt,
+    extraTranscript,
+  } = input;
+
+  const safeClosedMs = Math.max(startedMs + 100, closedMs);
+  const ativoBase = (input.ativoBase || resolveBaseTicker(workspace, ativo) || ativo || 'WDO').toUpperCase();
+
+  const rdBefore = computeRobustMedian(input.rdBeforeValues);
+  const rdAfter = computeRobustMedian(input.rdAfterValues);
+
+  const qtdClean = filterPlausibleQtdSamples(input.qtdSamples, side);
+  const medioClean = filterPlausibleMedioSamples(input.medioSamples, ativoBase, workspace);
+
+  const refPrice = medioClean[0]?.value ?? null;
+  const maxQtd = qtdClean.reduce((acc, s) => Math.max(acc, s.qty), 1);
+
+  // Filter entire trade's 90 Hz LAST and Res. Aberto timelines for isolated 1-frame OCR glitches
+  const sortedUltimo = [...input.ultimoSamples]
+    .filter((s) => Number.isFinite(s.value) && s.value > 0)
+    .sort((a, b) => a.tsMs - b.tsMs);
+  const validUltimoValues = new Set(
+    filterPlausibleHighFreqPrices({
+      samples: sortedUltimo,
+      ativoBase,
+      refPrice,
+      workspace,
+    })
+  );
+  const tickSize = getTickSize(workspace, ativoBase) || 0.5;
+  const ultimoClean = sortedUltimo
+    .map((s) => ({
+      tsMs: s.tsMs,
+      value: Number((Math.round(s.value / tickSize) * tickSize).toFixed(4)),
+    }))
+    .filter((s) => validUltimoValues.has(s.value));
+
+  const sortedRa = [...input.resAbertoSamples]
+    .filter((s) => Number.isFinite(s.value))
+    .sort((a, b) => a.tsMs - b.tsMs);
+  const deltaRd = rdBefore != null && rdAfter != null ? rdAfter - rdBefore : null;
+  const validRaValues = new Set(
+    filterPlausibleHighFreqMoney({
+      samples: sortedRa,
+      maxContratos: maxQtd,
+      ativoBase,
+      workspace,
+      refMoney: deltaRd,
+    })
+  );
+  const raClean = sortedRa.filter((s) => validRaValues.has(s.value));
+
+  // Build ordered timeline of distinct event timestamps within [startedMs .. safeClosedMs]
+  const tsSet = new Set<number>([startedMs]);
+  for (const s of qtdClean) tsSet.add(Math.max(startedMs, Math.min(safeClosedMs - 1, s.tsMs)));
+  for (const s of medioClean) tsSet.add(Math.max(startedMs, Math.min(safeClosedMs - 1, s.tsMs)));
+  for (const s of ultimoClean) tsSet.add(Math.max(startedMs, Math.min(safeClosedMs - 1, s.tsMs)));
+  for (const s of raClean) tsSet.add(Math.max(startedMs, Math.min(safeClosedMs - 1, s.tsMs)));
+  const timeline = Array.from(tsSet).sort((a, b) => a - b);
+
+  // Advance cursors monotonically through each cleaned stream
+  let qIdx = 0;
+  let mIdx = 0;
+  let uIdx = 0;
+  let rIdx = 0;
+
+  let curQtd: number | null = qtdClean[0]?.qty ?? 1;
+  let curMedio: number | null = medioClean[0]?.value ?? null;
+  let curUltimo: number | null = ultimoClean[0]?.value ?? null;
+  let curRa: number | null = raClean[0]?.value ?? null;
+
+  const vp = getValorPonto(workspace, ativoBase);
+  let state = emptyTrackedTrade();
+
+  for (let i = 0; i < timeline.length; i++) {
+    const ts = timeline[i];
+
+    while (qIdx < qtdClean.length && qtdClean[qIdx].tsMs <= ts) {
+      curQtd = qtdClean[qIdx].qty;
+      qIdx += 1;
+    }
+    while (mIdx < medioClean.length && medioClean[mIdx].tsMs <= ts) {
+      curMedio = medioClean[mIdx].value;
+      mIdx += 1;
+    }
+    while (uIdx < ultimoClean.length && ultimoClean[uIdx].tsMs <= ts) {
+      curUltimo = ultimoClean[uIdx].value;
+      uIdx += 1;
+    }
+    while (rIdx < raClean.length && raClean[rIdx].tsMs <= ts) {
+      curRa = raClean[rIdx].value;
+      rIdx += 1;
+    }
+
+    // Estimate per-contract fee when direct LAST + Médio + Res. Aberto are all present on same tick
+    let openFeeSample: number | null = null;
+    if (
+      curUltimo != null &&
+      curMedio != null &&
+      curRa != null &&
+      curQtd != null &&
+      curQtd > 0 &&
+      vp != null &&
+      vp > 0
+    ) {
+      const signedPts = side === 'COMPRA' ? curUltimo - curMedio : curMedio - curUltimo;
+      const expectedGross = signedPts * curQtd * vp;
+      const diff = expectedGross - curRa;
+      if (diff >= 0 && diff <= curQtd * 25) {
+        openFeeSample = roundHalfUp(diff / curQtd, 2);
+      }
+    }
+
+    const snap: ScreenSnapshot = {
+      em_posicao: true,
+      ativo,
+      ativo_base: ativoBase,
+      lado: side,
+      contratos: curQtd,
+      preco_medio: curMedio,
+      preco_atual: curUltimo ?? curMedio,
+      preco_atual_direto: curUltimo != null,
+      pontos_abertos:
+        curUltimo != null && curMedio != null
+          ? roundHalfUp(side === 'COMPRA' ? curUltimo - curMedio : curMedio - curUltimo, 2)
+          : null,
+      resultado_aberto: curRa,
+      observacao_ia: 'Captura Lossless 90 Hz (offline)',
+      confianca: 'ALTA',
+      source: 'OCR_LOCAL',
+      open_fee_sample: openFeeSample,
+      res_dia_antes: i === 0 ? rdBefore : undefined,
+      rd_antes_fonte: i === 0 && rdBefore != null ? 'PRE_BUNDLE_GDI' : undefined,
+      read_at: new Date(ts).toISOString(),
+    };
+
+    const step = applyScreenSnapshot(state, snap, {
+      nowMs: ts,
+      nowIso: new Date(ts).toISOString(),
+      workspace,
+      mode,
+      activeOpKey,
+      activeOperacional,
+      closeDebounceNeeded: 1,
+      priorFeeCt,
+    });
+    state = step.nextState;
+  }
+
+  // Finalize trade at exact closedMs with isolated post-close Res. do Dia
+  const closeSnap: ScreenSnapshot = {
+    em_posicao: false,
+    ativo,
+    ativo_base: ativoBase,
+    lado: null,
+    contratos: 0,
+    preco_medio: null,
+    preco_atual: curUltimo ?? curMedio,
+    preco_atual_direto: curUltimo != null,
+    pontos_abertos: 0,
+    resultado_aberto: 0,
+    observacao_ia: 'Encerramento confirmado via Captura Lossless',
+    confianca: 'ALTA',
+    source: 'OCR_LOCAL',
+    res_dia_depois: rdAfter,
+    read_at: new Date(safeClosedMs).toISOString(),
+  };
+
+  const finalStep = applyScreenSnapshot(state, closeSnap, {
+    nowMs: safeClosedMs,
+    nowIso: new Date(safeClosedMs).toISOString(),
+    workspace,
+    mode,
+    activeOpKey,
+    activeOperacional,
+    closeDebounceNeeded: 1,
+    priorFeeCt,
+  });
+
+  let draft = finalStep.closedDraft;
+  if (draft && extraTranscript && extraTranscript.length > 0) {
+    draft = {
+      ...draft,
+      live_transcript: [...(draft.live_transcript ?? []), ...extraTranscript].slice(-120),
+    };
+  }
+
+  return {
+    draft,
+    rdBefore,
+    rdAfter,
+    usedSamples: {
+      qtd: qtdClean.length,
+      medio: medioClean.length,
+      resAberto: raClean.length,
+      ultimo: ultimoClean.length,
+    },
+  };
+}

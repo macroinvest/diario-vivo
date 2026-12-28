@@ -136,6 +136,9 @@ import {
   buildWindowsConnectorBat,
   buildWindowsRtdBridgeScript,
   computeTurboTargetHz,
+  DEFAULT_BUNDLE_CONFIG_URL,
+  DEFAULT_BUNDLE_POP_URL,
+  DEFAULT_BUNDLE_STATUS_URL,
   DEFAULT_HF_CONFIG_URL,
   DEFAULT_HF_FRAMES_URL,
   DEFAULT_HF_MONITORS_URL,
@@ -153,6 +156,8 @@ import {
   type ProfitExportWatcherPayload,
   type RtdBridgePayload,
   type RtdTickSample,
+  type WindowsBundlePopResponse,
+  type WindowsBundleStatusPayload,
   type WindowsHfFramesPayload,
   type WindowsHfMonitor,
   type WindowsHfMonitorsPayload,
@@ -183,6 +188,11 @@ import {
   type HighFreqDecodedSample,
   type HighFreqRoiKind,
 } from '../utils/highFreqCapture.ts';
+import {
+  reconstructTradeFromBundle,
+  type DecodedNumericPoint,
+  type DecodedQtdPoint,
+} from '../utils/tradeBundleProcessor.ts';
 import { RoiEditorModal } from './RoiEditorModal.tsx';
 import { QtdZoomPreview } from './QtdZoomPreview.tsx';
 
@@ -740,6 +750,34 @@ export function AoVivoView({
   const rtdTickHistoryRef = useRef<RtdTickSample[]>([]);
   const lastOcrPollMsRef = useRef<number>(0);
   const tradeEntryRtdPayloadRef = useRef<RtdBridgePayload | null>(null);
+  // Desktop Capture-Only Lossless Bundle Engine + Idle Precision Queue + Idle-Only Whisper Queue
+  const [bundleModeActive, setBundleModeActive] = useState(false);
+  const [pendingBundlesCount, setPendingBundlesCount] = useState(0);
+  const [processingBundleNow, setProcessingBundleNow] = useState(false);
+  const [pendingAudioCount, setPendingAudioCount] = useState(0);
+  const bundleModeActiveRef = useRef(false);
+  const bundleInPositionRef = useRef(false);
+  const bundleActiveIdRef = useRef<number | null>(null);
+  const bundleLastClosedMsRef = useRef<number>(0);
+  const bundleDrainingRef = useRef(false);
+  const bundleRecordingsMapRef = useRef<
+    Map<number, { tracks: RecordedSlotTrack[]; screenCount: number; audioBlob: Blob | null }>
+  >(new Map());
+  const bundleCreatedOpMapRef = useRef<Map<number, Operation>>(new Map());
+  const pendingBundlePostTradeRef = useRef<{
+    bundleId: number;
+    fallbackTimer: number | null;
+  } | null>(null);
+  const idleWhisperQueueRef = useRef<
+    Array<{
+      op: Operation;
+      audioBlob: Blob;
+      transcript: TranscriptLine[];
+      ficha: Operation['ficha'];
+    }>
+  >([]);
+  const idleWhisperRunningRef = useRef(false);
+  bundleModeActiveRef.current = bundleModeActive;
   rtdEnabledRef.current = rtdEnabled;
   bridgeReachableRef.current = bridgeReachable;
   hfTurboEnabledRef.current = hfTurboEnabled;
@@ -1611,6 +1649,111 @@ export function AoVivoView({
     [onBackgroundAnalyzeOperation, pumpBackgroundAiQueue]
   );
 
+  // Idle-Only 0-token Whisper transcription queue: NEVER competes with live trading CPU or Windows TTS!
+  const pumpIdleWhisperQueue = useCallback(() => {
+    if (idleWhisperRunningRef.current) return;
+    if (idleWhisperQueueRef.current.length === 0) return;
+    // Block transcription while in position or while numeric trade bundle reconstruction is running
+    if (trackedRef.current.inPosition || bundleInPositionRef.current || bundleDrainingRef.current) {
+      return;
+    }
+    const lastCloseMs = Math.max(lastClosedTradeMsRef.current ?? 0, bundleLastClosedMsRef.current);
+    // During an active session, wait at least 15s of flat idle time before starting Whisper WASM
+    if (sessionActiveRef.current && lastCloseMs > 0 && Date.now() - lastCloseMs < 15_000) {
+      return;
+    }
+
+    const next = idleWhisperQueueRef.current.shift();
+    if (!next) return;
+    setPendingAudioCount(idleWhisperQueueRef.current.length);
+    idleWhisperRunningRef.current = true;
+
+    void (async () => {
+      try {
+        const spoken = await transcribeAudioBlobLocally(next.audioBlob, (prog) => {
+          setLocalSttState(prog);
+        });
+        if (spoken) {
+          const line = pushFeed('trader', spoken);
+          const cls = classifyPostTradeAnswer(spoken);
+          const nextTranscript = [...next.transcript, line].slice(-100);
+          const nextFicha = { ...(next.ficha ?? {}) };
+          if (cls.emocional_palavra && !nextFicha.emocional_palavra) {
+            nextFicha.emocional_palavra = cls.emocional_palavra;
+          }
+          if (cls.emocional && !nextFicha.emocional) {
+            nextFicha.emocional = cls.emocional;
+          }
+          if (cls.sentimentos.length > 0 && (!nextFicha.sentimentos || nextFicha.sentimentos.length === 0)) {
+            nextFicha.sentimentos = cls.sentimentos;
+          }
+          if (cls.boa_operacao != null && nextFicha.boa_operacao == null) {
+            nextFicha.boa_operacao = cls.boa_operacao;
+          }
+          const updatedOp: Operation = {
+            ...next.op,
+            protocolo_verbal: true,
+            live_transcript: nextTranscript,
+            ficha: nextFicha,
+          };
+          if (onUpdateOperation) {
+            await onUpdateOperation(next.op.id, {
+              protocolo_verbal: true,
+              live_transcript: nextTranscript,
+              ficha: nextFicha,
+            });
+          }
+          const emoTag = cls.emocional_palavra ? ` (${cls.emocional_palavra})` : '';
+          pushFeed('sistema', `Transcrição local (0 tokens) salva${emoTag}.`);
+          enqueueBackgroundAiFicha(updatedOp);
+        } else {
+          enqueueBackgroundAiFicha(next.op);
+        }
+      } catch (err) {
+        pushFeed(
+          'sistema',
+          err instanceof Error
+            ? `Transcrição local indisponível: ${err.message}`
+            : 'Transcrição local indisponível neste momento.'
+        );
+        enqueueBackgroundAiFicha(next.op);
+      } finally {
+        idleWhisperRunningRef.current = false;
+        setPendingAudioCount(idleWhisperQueueRef.current.length);
+        window.setTimeout(() => {
+          if (!idleWhisperRunningRef.current) setLocalSttState(null);
+        }, 2500);
+        if (idleWhisperQueueRef.current.length > 0) {
+          window.setTimeout(() => pumpIdleWhisperQueue(), 600);
+        }
+      }
+    })();
+  }, [enqueueBackgroundAiFicha, onUpdateOperation, pushFeed]);
+
+  // Periodically check whether the trader is idle so queued audio transcribes automatically with zero lag
+  useEffect(() => {
+    if (pendingAudioCount <= 0) return;
+    const id = window.setInterval(() => {
+      pumpIdleWhisperQueue();
+    }, 2500);
+    return () => window.clearInterval(id);
+  }, [pendingAudioCount, pumpIdleWhisperQueue]);
+
+  const enqueueIdleWhisperAudio = useCallback(
+    (op: Operation, audioBlob: Blob, transcript?: TranscriptLine[], ficha?: Operation['ficha']) => {
+      idleWhisperQueueRef.current.push({
+        op,
+        audioBlob,
+        transcript: [...(transcript ?? op.live_transcript ?? [])],
+        ficha: { ...(ficha ?? op.ficha ?? {}) },
+      });
+      setPendingAudioCount(idleWhisperQueueRef.current.length);
+      pushFeed('sistema', 'Áudio salvo — transcrição automática (0 tokens) será feita quando você ficar zerado.');
+      pumpIdleWhisperQueue();
+    },
+    [pumpIdleWhisperQueue, pushFeed]
+  );
+
   // Finalizes the pending post-trade recording window (10s after trader's answer, or on next trade / session stop)
   const finalizePendingPostTrade = useCallback(async () => {
     const pending = pendingPostTradeRef.current;
@@ -1628,54 +1771,14 @@ export function AoVivoView({
       queueReplayUpload(pending.op, recordedResult.tracks, recordedResult.screenCount);
     }
 
-    // Zero-token offline Whisper transcription (runs asynchronously after trade closes — 0% CPU while trading!)
+    // Queue zero-token Whisper audio strictly for IDLE processing (never runs during next trade or TTS!)
     if (voiceRecEntry) {
-      void stopAudioOnlyRecorder(voiceRecEntry).then(async (audioBlob) => {
-        if (!audioBlob) return;
-        try {
-          const spoken = await transcribeAudioBlobLocally(audioBlob, (prog) => {
-            setLocalSttState(prog);
-          });
-          if (spoken) {
-            const line = pushFeed('trader', spoken);
-            const cls = classifyPostTradeAnswer(spoken);
-            const nextTranscript = [...pending.transcript, line].slice(-100);
-            const nextFicha = { ...pending.ficha };
-            if (cls.emocional_palavra && !nextFicha.emocional_palavra) nextFicha.emocional_palavra = cls.emocional_palavra;
-            if (cls.emocional && !nextFicha.emocional) nextFicha.emocional = cls.emocional;
-            if (cls.sentimentos.length > 0 && (!nextFicha.sentimentos || nextFicha.sentimentos.length === 0)) {
-              nextFicha.sentimentos = cls.sentimentos;
-            }
-            if (cls.boa_operacao != null && nextFicha.boa_operacao == null) nextFicha.boa_operacao = cls.boa_operacao;
-            const updatedOp: Operation = {
-              ...pending.op,
-              protocolo_verbal: true,
-              live_transcript: nextTranscript,
-              ficha: nextFicha,
-            };
-            if (onUpdateOperation) {
-              await onUpdateOperation(pending.op.id, {
-                protocolo_verbal: true,
-                live_transcript: nextTranscript,
-                ficha: nextFicha,
-              });
-            }
-            const emoTag = cls.emocional_palavra ? ` (${cls.emocional_palavra})` : '';
-            pushFeed('sistema', `Transcrição local (0 tokens) salva${emoTag}.`);
-            enqueueBackgroundAiFicha(updatedOp);
-            window.setTimeout(() => setLocalSttState(null), 3500);
-            return;
-          }
-        } catch (err) {
-          pushFeed(
-            'sistema',
-            err instanceof Error
-              ? `Transcrição local indisponível: ${err.message}`
-              : 'Transcrição local indisponível neste momento.'
-          );
+      void stopAudioOnlyRecorder(voiceRecEntry).then((audioBlob) => {
+        if (audioBlob) {
+          enqueueIdleWhisperAudio(pending.op, audioBlob, pending.transcript, pending.ficha);
+        } else {
+          enqueueBackgroundAiFicha(pending.op);
         }
-        window.setTimeout(() => setLocalSttState(null), 3500);
-        enqueueBackgroundAiFicha(pending.op);
       });
       return;
     }
@@ -1683,9 +1786,8 @@ export function AoVivoView({
     enqueueBackgroundAiFicha(pending.op);
   }, [
     enqueueBackgroundAiFicha,
+    enqueueIdleWhisperAudio,
     hasActiveRecorder,
-    onUpdateOperation,
-    pushFeed,
     queueReplayUpload,
     stopAudioOnlyRecorder,
     stopAutoRecorderAndGetBlobs,
@@ -3416,18 +3518,18 @@ export function AoVivoView({
     void readLocalOcrOnce();
   }, [readLocalOcrOnce]);
 
-  // Balanced live sensor loop: 320ms while in position, 450ms flat (keeps Profit Pro responsive)
+  // Balanced live sensor loop (browser fallback): DISABLED automatically when Desktop Capture-Only Lossless Mode is active!
   useEffect(() => {
-    if (!sessionActive || !aiEnabled || screens.length === 0) return;
+    if (!sessionActive || !aiEnabled || screens.length === 0 || bundleModeActive) return;
     void getOrCreateOcrWorker().warmupPool(2);
     let cancelled = false;
     let timerId: number | null = null;
     const tick = async () => {
-      if (cancelled) return;
+      if (cancelled || bundleModeActiveRef.current) return;
       if (sessionActiveRef.current && aiEnabledRef.current) {
         await readLocalOcrOnce();
       }
-      if (!cancelled) {
+      if (!cancelled && !bundleModeActiveRef.current) {
         const nextDelay = trackedRef.current.inPosition ? 220 : 420;
         timerId = window.setTimeout(() => void tick(), nextDelay);
       }
@@ -3437,7 +3539,7 @@ export function AoVivoView({
       cancelled = true;
       if (timerId != null) window.clearTimeout(timerId);
     };
-  }, [sessionActive, aiEnabled, screens.length, getOrCreateOcrWorker, readLocalOcrOnce]);
+  }, [sessionActive, aiEnabled, screens.length, bundleModeActive, getOrCreateOcrWorker, readLocalOcrOnce]);
 
   // Persist Turbo 160 Hz toggle & monitor mapping preferences
   useEffect(() => {
@@ -3548,9 +3650,9 @@ export function AoVivoView({
     [drainHighFreqQueue, recordHfDecodedSample]
   );
 
-  // Browser 30-60 FPS zero-drop collector for LAST + Res. Aberto (works everywhere, zero install!)
+  // Browser 30-60 FPS zero-drop collector for LAST + Res. Aberto (skipped when Desktop Lossless Bundle Mode is active)
   useEffect(() => {
-    if (!sessionActive || !aiEnabled || screens.length === 0) {
+    if (!sessionActive || !aiEnabled || screens.length === 0 || bundleModeActive) {
       hfQueueRef.current.reset(true);
       hfLastBrowserHashRef.current = { ultimo: '', res_aberto: '' };
       return;
@@ -3663,19 +3765,502 @@ export function AoVivoView({
       if (rafId != null) window.cancelAnimationFrame(rafId);
       for (const cleanup of activeRvfcCleanups) cleanup();
     };
-  }, [sessionActive, aiEnabled, screens.length, sensorSlots, getVideoForBoletaSlot, ingestHighFreqBuffer]);
+  }, [sessionActive, aiEnabled, screens.length, bundleModeActive, sensorSlots, getVideoForBoletaSlot, ingestHighFreqBuffer]);
 
-  // Windows Native Turbo GDI Capture (30 Hz while flat -> automatically boosts to 90 Hz in-position!)
+  // Finalize post-trade recording/audio for a Desktop Bundle trade and attach it to the reconstructed Operation
+  const finalizePendingBundleRecording = useCallback(async () => {
+    const pending = pendingBundlePostTradeRef.current;
+    if (!pending) return;
+    pendingBundlePostTradeRef.current = null;
+    setPostTradeTailActive(false);
+    if (pending.fallbackTimer != null) window.clearTimeout(pending.fallbackTimer);
+
+    const voiceRecEntry = localVoiceRecorderRef.current;
+    localVoiceRecorderRef.current = null;
+
+    const recordedResult = hasActiveRecorder() ? await stopAutoRecorderAndGetBlobs() : null;
+    const audioBlob = voiceRecEntry ? await stopAudioOnlyRecorder(voiceRecEntry) : null;
+
+    const createdOp = bundleCreatedOpMapRef.current.get(pending.bundleId);
+    if (createdOp) {
+      bundleCreatedOpMapRef.current.delete(pending.bundleId);
+      if (recordedResult && recordedResult.tracks.length > 0) {
+        queueReplayUpload(createdOp, recordedResult.tracks, recordedResult.screenCount);
+      }
+      if (audioBlob) {
+        enqueueIdleWhisperAudio(createdOp, audioBlob);
+      } else {
+        enqueueBackgroundAiFicha(createdOp);
+      }
+      return;
+    }
+
+    if ((recordedResult && recordedResult.tracks.length > 0) || audioBlob) {
+      bundleRecordingsMapRef.current.set(pending.bundleId, {
+        tracks: recordedResult?.tracks ?? [],
+        screenCount: recordedResult?.screenCount ?? 0,
+        audioBlob,
+      });
+    }
+  }, [
+    enqueueBackgroundAiFicha,
+    enqueueIdleWhisperAudio,
+    hasActiveRecorder,
+    queueReplayUpload,
+    stopAudioOnlyRecorder,
+    stopAutoRecorderAndGetBlobs,
+  ]);
+
+  // Offline High-Precision Bundle Reconstructor: decodes 5-mask raw GDI frames strictly when IDLE (0% live CPU!)
+  const drainSealedBundles = useCallback(
+    async (forceNow = false) => {
+      if (bundleDrainingRef.current) return;
+      if (!forceNow && bundleInPositionRef.current) return;
+      if (
+        !forceNow &&
+        sessionActiveRef.current &&
+        bundleLastClosedMsRef.current > 0 &&
+        Date.now() - bundleLastClosedMsRef.current < 8000
+      ) {
+        return;
+      }
+
+      bundleDrainingRef.current = true;
+      setProcessingBundleNow(true);
+
+      const waitIfTrading = async () => {
+        while (!forceNow && bundleInPositionRef.current && sessionActiveRef.current) {
+          await new Promise((r) => window.setTimeout(r, 400));
+        }
+      };
+
+      try {
+        const worker = getOrCreateOcrWorker();
+        await worker.ensureReady();
+
+        while (true) {
+          await waitIfTrading();
+          const resp = await fetch(DEFAULT_BUNDLE_POP_URL, { method: 'GET', cache: 'no-store' });
+          if (!resp.ok) break;
+          const data = (await resp.json()) as WindowsBundlePopResponse;
+          if (!data.ok || !data.bundle) {
+            setPendingBundlesCount(0);
+            break;
+          }
+          setPendingBundlesCount(data.remaining);
+          const b = data.bundle;
+          const activeAsset = (
+            ocrAssetRef.current ||
+            workspaceRef.current.ativos?.[0]?.ticker ||
+            'WDO'
+          ).trim();
+
+          const rdBeforeValues: number[] = [];
+          for (const fr of b.rdBefore) {
+            await waitIfTrading();
+            const buf = decodeBase64RgbaBuffer(fr.rgbaB64, fr.width, fr.height);
+            if (!buf) continue;
+            const res = await worker.readMoneyFromBuffer(buf, fr.hash, 'res_dia');
+            if (res.value != null && Number.isFinite(res.value)) {
+              rdBeforeValues.push(res.value);
+            }
+          }
+
+          const rdAfterValues: number[] = [];
+          for (const fr of b.rdAfter) {
+            await waitIfTrading();
+            const buf = decodeBase64RgbaBuffer(fr.rgbaB64, fr.width, fr.height);
+            if (!buf) continue;
+            const res = await worker.readMoneyFromBuffer(buf, fr.hash, 'res_dia');
+            if (res.value != null && Number.isFinite(res.value)) {
+              rdAfterValues.push(res.value);
+            }
+          }
+
+          const qtdSamples: DecodedQtdPoint[] = [];
+          for (const fr of b.frames.qtd) {
+            await waitIfTrading();
+            const buf = decodeBase64RgbaBuffer(fr.rgbaB64, fr.width, fr.height);
+            if (!buf) continue;
+            const res = await worker.readQtdFromBuffer(buf, true, fr.hash);
+            if ((res.state === 'COMPRA' || res.state === 'VENDA') && res.qty != null && res.qty > 0) {
+              qtdSamples.push({ tsMs: fr.tsMs, qty: res.qty, side: res.state });
+            }
+          }
+
+          const medioSamples: DecodedNumericPoint[] = [];
+          for (const fr of b.frames.medio) {
+            await waitIfTrading();
+            const buf = decodeBase64RgbaBuffer(fr.rgbaB64, fr.width, fr.height);
+            if (!buf) continue;
+            const res = await worker.readPriceFromBuffer(buf, activeAsset, fr.hash, 'medio');
+            if (res.value != null && res.value > 0) {
+              medioSamples.push({ tsMs: fr.tsMs, value: res.value });
+            }
+          }
+
+          const resAbertoSamples: DecodedNumericPoint[] = [];
+          for (const fr of b.frames.res_aberto) {
+            await waitIfTrading();
+            const buf = decodeBase64RgbaBuffer(fr.rgbaB64, fr.width, fr.height);
+            if (!buf) continue;
+            const res = await worker.readMoneyFromBuffer(buf, fr.hash, 'res_aberto');
+            if (res.value != null && Number.isFinite(res.value)) {
+              resAbertoSamples.push({ tsMs: fr.tsMs, value: res.value });
+            }
+          }
+
+          const ultimoSamples: DecodedNumericPoint[] = [];
+          for (const fr of b.frames.ultimo) {
+            await waitIfTrading();
+            const buf = decodeBase64RgbaBuffer(fr.rgbaB64, fr.width, fr.height);
+            if (!buf) continue;
+            const res = await worker.readPriceFromBuffer(buf, activeAsset, fr.hash, 'ultimo');
+            if (res.value != null && res.value > 0) {
+              ultimoSamples.push({ tsMs: fr.tsMs, value: res.value });
+            }
+          }
+
+          const curOpKey = activeOpKeyRef.current || null;
+          const curOpObj = curOpKey ? workspaceRef.current.operacionais?.[curOpKey] ?? null : null;
+          const reconstructed = reconstructTradeFromBundle({
+            bundleId: b.bundleId,
+            side: b.side,
+            startedMs: b.startedMs,
+            closedMs: b.closedMs,
+            ativo: activeAsset,
+            rdBeforeValues,
+            rdAfterValues,
+            qtdSamples,
+            medioSamples,
+            resAbertoSamples,
+            ultimoSamples,
+            workspace: workspaceRef.current,
+            mode: modeRef.current,
+            activeOpKey: curOpKey,
+            activeOperacional: curOpObj,
+            priorFeeCt: priorFeeCtRef.current,
+          });
+
+          if (reconstructed.rdAfter != null) {
+            setLiveResDia(reconstructed.rdAfter);
+          }
+          if (reconstructed.rdBefore != null && reconstructed.rdAfter != null) {
+            setLastDeltaResDia(roundHalfUp(reconstructed.rdAfter - reconstructed.rdBefore, 2));
+          }
+
+          if (reconstructed.draft) {
+            const created = await onCreateOperation(reconstructed.draft);
+            if (created) {
+              const ptsVal = created.corretora?.res_pontos ?? null;
+              const ptsTxt = ptsVal != null ? `${ptsVal > 0 ? '+' : ''}${ptsVal} pts` : '';
+              const mepTxt = created.ficha?.mep != null ? ` · MEP ${created.ficha.mep}` : '';
+              const menTxt = created.ficha?.men != null ? ` / MEN ${created.ficha.men}` : '';
+              pushFeed(
+                'sistema',
+                `Operação #${b.bundleId} reconstruída com precisão: ${created.corretora?.lado || b.side} ${created.corretora?.qtd ?? 1} ${created.corretora?.ativo_base || activeAsset} ${ptsTxt}${mepTxt}${menTxt}`
+              );
+
+              const savedRec = bundleRecordingsMapRef.current.get(b.bundleId);
+              if (savedRec) {
+                bundleRecordingsMapRef.current.delete(b.bundleId);
+                if (savedRec.tracks.length > 0) {
+                  queueReplayUpload(created, savedRec.tracks, savedRec.screenCount);
+                }
+                if (savedRec.audioBlob) {
+                  enqueueIdleWhisperAudio(created, savedRec.audioBlob);
+                } else {
+                  enqueueBackgroundAiFicha(created);
+                }
+              } else if (pendingBundlePostTradeRef.current?.bundleId === b.bundleId) {
+                bundleCreatedOpMapRef.current.set(b.bundleId, created);
+              } else {
+                enqueueBackgroundAiFicha(created);
+              }
+            }
+          }
+
+          if (data.remaining === 0) break;
+        }
+      } catch {
+        // Ignore transient connector decode errors; remaining bundles stay safely queued on connector
+      } finally {
+        bundleDrainingRef.current = false;
+        setProcessingBundleNow(false);
+        pumpIdleWhisperQueue();
+      }
+    },
+    [
+      enqueueBackgroundAiFicha,
+      enqueueIdleWhisperAudio,
+      getOrCreateOcrWorker,
+      onCreateOperation,
+      pumpIdleWhisperQueue,
+      pushFeed,
+      queueReplayUpload,
+    ]
+  );
+
+  // Desktop Capture-Only Lossless Engine (0% OCR & 0% Whisper CPU during live trades!)
   useEffect(() => {
-    if (!rtdEnabled || !bridgeReachable || !hfTurboEnabled || !sessionActive || !aiEnabled || screens.length === 0) {
-      setHfActualHz(0);
-      hfRoisPayloadRef.current = {};
-      if (bridgeReachable && (!hfTurboEnabled || !sessionActive || !aiEnabled)) {
-        void fetch(DEFAULT_HF_CONFIG_URL, {
+    const canUseBundleMode =
+      desktopMode &&
+      bridgeReachable &&
+      boletaCalib.hasQtd &&
+      sessionActive &&
+      aiEnabled &&
+      screens.length > 0;
+
+    if (!canUseBundleMode) {
+      setBundleModeActive(false);
+      bundleModeActiveRef.current = false;
+      bundleInPositionRef.current = false;
+      bundleActiveIdRef.current = null;
+      if (bridgeReachable && desktopMode) {
+        void fetch(DEFAULT_BUNDLE_CONFIG_URL, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ enabled: false, hz: TURBO_IDLE_HZ, rois: {} }),
+          body: JSON.stringify({ enabled: false, rois: {} }),
         }).catch(() => {});
+      }
+      return;
+    }
+
+    let cancelled = false;
+    let pollTimer: number | null = null;
+
+    const pickMonitorForSlot = (
+      monitors: WindowsHfMonitor[],
+      slotNum: 1 | 2 | 3 | 4,
+      vw: number,
+      vh: number
+    ): WindowsHfMonitor | null => {
+      const slotCfg = sensorSlotsRef.current.find((s) => s.slot === slotNum);
+      const matchedDisp = slotCfg?.desktopDisplayId
+        ? desktopDisplays.find((d) => d.displayId === slotCfg.desktopDisplayId)
+        : null;
+      if (matchedDisp && monitors.length > 0) {
+        const sf = matchedDisp.scaleFactor || 1;
+        let bestMon = monitors[0];
+        let bestDist = Number.POSITIVE_INFINITY;
+        for (const m of monitors) {
+          const dRaw = Math.abs(m.left - matchedDisp.x) + Math.abs(m.top - matchedDisp.y);
+          const dScaled =
+            Math.abs(m.left - Math.round(matchedDisp.x * sf)) +
+            Math.abs(m.top - Math.round(matchedDisp.y * sf));
+          const dist = Math.min(dRaw, dScaled);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestMon = m;
+          }
+        }
+        if (bestDist <= 64) return bestMon;
+      }
+      return pickMatchingWindowsMonitor(monitors, vw, vh, hfMonitorMap[slotNum]);
+    };
+
+    const startBundleEngine = async () => {
+      try {
+        const monResp = await fetch(DEFAULT_HF_MONITORS_URL, { method: 'GET', cache: 'no-store' });
+        if (!monResp.ok || cancelled) return;
+        const monData = (await monResp.json()) as WindowsHfMonitorsPayload;
+        if (!monData.ok || !Array.isArray(monData.monitors) || monData.monitors.length === 0) return;
+        setHfWindowsMonitors(monData.monitors);
+
+        const roisPayload: Record<string, { left: number; top: number; width: number; height: number }> = {};
+        for (const kind of ['qtd', 'medio', 'res_aberto', 'res_dia', 'ultimo'] as const) {
+          const target = findBoletaRoi(sensorSlotsRef.current, kind);
+          if (!target) continue;
+          const vid = getVideoForBoletaSlot(target.slot.slot);
+          const vw = vid?.videoWidth ?? 1920;
+          const vh = vid?.videoHeight ?? 1080;
+          const mon = pickMonitorForSlot(monData.monitors, target.slot.slot, vw, vh);
+          if (mon) {
+            roisPayload[kind] = mapSlotRoiToWindowsRect(target.roi, mon);
+          }
+        }
+        if (!roisPayload.qtd || cancelled) return;
+
+        const cfgResp = await fetch(DEFAULT_BUNDLE_CONFIG_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            enabled: true,
+            idleHz: TURBO_IDLE_HZ,
+            activeHz: TURBO_IN_POSITION_HZ,
+            rois: roisPayload,
+            reset: false,
+          }),
+        });
+        if (!cfgResp.ok || cancelled) return;
+        const cfgJson = (await cfgResp.json()) as { ok?: boolean; enabled?: boolean };
+        if (!cfgJson.ok || !cfgJson.enabled || cancelled) return;
+
+        bundleModeActiveRef.current = true;
+        setBundleModeActive(true);
+        // Pre-warm only 1 single OCR worker quietly for later idle reconstruction
+        void getOrCreateOcrWorker().ensureReady().catch(() => {});
+
+        const pollStatus = async () => {
+          if (cancelled) return;
+          try {
+            const stResp = await fetch(DEFAULT_BUNDLE_STATUS_URL, { method: 'GET', cache: 'no-store' });
+            if (stResp.ok && !cancelled) {
+              const st = (await stResp.json()) as WindowsBundleStatusPayload;
+              if (st.ok && st.enabled) {
+                setHfActualHz(Math.round(st.actualHz || 0));
+                setPendingBundlesCount(st.sealedCount || 0);
+
+                const wasInPos = bundleInPositionRef.current;
+                const nowInPos = Boolean(st.inPosition);
+                const curOpKey = activeOpKeyRef.current || null;
+                const curOpObj = curOpKey ? workspaceRef.current.operacionais?.[curOpKey] ?? null : null;
+
+                if (!wasInPos && nowInPos) {
+                  // ENTRY detected instantaneously via lossless RGB pill detector (0% OCR!)
+                  if (pendingBundlePostTradeRef.current) {
+                    await finalizePendingBundleRecording();
+                  }
+                  bundleInPositionRef.current = true;
+                  bundleActiveIdRef.current = st.activeBundleId;
+
+                  const activeAsset = (
+                    ocrAssetRef.current ||
+                    workspaceRef.current.ativos?.[0]?.ticker ||
+                    'WDO'
+                  ).trim();
+                  const openState: TrackedTradeState = {
+                    ...emptyTrackedTrade(),
+                    inPosition: true,
+                    startedMs: st.startedMs || Date.now(),
+                    startedAt: new Date(st.startedMs || Date.now()).toISOString(),
+                    ativo: activeAsset,
+                    ativoBase: activeAsset,
+                    lado: st.side,
+                    operacionalKey: curOpKey,
+                    lastObservacao: 'Capturando 90 Hz sem perda (OCR após zerar)',
+                  };
+                  trackedRef.current = openState;
+                  setTracked(openState);
+
+                  startAutoRecorder();
+                  startLocalTradeVoiceCapture();
+                  const entryLabel = st.side === 'COMPRA' ? 'Compra' : 'Venda';
+                  pushFeed('ia', `${entryLabel} detectada (${activeAsset}). Captura 90 Hz ativa.`);
+                  if (curOpObj?.perguntas?.entrada_tecnica) {
+                    const shortQ = shortenLiveQuestion(curOpObj.perguntas.entrada_tecnica, 6);
+                    if (shortQ) pushFeed('ia', shortQ);
+                  }
+                } else if (wasInPos && !nowInPos) {
+                  // EXIT detected instantaneously via 3-tick 90 Hz flat (~33ms)!
+                  const closedId = bundleActiveIdRef.current;
+                  bundleInPositionRef.current = false;
+                  bundleActiveIdRef.current = null;
+                  const closedAt = st.lastClosedMs || Date.now();
+                  bundleLastClosedMsRef.current = closedAt;
+                  lastClosedTradeMsRef.current = closedAt;
+
+                  const flatState = emptyTrackedTrade();
+                  trackedRef.current = flatState;
+                  setTracked(flatState);
+
+                  const postQ = normalizeShortPostTradePrompt(
+                    curOpObj?.perguntas?.pos_trade_sentimento ?? 'Como você se sentiu?'
+                  );
+                  pushFeed('ia', postQ);
+
+                  if (closedId != null) {
+                    const fallbackTimer = window.setTimeout(() => {
+                      void finalizePendingBundleRecording();
+                    }, POST_ANSWER_TAIL_MS + 4000);
+                    pendingBundlePostTradeRef.current = {
+                      bundleId: closedId,
+                      fallbackTimer,
+                    };
+                    setPostTradeTailActive(true);
+                  }
+                } else if (nowInPos && trackedRef.current.inPosition && trackedRef.current.startedMs) {
+                  const elapsed = Math.max(0, Math.floor((Date.now() - trackedRef.current.startedMs) / 1000));
+                  if (elapsed !== trackedRef.current.elapsedSec) {
+                    const updated = { ...trackedRef.current, elapsedSec: elapsed };
+                    trackedRef.current = updated;
+                    setTracked(updated);
+                  }
+                }
+
+                // Drain sealed bundles strictly when trader has been flat >= 8 seconds
+                if (
+                  st.sealedCount > 0 &&
+                  !nowInPos &&
+                  !bundleDrainingRef.current &&
+                  Date.now() - bundleLastClosedMsRef.current >= 8000
+                ) {
+                  void drainSealedBundles(false);
+                }
+              }
+            }
+          } catch {
+            // Ignore transient localhost poll error
+          } finally {
+            if (!cancelled) {
+              pollTimer = window.setTimeout(() => void pollStatus(), 180);
+            }
+          }
+        };
+
+        void pollStatus();
+      } catch {
+        // Older connector without /bundle-config: falls back smoothly to standard mode
+        setBundleModeActive(false);
+        bundleModeActiveRef.current = false;
+      }
+    };
+
+    void startBundleEngine();
+
+    return () => {
+      cancelled = true;
+      if (pollTimer != null) window.clearTimeout(pollTimer);
+    };
+  }, [
+    desktopMode,
+    bridgeReachable,
+    boletaCalib.hasQtd,
+    sessionActive,
+    aiEnabled,
+    screens.length,
+    sensorSlots,
+    hfMonitorMap,
+    getVideoForBoletaSlot,
+    getOrCreateOcrWorker,
+    startAutoRecorder,
+    startLocalTradeVoiceCapture,
+    finalizePendingBundleRecording,
+    drainSealedBundles,
+    pushFeed,
+  ]);
+
+  // Windows Native Turbo GDI Capture (legacy fallback when Desktop Lossless Bundle Mode is NOT active)
+  useEffect(() => {
+    if (
+      bundleModeActive ||
+      !rtdEnabled ||
+      !bridgeReachable ||
+      !hfTurboEnabled ||
+      !sessionActive ||
+      !aiEnabled ||
+      screens.length === 0
+    ) {
+      if (!bundleModeActive) {
+        setHfActualHz(0);
+        hfRoisPayloadRef.current = {};
+        if (bridgeReachable && (!hfTurboEnabled || !sessionActive || !aiEnabled)) {
+          void fetch(DEFAULT_HF_CONFIG_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: false, hz: TURBO_IDLE_HZ, rois: {} }),
+          }).catch(() => {});
+        }
       }
       return;
     }
@@ -3770,6 +4355,7 @@ export function AoVivoView({
       if (pollTimer != null) window.clearTimeout(pollTimer);
     };
   }, [
+    bundleModeActive,
     rtdEnabled,
     bridgeReachable,
     hfTurboEnabled,
@@ -3782,9 +4368,9 @@ export function AoVivoView({
     ingestHighFreqBuffer,
   ]);
 
-  // Dynamically switch Windows Turbo GDI rate: 30 Hz when flat -> 90 Hz immediately upon entering a trade
+  // Dynamically switch Windows Turbo GDI rate (legacy fallback): 30 Hz when flat -> 90 Hz immediately upon entering a trade
   useEffect(() => {
-    if (!rtdEnabled || !bridgeReachable || !hfTurboEnabled || !sessionActive || !aiEnabled) return;
+    if (bundleModeActive || !rtdEnabled || !bridgeReachable || !hfTurboEnabled || !sessionActive || !aiEnabled) return;
     const rois = hfRoisPayloadRef.current;
     if (!rois || Object.keys(rois).length === 0) return;
     void fetch(DEFAULT_HF_CONFIG_URL, {
@@ -3796,7 +4382,7 @@ export function AoVivoView({
         rois,
       }),
     }).catch(() => {});
-  }, [tracked.inPosition, rtdEnabled, bridgeReachable, hfTurboEnabled, sessionActive, aiEnabled]);
+  }, [bundleModeActive, tracked.inPosition, rtdEnabled, bridgeReachable, hfTurboEnabled, sessionActive, aiEnabled]);
 
   const handleDownloadBlob = (blob: Blob, fileName: string) => {
     const url = URL.createObjectURL(blob);
@@ -3992,10 +4578,14 @@ export function AoVivoView({
         }
       }
     } else {
+      const wasBundleMode = bundleModeActiveRef.current;
       sessionActiveRef.current = false;
       sessionFlatGateRef.current = createInitialFlatGate(false);
       stopSpeaking();
       stopPreRollBanks();
+      if (pendingBundlePostTradeRef.current) {
+        await finalizePendingBundleRecording();
+      }
       // Finalize any pending 10s post-trade recording cleanly before ending the session
       if (pendingPostTradeRef.current) {
         await finalizePendingPostTrade();
@@ -4003,7 +4593,34 @@ export function AoVivoView({
       // Always save any active multi-screen recording before stopping tracks
       const recordedResult = hasActiveRecorder() ? await stopAutoRecorderAndGetBlobs() : null;
 
-      // Save any open AI-tracked trade before stopping screens
+      if (wasBundleMode) {
+        // Disable connector capture (seals any open/settling trade) and reconstruct all sealed bundles immediately
+        try {
+          await fetch(DEFAULT_BUNDLE_CONFIG_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: false, rois: {} }),
+          });
+        } catch {
+          // ignore
+        }
+        bundleInPositionRef.current = false;
+        bundleActiveIdRef.current = null;
+        trackedRef.current = emptyTrackedTrade();
+        setTracked(emptyTrackedTrade());
+        if (recordedResult && recordedResult.tracks.length > 0) {
+          queueReplayUpload(null, recordedResult.tracks, recordedResult.screenCount);
+        }
+        setSessionActive(false);
+        setAoVivoStage('prep');
+        setSessionStartMs(null);
+        stopMicStream();
+        pushFeed('sistema', `Sessão encerrada (${formatDuration(elapsedSec)}). Processando operações capturadas em segundo plano...`);
+        void drainSealedBundles(true);
+        return;
+      }
+
+      // Save any open AI-tracked trade before stopping screens (browser fallback mode)
       let createdOnStop: Operation | null = null;
       if (trackedRef.current.inPosition) {
         const exitSnap = captureCompositeFrameNow();
@@ -4054,6 +4671,7 @@ export function AoVivoView({
       setAoVivoStage('prep');
       setSessionStartMs(null);
       stopMicStream();
+      pumpIdleWhisperQueue();
       pushFeed('sistema', `Sessão encerrada (${formatDuration(elapsedSec)}). Telas mantidas conectadas.`);
     }
   };
@@ -4407,7 +5025,7 @@ export function AoVivoView({
         aria-hidden={aoVivoStage === 'cockpit'}
         className={
           aoVivoStage === 'cockpit'
-            ? 'fixed -left-[9999px] top-0 w-[320px] opacity-[0.01] pointer-events-none select-none overflow-hidden'
+            ? 'fixed -left-[9999px] top-0 w-[160px] opacity-[0.01] pointer-events-none select-none overflow-hidden'
             : 'grid lg:grid-cols-12 gap-4'
         }
       >
@@ -4421,11 +5039,6 @@ export function AoVivoView({
                 <span className="text-[11px] font-mono text-slate-500">
                   {screens.length}/4
                 </span>
-                {roiCounts.sensorCount > 0 && (
-                  <span className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400">
-                    · {roiCounts.sensorCount} ROI
-                  </span>
-                )}
                 {recordingNow && (
                   <span className="text-[10px] font-bold uppercase tracking-wider text-rose-500 animate-pulse">
                     ● Gravando {describeMultiScreenLayout(screens.length)}
@@ -4434,12 +5047,6 @@ export function AoVivoView({
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5">
-                <span
-                  title="Lê Qtd, Médio, Bid/Ask, Res. Aberto e Res. do Dia direto no navegador (0 tokens)"
-                  className="inline-flex items-center rounded-lg border border-emerald-500/40 bg-emerald-600/15 text-emerald-700 dark:text-emerald-300 px-2.5 py-1 text-[10px] font-bold"
-                >
-                  OCR Local · 0 tokens
-                </span>
 
                 <select
                   aria-label="Workspace ativo"
@@ -4584,6 +5191,56 @@ export function AoVivoView({
                     Colar do Profit (MEP/MEN)
                   </button>
                 )}
+                {desktopMode && !bridgeReachable && (
+                  <button
+                    type="button"
+                    disabled={restartingConnector}
+                    onClick={() => {
+                      const dApi = getDesktopApi();
+                      if (dApi?.restartConnector) {
+                        setRestartingConnector(true);
+                        void dApi
+                          .restartConnector()
+                          .then((st) => {
+                            if (st?.error) notify(st.error, 'warn');
+                            else notify('Conector nativo reiniciado!', 'ok');
+                          })
+                          .finally(() => setRestartingConnector(false));
+                      }
+                    }}
+                    title="Clique para reiniciar o Conector Windows Nativo"
+                    className="inline-flex items-center gap-1 rounded-lg border border-amber-500/50 bg-amber-500/10 px-2.5 py-1 text-[11px] font-semibold text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
+                  >
+                    <Radio className="w-3 h-3" />
+                    {restartingConnector ? 'Reiniciando...' : 'Reiniciar Conector'}
+                  </button>
+                )}
+                {!desktopMode && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setRtdEnabled((v) => !v)}
+                      title="Conectar ao Conector Local Windows"
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+                        rtdEnabled && bridgeReachable
+                          ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                          : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <Radio className="w-3 h-3" />
+                      {rtdEnabled && bridgeReachable ? 'Conector OK' : 'Conector Local'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRtdGuideOpen(true)}
+                      title="Baixar Conector Windows 1-clique"
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    >
+                      <Download className="w-3 h-3" />
+                      Conector Windows
+                    </button>
+                  </>
+                )}
               </div>
             )}
 
@@ -4639,181 +5296,34 @@ export function AoVivoView({
               </div>
             )}
 
-            {/* OCR Local Status & Warnings */}
-            <div
-              className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-[11px] ${
-                !boletaCalib.hasQtd
-                  ? 'border-amber-500/50 bg-amber-500/10'
-                  : 'border-emerald-500/25 bg-emerald-500/5'
-              }`}
-            >
-                <div className="flex flex-wrap items-center gap-3 font-mono text-slate-700 dark:text-slate-200">
-                  <span
-                    className={`font-bold ${
-                      !boletaCalib.hasQtd
-                        ? 'text-amber-700 dark:text-amber-400'
-                        : 'text-emerald-700 dark:text-emerald-400'
-                    }`}
-                  >
-                    Boleta {boletaCalib.configured}/5
-                    {rtdEnabled && rtdStatus === 'connected' ? (
-                      <span
-                        className="ml-1.5 text-emerald-600 dark:text-emerald-400"
-                        title="RTD conectado: último preço vem tick-a-tick direto do Profit Pro (OCR do LAST dispensado)"
-                      >
-                        · LAST via RTD
-                      </span>
-                    ) : boletaCalib.hasUltimo ? (
-                      <span className="ml-1.5 text-pink-600 dark:text-pink-400">+LAST</span>
-                    ) : null}
-                    {boletaCalib.hasRelatorioOps ? (
-                      <span
-                        className="ml-1.5 text-cyan-600 dark:text-cyan-400"
-                        title="Camada 2 ativa: 1,5s após zerar, lê a última linha do Relatório de Operações com IA visual para cravar MEP/MEN 100% oficiais"
-                      >
-                        · +REL (Oficial)
-                      </span>
-                    ) : null}
-                  </span>
-                  {!boletaCalib.hasQtd && (
-                    <span className="font-sans font-semibold text-amber-800 dark:text-amber-200">
-                      Marque a máscara <strong>QTD</strong> para detectar operações automaticamente.
-                    </span>
-                  )}
-                  {lastQtdRaw && (
-                    <span>
-                      Qtd: <strong>{lastQtdRaw}</strong>
-                    </span>
-                  )}
-                  {tracked.inPosition && (
-                    <span>
-                      Giro: <strong>{tracked.qtdTotalGirada || tracked.currentContratos || 1} cts</strong>
-                    </span>
-                  )}
-                  {liveResDia != null && (
-                    <span>
-                      Res. Dia:{' '}
-                      <strong className={liveResDia < 0 ? 'text-rose-600 dark:text-rose-400' : liveResDia > 0 ? 'text-emerald-600 dark:text-emerald-400' : ''}>
-                        {formatMoney(liveResDia, workspace.currency_symbol)}
-                      </strong>
-                    </span>
-                  )}
-                  {lastDeltaResDia != null && (
-                    <span>
-                      Δ Últ.:{' '}
-                      <strong className={lastDeltaResDia < 0 ? 'text-rose-600 dark:text-rose-400' : lastDeltaResDia > 0 ? 'text-emerald-600 dark:text-emerald-400' : ''}>
-                        {formatMoney(lastDeltaResDia, workspace.currency_symbol)}
-                      </strong>
-                    </span>
-                  )}
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                  {desktopMode ? (
-                    bridgeReachable ? (
-                      <span
-                        title="Conector Windows Nativo sempre ativo (RTD 50ms + Turbo 30/90 Hz)"
-                        className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold ${
-                          rtdStatus === 'connected'
-                            ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                            : 'border-sky-500/50 bg-sky-500/15 text-sky-700 dark:text-sky-300'
-                        }`}
-                      >
-                        <Radio className={`w-3 h-3 ${rtdStatus === 'connected' ? 'animate-pulse' : ''}`} />
-                        {rtdStatus === 'connected'
-                          ? `Nativo · RTD ${rtdActiveSymbol ? rtdActiveSymbol.replace(/_[GF]_0$/, '') : 'OK'}${rtdLastPrice != null ? ` · ${rtdLastPrice}` : ''}`
-                          : 'Conector Nativo OK'}
-                      </span>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={restartingConnector}
-                        onClick={() => {
-                          const dApi = getDesktopApi();
-                          if (dApi?.restartConnector) {
-                            setRestartingConnector(true);
-                            void dApi
-                              .restartConnector()
-                              .then((st) => {
-                                if (st?.error) notify(st.error, 'warn');
-                                else notify('Conector nativo reiniciado!', 'ok');
-                              })
-                              .finally(() => setRestartingConnector(false));
-                          }
-                        }}
-                        title="Clique para reiniciar o Conector Windows Nativo"
-                        className="inline-flex items-center gap-1 rounded-md border border-amber-500/50 bg-amber-500/10 px-2 py-1 text-[11px] font-semibold text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
-                      >
-                        <Radio className="w-3 h-3" />
-                        {restartingConnector ? 'Reiniciando...' : 'Reiniciar Conector'}
-                      </button>
-                    )
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => setRtdEnabled((v) => !v)}
-                      title="Conectar ao Conector Local Windows (RTD 50ms + Turbo 30/90 Hz + Clipboard/CSV)"
-                      className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition ${
-                        rtdEnabled && rtdStatus === 'connected'
-                          ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                          : rtdEnabled && bridgeReachable
-                            ? 'border-sky-500/50 bg-sky-500/15 text-sky-700 dark:text-sky-300'
-                            : rtdEnabled
-                              ? 'border-amber-500/50 bg-amber-500/10 text-amber-700 dark:text-amber-300'
-                              : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-                      }`}
-                    >
-                      <Radio className={`w-3 h-3 ${rtdEnabled && rtdStatus === 'connected' ? 'animate-pulse' : ''}`} />
-                      {rtdEnabled && rtdStatus === 'connected'
-                        ? `RTD ${rtdActiveSymbol ? rtdActiveSymbol.replace(/_[GF]_0$/, '') : 'OK'}${rtdLastPrice != null ? ` · ${rtdLastPrice}` : ''}`
-                        : rtdEnabled && bridgeReachable
-                          ? 'Conector OK'
-                          : rtdEnabled
-                            ? 'Aguardando Conector'
-                            : 'RTD / Conector'}
-                    </button>
-                  )}
-                  {rtdEnabled && bridgeReachable && (
-                    <button
-                      type="button"
-                      onClick={() => setHfTurboEnabled((v) => !v)}
-                      title={`Turbo GDI nativo nas máscaras da boleta: ${TURBO_IDLE_HZ} Hz zerado → ${TURBO_IN_POSITION_HZ} Hz em operação`}
-                      className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition ${
-                        hfTurboEnabled && hfActualHz >= 20
-                          ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                          : hfTurboEnabled
-                            ? 'border-cyan-500/40 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20'
-                            : 'border-slate-300 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-                      }`}
-                    >
-                      {hfTurboEnabled
-                        ? hfActualHz >= 20
-                          ? `Turbo ${hfActualHz} Hz`
-                          : `Turbo ${TURBO_IDLE_HZ}/${TURBO_IN_POSITION_HZ} Hz`
-                        : 'Turbo: Off'}
-                    </button>
-                  )}
-                  {!desktopMode && (
-                    <button
-                      type="button"
-                      onClick={() => setRtdGuideOpen(true)}
-                      title="Baixar Conector Windows 1-clique (RTD 50ms + Turbo 30/90 Hz)"
-                      className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 px-2 py-1 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-                    >
-                      <Download className="w-3 h-3" />
-                      Conector Windows
-                    </button>
-                  )}
-                  {!boletaCalib.hasQtd && (
-                    <button
-                      type="button"
-                      onClick={() => setEditingSlot(screens[0]?.slot ?? 1)}
-                      className="rounded-md bg-amber-500 text-slate-950 px-2.5 py-1 text-[11px] font-bold hover:opacity-90 shrink-0"
-                    >
-                      Calibrar QTD / Boleta →
-                    </button>
-                  )}
-                </div>
+            {/* Only show actionable calibration notice when QTD mask is not yet configured */}
+            {!boletaCalib.hasQtd && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/50 bg-amber-500/10 px-3 py-2 text-xs">
+                <span className="font-semibold text-amber-800 dark:text-amber-200">
+                  Marque a máscara <strong>QTD</strong> para detectar entradas e saídas automaticamente.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setEditingSlot(screens[0]?.slot ?? 1)}
+                  className="rounded-md bg-amber-500 text-slate-950 px-2.5 py-1 text-[11px] font-bold hover:opacity-90 shrink-0"
+                >
+                  Calibrar QTD / Boleta →
+                </button>
               </div>
+            )}
+
+            {/* Subtle idle-queue processing indicator (only visible while reconstructing trades or audio offline) */}
+            {(processingBundleNow || pendingBundlesCount > 0 || pendingAudioCount > 0) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-[11px] text-sky-800 dark:text-sky-200">
+                <span>
+                  {processingBundleNow
+                    ? 'Processando operação capturada em segundo plano (precisão máxima)...'
+                    : pendingBundlesCount > 0
+                      ? `${pendingBundlesCount} ${pendingBundlesCount === 1 ? 'operação capturada aguardando' : 'operações capturadas aguardando'} pausa para preenchimento da tabela.`
+                      : `${pendingAudioCount} ${pendingAudioCount === 1 ? 'áudio salvo aguardando' : 'áudios salvos aguardando'} pausa para transcrição (0 tokens).`}
+                </span>
+              </div>
+            )}
 
             {ocrProgress && (
               <div className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-800 dark:text-sky-200 space-y-1">
@@ -5218,7 +5728,7 @@ export function AoVivoView({
                       : localSttState?.status === 'transcribing'
                         ? 'Transcrevendo áudio local (0 tokens)...'
                         : desktopMode
-                          ? 'Áudio no replay + transcrição local (0 tokens)'
+                          ? 'Áudio salvo — transcrição automática quando zerado (0 tokens)'
                           : 'Áudio no replay + transcrição gratuita'}
                   </span>
                   {micStreamActive && !micMuted && (
@@ -5477,6 +5987,16 @@ export function AoVivoView({
                     <strong className={liveResDia < 0 ? 'text-rose-600 dark:text-rose-400' : liveResDia > 0 ? 'text-emerald-600 dark:text-emerald-400' : ''}>
                       {formatMoney(liveResDia, workspace.currency_symbol)}
                     </strong>
+                  </span>
+                )}
+                {(processingBundleNow || pendingBundlesCount > 0) && (
+                  <span className="text-[10px] font-semibold text-sky-600 dark:text-sky-400 shrink-0">
+                    · {processingBundleNow ? 'Processando operação...' : `${pendingBundlesCount} op. na fila`}
+                  </span>
+                )}
+                {!processingBundleNow && pendingBundlesCount === 0 && pendingAudioCount > 0 && (
+                  <span className="text-[10px] font-semibold text-sky-600 dark:text-sky-400 shrink-0">
+                    · {pendingAudioCount} áudio na fila
                   </span>
                 )}
                 {ocrProgress && (

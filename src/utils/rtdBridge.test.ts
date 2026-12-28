@@ -162,6 +162,12 @@ describe('rtdBridge', () => {
     assert.match(script, /\/hf-monitors/);
     assert.match(script, /\/hf-config/);
     assert.match(script, /\/hf-frames/);
+    assert.match(script, /\/bundle-config/);
+    assert.match(script, /\/bundle-status/);
+    assert.match(script, /\/bundle-pop/);
+    assert.match(script, /def _detect_pill_side\(/);
+    assert.match(script, /def bundle_capture_loop\(/);
+    assert.match(script, /BELOW_NORMAL_PRIORITY_CLASS/);
     assert.match(script, /max\(15, min\(240/);
     assert.equal(computeTurboTargetHz(false), 30);
     assert.equal(computeTurboTargetHz(true), 90);

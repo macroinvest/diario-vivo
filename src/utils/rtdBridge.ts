@@ -9,6 +9,9 @@ export const DEFAULT_PROFIT_UIA_URL = 'http://127.0.0.1:8765/profit-uia';
 export const DEFAULT_HF_MONITORS_URL = 'http://127.0.0.1:8765/hf-monitors';
 export const DEFAULT_HF_CONFIG_URL = 'http://127.0.0.1:8765/hf-config';
 export const DEFAULT_HF_FRAMES_URL = 'http://127.0.0.1:8765/hf-frames';
+export const DEFAULT_BUNDLE_CONFIG_URL = 'http://127.0.0.1:8765/bundle-config';
+export const DEFAULT_BUNDLE_STATUS_URL = 'http://127.0.0.1:8765/bundle-status';
+export const DEFAULT_BUNDLE_POP_URL = 'http://127.0.0.1:8765/bundle-pop';
 export const TURBO_IDLE_HZ = 30;
 export const TURBO_IN_POSITION_HZ = 90;
 
@@ -128,6 +131,53 @@ export interface WindowsHfFramesPayload {
   latestSeq: number;
   changesCaptured: number;
   frames: WindowsHfFrameItem[];
+}
+
+export type WindowsBundleRoiKind = 'qtd' | 'medio' | 'res_aberto' | 'res_dia' | 'ultimo';
+
+export interface WindowsBundleRawFrame {
+  tsMs: number;
+  hash: string;
+  width: number;
+  height: number;
+  rgbaB64: string;
+}
+
+export interface WindowsBundleStatusPayload {
+  ok: boolean;
+  enabled: boolean;
+  phase: 'IDLE' | 'IN_POSITION' | 'SETTLING';
+  inPosition: boolean;
+  side: 'COMPRA' | 'VENDA' | null;
+  activeBundleId: number | null;
+  startedMs: number | null;
+  lastClosedMs: number | null;
+  sealedCount: number;
+  actualHz: number;
+  targetHz: number;
+  capturedFrames: number;
+  roisCount: number;
+}
+
+export interface WindowsSealedBundlePayload {
+  bundleId: number;
+  side: 'COMPRA' | 'VENDA';
+  startedMs: number;
+  closedMs: number;
+  rdBefore: WindowsBundleRawFrame[];
+  rdAfter: WindowsBundleRawFrame[];
+  frames: {
+    qtd: WindowsBundleRawFrame[];
+    medio: WindowsBundleRawFrame[];
+    res_aberto: WindowsBundleRawFrame[];
+    ultimo: WindowsBundleRawFrame[];
+  };
+}
+
+export interface WindowsBundlePopResponse {
+  ok: boolean;
+  bundle: WindowsSealedBundlePayload | null;
+  remaining: number;
 }
 
 /**
@@ -676,6 +726,37 @@ hf_state = {
 }
 hf_frames_ring = collections.deque(maxlen=260)
 
+# ---- Lossless Capture-Only Live Engine (30 Hz idle pill detector -> 90 Hz raw 5-mask bundle) ----
+bundle_lock = threading.Lock()
+bundle_state = {
+    "enabled": False,
+    "idleHz": 30,
+    "activeHz": 90,
+    "actualHz": 0.0,
+    "targetHz": 30,
+    "phase": "IDLE",
+    "inPosition": False,
+    "side": None,
+    "activeBundleId": None,
+    "startedMs": None,
+    "lastClosedMs": None,
+    "capturedFrames": 0,
+    "nextBundleId": 1,
+    "rois": {},
+}
+sealed_bundles = collections.deque(maxlen=20)
+
+
+def set_below_normal_priority():
+    """Lowers connector process priority so Profit Pro DOM and mouse input ALWAYS have higher OS scheduling priority."""
+    try:
+        kernel32 = ctypes.windll.kernel32
+        BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+        handle = kernel32.GetCurrentProcess()
+        kernel32.SetPriorityClass(handle, BELOW_NORMAL_PRIORITY_CLASS)
+    except Exception:
+        pass
+
 
 class BITMAPINFOHEADER(Structure):
     _fields_ = [
@@ -863,8 +944,10 @@ def hf_capture_loop():
 
     try:
         while True:
+            with bundle_lock:
+                bundle_active = bool(bundle_state["enabled"])
             with hf_lock:
-                enabled = bool(hf_state["enabled"])
+                enabled = bool(hf_state["enabled"]) and not bundle_active
                 target_hz = max(15, min(240, int(hf_state["targetHz"] or 30)))
                 rois_copy = dict(hf_state["rois"])
 
@@ -872,7 +955,7 @@ def hf_capture_loop():
                 with hf_lock:
                     hf_state["actualHz"] = 0.0
                 last_hashes.clear()
-                time.sleep(0.15)
+                time.sleep(0.2)
                 sec_start = time.perf_counter()
                 ticks_in_sec = 0
                 continue
@@ -929,6 +1012,375 @@ def hf_capture_loop():
                 actual = round(ticks_in_sec / max(0.001, now_perf - sec_start), 1)
                 with hf_lock:
                     hf_state["actualHz"] = actual
+                ticks_in_sec = 0
+                sec_start = now_perf
+
+            interval = 1.0 / float(target_hz)
+            elapsed = time.perf_counter() - loop_t0
+            rem = interval - elapsed
+            if rem > 0.0005:
+                time.sleep(rem)
+    finally:
+        if winmm is not None:
+            try:
+                winmm.timeEndPeriod(1)
+            except Exception:
+                pass
+
+
+def _detect_pill_side(rgba_bytes, width, height):
+    """Sub-millisecond RGB pill classifier matching profitOcr.detectPillSide (zero OCR CPU)."""
+    if not rgba_bytes or width <= 0 or height <= 0:
+        return None
+    wide = width >= 115 and width >= height * 4.2
+    x_start = int(width * 0.56) if (wide and width - int(width * 0.56) >= 44) else 0
+    red_px = 0
+    buy_px = 0
+    row_stride = width * 4
+    # Sample every pixel (or stride 2 on very large boxes) for <0.15ms classification
+    step = 8 if (width - x_start) * height > 4500 else 4
+    for y in range(height):
+        row_off = y * row_stride
+        start = row_off + x_start * 4
+        end = row_off + row_stride
+        for i in range(start, end, step):
+            r = rgba_bytes[i]
+            g = rgba_bytes[i + 1]
+            b = rgba_bytes[i + 2]
+            if r > 95 and (r - g) > 28 and (r - b) > 22:
+                red_px += 1
+            elif (g > 80 and (g - r) > 12) or (g > 90 and r > 70 and (g - b) > 25) or (b > 110 and (b - r) > 28):
+                buy_px += 1
+    threshold = 9 if step == 8 else 18
+    if red_px >= threshold and red_px > buy_px * 1.4:
+        return "VENDA"
+    if buy_px >= threshold and buy_px > red_px * 1.4:
+        return "COMPRA"
+    return None
+
+
+def _encode_bundle_frame(frame):
+    return {
+        "tsMs": frame["tsMs"],
+        "hash": frame["hash"],
+        "width": frame["width"],
+        "height": frame["height"],
+        "rgbaB64": base64.b64encode(frame["rgba"]).decode("ascii"),
+    }
+
+
+def _serialize_sealed_bundle(b):
+    return {
+        "bundleId": b["bundleId"],
+        "side": b["side"],
+        "startedMs": b["startedMs"],
+        "closedMs": b["closedMs"],
+        "rdBefore": [_encode_bundle_frame(f) for f in b["rdBefore"]],
+        "rdAfter": [_encode_bundle_frame(f) for f in b["rdAfter"]],
+        "frames": {
+            kind: [_encode_bundle_frame(f) for f in b["frames"][kind]]
+            for kind in ("qtd", "medio", "res_aberto", "ultimo")
+        },
+    }
+
+
+def bundle_capture_loop():
+    """
+    Capture-Only Lossless Live Engine:
+      - IDLE (30 Hz): checks ONLY qtd pill color (<0.15ms, 0% OCR) + rolling pre-entry res_dia (2 Hz).
+      - IN_POSITION (90 Hz): captures deduplicated raw GDI RGBA frames of qtd/medio/res_aberto/ultimo (0% OCR, 0% base64).
+      - SETTLING: captures post-close res_dia at +150ms, +450ms, +850ms; ABORTS immediately if a new trade opens so Trade 2 never bleeds into Trade 1.
+    """
+    winmm = None
+    try:
+        winmm = ctypes.windll.winmm
+        winmm.timeBeginPeriod(1)
+    except Exception:
+        winmm = None
+
+    pre_rd_ring = collections.deque(maxlen=10)
+    last_pre_rd_ms = 0
+    active_bundle = None
+    settling_bundle = None
+    open_streak = 0
+    open_candidate_side = None
+    open_first_ms = 0
+    flat_streak = 0
+    flat_first_ms = 0
+    flip_streak = 0
+    flip_candidate_side = None
+    active_last_hashes = {}
+    ticks_in_sec = 0
+    sec_start = time.perf_counter()
+
+    def _cap_frame(screen_dc, rect, now_ms):
+        if not rect:
+            return None
+        cap = capture_rect_rgba(
+            screen_dc,
+            rect.get("left", 0),
+            rect.get("top", 0),
+            rect.get("width", 0),
+            rect.get("height", 0),
+        )
+        if not cap:
+            return None
+        rgba_bytes, w, h = cap
+        digest = compute_fast_roi_digest(rgba_bytes, w, h)
+        return {
+            "tsMs": now_ms,
+            "hash": digest,
+            "width": w,
+            "height": h,
+            "rgba": rgba_bytes,
+        }
+
+    def _finalize_settling(bundle_to_seal):
+        if not bundle_to_seal:
+            return
+        with bundle_lock:
+            sealed_bundles.append(bundle_to_seal)
+
+    try:
+        while True:
+            with bundle_lock:
+                enabled = bool(bundle_state["enabled"])
+                idle_hz = max(15, min(60, int(bundle_state["idleHz"] or 30)))
+                active_hz = max(30, min(120, int(bundle_state["activeHz"] or 90)))
+                rois_copy = dict(bundle_state["rois"])
+
+            if not enabled or "qtd" not in rois_copy:
+                if active_bundle is not None:
+                    active_bundle["closedMs"] = int(time.time() * 1000)
+                    _finalize_settling(active_bundle)
+                    active_bundle = None
+                if settling_bundle is not None:
+                    _finalize_settling(settling_bundle)
+                    settling_bundle = None
+                open_streak = 0
+                flat_streak = 0
+                flip_streak = 0
+                active_last_hashes.clear()
+                pre_rd_ring.clear()
+                with bundle_lock:
+                    bundle_state["actualHz"] = 0.0
+                    bundle_state["phase"] = "IDLE"
+                    bundle_state["inPosition"] = False
+                    bundle_state["side"] = None
+                    bundle_state["activeBundleId"] = None
+                    bundle_state["startedMs"] = None
+                    bundle_state["capturedFrames"] = 0
+                time.sleep(0.15)
+                sec_start = time.perf_counter()
+                ticks_in_sec = 0
+                continue
+
+            loop_t0 = time.perf_counter()
+            target_hz = active_hz if active_bundle is not None else idle_hz
+            screen_dc = None
+            try:
+                _configure_gdi_signatures()
+                screen_dc = ctypes.windll.user32.GetDC(None)
+                if screen_dc:
+                    now_ms = int(time.time() * 1000)
+                    qtd_frame = _cap_frame(screen_dc, rois_copy.get("qtd"), now_ms)
+                    detected_side = (
+                        _detect_pill_side(qtd_frame["rgba"], qtd_frame["width"], qtd_frame["height"])
+                        if qtd_frame
+                        else None
+                    )
+
+                    # 1. Handle settling bundle (post-close res_dia checkpoints at +150ms, +450ms, +850ms)
+                    if settling_bundle is not None:
+                        elapsed_close = now_ms - settling_bundle["closedMs"]
+                        if detected_side is not None:
+                            # New trade detected while previous trade is settling -> grab 1 clean snapshot right now & seal immediately!
+                            if len(settling_bundle["rdAfter"]) == 0 and "res_dia" in rois_copy:
+                                rd_snap = _cap_frame(screen_dc, rois_copy.get("res_dia"), now_ms)
+                                if rd_snap:
+                                    settling_bundle["rdAfter"].append(rd_snap)
+                            _finalize_settling(settling_bundle)
+                            settling_bundle = None
+                        else:
+                            checkpoints = settling_bundle["checkpoints"]
+                            while checkpoints and elapsed_close >= checkpoints[0]:
+                                checkpoints.pop(0)
+                                if "res_dia" in rois_copy:
+                                    rd_snap = _cap_frame(screen_dc, rois_copy.get("res_dia"), now_ms)
+                                    if rd_snap:
+                                        settling_bundle["rdAfter"].append(rd_snap)
+                                        pre_rd_ring.append(rd_snap)
+                                        last_pre_rd_ms = now_ms
+                            if not checkpoints or elapsed_close >= 1100:
+                                _finalize_settling(settling_bundle)
+                                settling_bundle = None
+
+                    # 2. IDLE state: roll pre-entry res_dia @ 2 Hz and confirm entry on 2 consecutive pill frames (~66ms)
+                    if active_bundle is None:
+                        if detected_side is None:
+                            open_streak = 0
+                            open_candidate_side = None
+                            if "res_dia" in rois_copy and settling_bundle is None and (now_ms - last_pre_rd_ms >= 500):
+                                rd_snap = _cap_frame(screen_dc, rois_copy.get("res_dia"), now_ms)
+                                if rd_snap:
+                                    pre_rd_ring.append(rd_snap)
+                                    last_pre_rd_ms = now_ms
+                        else:
+                            if open_candidate_side == detected_side:
+                                open_streak += 1
+                            else:
+                                open_candidate_side = detected_side
+                                open_streak = 1
+                                open_first_ms = now_ms
+                            if open_streak >= 2:
+                                with bundle_lock:
+                                    bid = bundle_state["nextBundleId"]
+                                    bundle_state["nextBundleId"] += 1
+                                fresh_before = [f for f in list(pre_rd_ring)[-5:] if now_ms - f["tsMs"] <= 20000]
+                                if not fresh_before and "res_dia" in rois_copy:
+                                    rd_now = _cap_frame(screen_dc, rois_copy.get("res_dia"), now_ms)
+                                    if rd_now:
+                                        fresh_before = [rd_now]
+                                active_bundle = {
+                                    "bundleId": bid,
+                                    "side": detected_side,
+                                    "startedMs": open_first_ms or now_ms,
+                                    "closedMs": 0,
+                                    "rdBefore": fresh_before,
+                                    "rdAfter": [],
+                                    "checkpoints": [150, 450, 850],
+                                    "frames": {
+                                        "qtd": [],
+                                        "medio": [],
+                                        "res_aberto": [],
+                                        "ultimo": [],
+                                    },
+                                }
+                                active_last_hashes.clear()
+                                open_streak = 0
+                                flat_streak = 0
+                                flip_streak = 0
+                                # Immediately capture all 4 live ROIs on tick 0 so even 1-second scalps have complete data
+                                if qtd_frame:
+                                    active_bundle["frames"]["qtd"].append(qtd_frame)
+                                    active_last_hashes["qtd"] = qtd_frame["hash"]
+                                for kind in ("medio", "res_aberto", "ultimo"):
+                                    if kind in rois_copy:
+                                        fr = _cap_frame(screen_dc, rois_copy.get(kind), now_ms)
+                                        if fr:
+                                            active_bundle["frames"][kind].append(fr)
+                                            active_last_hashes[kind] = fr["hash"]
+
+                    # 3. IN_POSITION state (90 Hz): deduplicated lossless capture + 3-tick flat exit (~33ms)
+                    else:
+                        if detected_side is None:
+                            if flat_streak == 0:
+                                flat_first_ms = now_ms
+                            flat_streak += 1
+                            flip_streak = 0
+                            if flat_streak >= 3:
+                                active_bundle["closedMs"] = flat_first_ms or now_ms
+                                settling_bundle = active_bundle
+                                active_bundle = None
+                                flat_streak = 0
+                                active_last_hashes.clear()
+                                with bundle_lock:
+                                    bundle_state["lastClosedMs"] = settling_bundle["closedMs"]
+                        else:
+                            flat_streak = 0
+                            # Direct side flip (COMPRA <-> VENDA without flat gap)
+                            if detected_side != active_bundle["side"]:
+                                if flip_candidate_side == detected_side:
+                                    flip_streak += 1
+                                else:
+                                    flip_candidate_side = detected_side
+                                    flip_streak = 1
+                                if flip_streak >= 3:
+                                    active_bundle["closedMs"] = now_ms
+                                    if "res_dia" in rois_copy:
+                                        rd_flip = _cap_frame(screen_dc, rois_copy.get("res_dia"), now_ms)
+                                        if rd_flip:
+                                            active_bundle["rdAfter"].append(rd_flip)
+                                            pre_rd_ring.append(rd_flip)
+                                    _finalize_settling(active_bundle)
+                                    with bundle_lock:
+                                        bundle_state["lastClosedMs"] = now_ms
+                                        bid = bundle_state["nextBundleId"]
+                                        bundle_state["nextBundleId"] += 1
+                                    active_bundle = {
+                                        "bundleId": bid,
+                                        "side": detected_side,
+                                        "startedMs": now_ms,
+                                        "closedMs": 0,
+                                        "rdBefore": list(pre_rd_ring)[-3:],
+                                        "rdAfter": [],
+                                        "checkpoints": [150, 450, 850],
+                                        "frames": {
+                                            "qtd": [],
+                                            "medio": [],
+                                            "res_aberto": [],
+                                            "ultimo": [],
+                                        },
+                                    }
+                                    active_last_hashes.clear()
+                                    flip_streak = 0
+                            else:
+                                flip_streak = 0
+
+                            if active_bundle is not None:
+                                if (
+                                    qtd_frame
+                                    and qtd_frame["hash"]
+                                    and active_last_hashes.get("qtd") != qtd_frame["hash"]
+                                    and len(active_bundle["frames"]["qtd"]) < 600
+                                ):
+                                    active_last_hashes["qtd"] = qtd_frame["hash"]
+                                    active_bundle["frames"]["qtd"].append(qtd_frame)
+
+                                for kind in ("medio", "res_aberto", "ultimo"):
+                                    if kind not in rois_copy:
+                                        continue
+                                    if len(active_bundle["frames"][kind]) >= 600:
+                                        continue
+                                    fr = _cap_frame(screen_dc, rois_copy.get(kind), now_ms)
+                                    if fr and fr["hash"] and active_last_hashes.get(kind) != fr["hash"]:
+                                        active_last_hashes[kind] = fr["hash"]
+                                        active_bundle["frames"][kind].append(fr)
+
+                    # Publish lightweight status snapshot
+                    total_frames = (
+                        sum(len(v) for v in active_bundle["frames"].values())
+                        if active_bundle is not None
+                        else 0
+                    )
+                    phase = (
+                        "IN_POSITION"
+                        if active_bundle is not None
+                        else ("SETTLING" if settling_bundle is not None else "IDLE")
+                    )
+                    with bundle_lock:
+                        bundle_state["phase"] = phase
+                        bundle_state["inPosition"] = active_bundle is not None
+                        bundle_state["side"] = active_bundle["side"] if active_bundle is not None else None
+                        bundle_state["activeBundleId"] = active_bundle["bundleId"] if active_bundle is not None else None
+                        bundle_state["startedMs"] = active_bundle["startedMs"] if active_bundle is not None else None
+                        bundle_state["targetHz"] = target_hz
+                        bundle_state["capturedFrames"] = total_frames
+            except Exception:
+                pass
+            finally:
+                if screen_dc:
+                    try:
+                        ctypes.windll.user32.ReleaseDC(None, screen_dc)
+                    except Exception:
+                        pass
+
+            ticks_in_sec += 1
+            now_perf = time.perf_counter()
+            if now_perf - sec_start >= 1.0:
+                actual = round(ticks_in_sec / max(0.001, now_perf - sec_start), 1)
+                with bundle_lock:
+                    bundle_state["actualHz"] = actual
                 ticks_in_sec = 0
                 sec_start = now_perf
 
@@ -1538,7 +1990,7 @@ class RtdHttpHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed_url = urlparse(self.path)
         route = parsed_url.path
-        if route != "/hf-config":
+        if route not in ("/hf-config", "/bundle-config"):
             self.send_response(404)
             self._send_cors_headers()
             self.end_headers()
@@ -1547,6 +1999,53 @@ class RtdHttpHandler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0") or "0")
             raw = self.rfile.read(min(length, 65536)) if length > 0 else b"{}"
             cfg = json.loads(raw.decode("utf-8"))
+            if route == "/bundle-config":
+                enabled = bool(cfg.get("enabled", False))
+                idle_hz = max(15, min(60, int(cfg.get("idleHz", 30) or 30)))
+                active_hz = max(30, min(120, int(cfg.get("activeHz", 90) or 90)))
+                reset_flag = bool(cfg.get("reset", False))
+                clean_rois = {}
+                raw_rois = cfg.get("rois") or {}
+                if isinstance(raw_rois, dict):
+                    for kind in ("qtd", "medio", "res_aberto", "res_dia", "ultimo"):
+                        r = raw_rois.get(kind)
+                        if isinstance(r, dict):
+                            w = int(r.get("width", 0) or 0)
+                            h = int(r.get("height", 0) or 0)
+                            if w >= 8 and h >= 8:
+                                clean_rois[kind] = {
+                                    "left": int(r.get("left", 0) or 0),
+                                    "top": int(r.get("top", 0) or 0),
+                                    "width": min(640, w),
+                                    "height": min(160, h),
+                                }
+                with bundle_lock:
+                    if reset_flag:
+                        sealed_bundles.clear()
+                    bundle_state["enabled"] = enabled and ("qtd" in clean_rois)
+                    bundle_state["idleHz"] = idle_hz
+                    bundle_state["activeHz"] = active_hz
+                    bundle_state["rois"] = clean_rois
+                    if not bundle_state["enabled"]:
+                        bundle_state["actualHz"] = 0.0
+                    payload = {
+                        "ok": True,
+                        "enabled": bundle_state["enabled"],
+                        "idleHz": bundle_state["idleHz"],
+                        "activeHz": bundle_state["activeHz"],
+                        "rois": dict(bundle_state["rois"]),
+                    }
+                if payload["enabled"]:
+                    print(f"[Diário Vivo] Captura Lossless ativa ({idle_hz}/{active_hz} Hz): {', '.join(clean_rois.keys())}")
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self._send_cors_headers()
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
             enabled = bool(cfg.get("enabled", False))
             hz = max(15, min(240, int(cfg.get("hz", 30) or 30)))
             clean_rois = {}
@@ -1657,6 +2156,37 @@ class RtdHttpHandler(BaseHTTPRequestHandler):
                     "frames": frames,
                 }
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        elif route == "/bundle-status":
+            with bundle_lock:
+                payload = {
+                    "ok": True,
+                    "enabled": bundle_state["enabled"],
+                    "phase": bundle_state["phase"],
+                    "inPosition": bundle_state["inPosition"],
+                    "side": bundle_state["side"],
+                    "activeBundleId": bundle_state["activeBundleId"],
+                    "startedMs": bundle_state["startedMs"],
+                    "lastClosedMs": bundle_state["lastClosedMs"],
+                    "sealedCount": len(sealed_bundles),
+                    "actualHz": bundle_state["actualHz"],
+                    "targetHz": bundle_state["targetHz"],
+                    "capturedFrames": bundle_state["capturedFrames"],
+                    "roisCount": len(bundle_state["rois"]),
+                }
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        elif route == "/bundle-pop":
+            popped = None
+            remaining = 0
+            with bundle_lock:
+                if sealed_bundles:
+                    popped = sealed_bundles.popleft()
+                remaining = len(sealed_bundles)
+            payload = {
+                "ok": True,
+                "bundle": _serialize_sealed_bundle(popped) if popped is not None else None,
+                "remaining": remaining,
+            }
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         elif route in ("/rtd", "/health", "/"):
             with state_lock:
                 body = json.dumps(latest_payload, ensure_ascii=False, default=str).encode("utf-8")
@@ -1678,16 +2208,19 @@ class RtdHttpHandler(BaseHTTPRequestHandler):
 
 def main():
     enable_dpi_awareness()
+    set_below_normal_priority()
     worker = threading.Thread(target=rtd_worker_loop, daemon=True)
     worker.start()
     clip_worker = threading.Thread(target=clipboard_watcher_loop, daemon=True)
     clip_worker.start()
     hf_worker = threading.Thread(target=hf_capture_loop, daemon=True)
     hf_worker.start()
+    bundle_worker = threading.Thread(target=bundle_capture_loop, daemon=True)
+    bundle_worker.start()
     httpd = ThreadingHTTPServer(("127.0.0.1", PORT), RtdHttpHandler)
     print(f"[Diário Vivo] Conector rodando em http://127.0.0.1:{PORT}/rtd")
     print(f"[Diário Vivo] Pasta monitorada de CSV do Profit: {EXPORT_WATCH_DIR}")
-    print("[Diário Vivo] Turbo 120–200 Hz nativo (LAST + Res. Aberto), UIA e Clipboard ativos!")
+    print("[Diário Vivo] Captura Lossless 30/90 Hz (5 máscaras), RTD, UIA e Clipboard ativos em prioridade leve!")
     print("[Diário Vivo] Não precisa abrir Excel. Deixe esta janela minimizada durante o pregão.")
     try:
         httpd.serve_forever()

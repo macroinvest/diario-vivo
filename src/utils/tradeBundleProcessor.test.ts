@@ -1,0 +1,130 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  computeRobustMedian,
+  filterPlausibleQtdSamples,
+  reconstructTradeFromBundle,
+} from './tradeBundleProcessor.ts';
+
+const WDO_WORKSPACE = {
+  ativos: [
+    {
+      ticker: 'WDO',
+      nome: 'Mini Dólar',
+      tick: 0.5,
+      valor_ponto: 10,
+      custo_contrato: 0,
+    },
+  ],
+};
+
+describe('tradeBundleProcessor (Lossless Capture-Only -> Offline High-Precision Reconstruction)', () => {
+  it('computes robust median and rejects single-frame OCR decimal spikes', () => {
+    assert.equal(computeRobustMedian([240, 240, 24000]), 240);
+    assert.equal(computeRobustMedian([0, 0, 0]), 0);
+    assert.equal(computeRobustMedian([120, 120.5, 120, -9999]), 120);
+    assert.equal(computeRobustMedian([]), null);
+  });
+
+  it('rejects single-frame Qtd OCR glitch spikes while preserving legitimate partials', () => {
+    const cleaned = filterPlausibleQtdSamples(
+      [
+        { tsMs: 1000, qty: 6, side: 'VENDA' },
+        { tsMs: 1200, qty: 86, side: 'VENDA' }, // isolated OCR glitch
+        { tsMs: 1400, qty: 6, side: 'VENDA' },
+        { tsMs: 2000, qty: 3, side: 'VENDA' }, // legitimate partial exit 6V -> 3V
+        { tsMs: 2400, qty: 3, side: 'VENDA' },
+      ],
+      'VENDA'
+    );
+    assert.deepEqual(
+      cleaned.map((s) => s.qty),
+      [6, 6, 3, 3]
+    );
+  });
+
+  it('reproduces Video_Project_40 Trade 1 (1-second 6V WDO scalp) with exact Profit Pro values (+4.00 pts, +R$ 240, MEP +4.00, MEN -0.50)', () => {
+    const t0 = 1_700_000_000_000;
+    const res = reconstructTradeFromBundle({
+      bundleId: 1,
+      side: 'VENDA',
+      startedMs: t0,
+      closedMs: t0 + 1000,
+      ativo: 'WDOFUT',
+      ativoBase: 'WDO',
+      rdBeforeValues: [0, 0, 0],
+      rdAfterValues: [240, 240, 240],
+      qtdSamples: [
+        { tsMs: t0, qty: 6, side: 'VENDA' },
+        { tsMs: t0 + 900, qty: 6, side: 'VENDA' },
+      ],
+      medioSamples: [{ tsMs: t0, value: 5038.5 }],
+      ultimoSamples: [
+        { tsMs: t0 + 50, value: 5038.5 },
+        { tsMs: t0 + 200, value: 5039.0 }, // -0.50 pt adverse tick
+        { tsMs: t0 + 450, value: 5036.0 },
+        { tsMs: t0 + 850, value: 5034.5 }, // +4.00 pt target
+      ],
+      resAbertoSamples: [
+        { tsMs: t0 + 200, value: -30 },
+        { tsMs: t0 + 450, value: 150 },
+        { tsMs: t0 + 850, value: 240 },
+      ],
+      workspace: WDO_WORKSPACE,
+      mode: 'TREINO',
+      activeOpKey: null,
+    });
+
+    assert.ok(res.draft);
+    assert.equal(res.draft.corretora?.lado, 'VENDA');
+    assert.equal(res.draft.corretora?.qtd, 6);
+    assert.equal(res.draft.corretora?.preco_entrada, 5038.5);
+    assert.equal(res.draft.corretora?.res_pontos, 4);
+    assert.equal(res.draft.corretora?.res_bruto, 240);
+    assert.equal(res.draft.ficha?.mep, 4);
+    assert.equal(res.draft.ficha?.men, -0.5);
+  });
+
+  it('reproduces Video_Project_40 Trade 2 (15-second 3V WDO) and isolates back-to-back Res. do Dia cleanly (+4.00 pts, +R$ 120, MEP +5.33, MEN -1.17)', () => {
+    const t0 = 1_700_000_015_000;
+    const res = reconstructTradeFromBundle({
+      bundleId: 2,
+      side: 'VENDA',
+      startedMs: t0,
+      closedMs: t0 + 15_000,
+      ativo: 'WDOFUT',
+      ativoBase: 'WDO',
+      rdBeforeValues: [240, 240, 24000, 240], // includes 1 OCR glitch that must be rejected
+      rdAfterValues: [360, 360, 360],
+      qtdSamples: [
+        { tsMs: t0, qty: 3, side: 'VENDA' },
+        { tsMs: t0 + 14_500, qty: 3, side: 'VENDA' },
+      ],
+      medioSamples: [{ tsMs: t0, value: 5036.0 }],
+      ultimoSamples: [
+        { tsMs: t0 + 100, value: 5036.0 },
+        { tsMs: t0 + 3000, value: 5037.0 }, // -1.00 pt
+        { tsMs: t0 + 6000, value: 5031.0 }, // +5.00 pts
+        { tsMs: t0 + 14_000, value: 5032.0 }, // +4.00 pts exit
+      ],
+      resAbertoSamples: [
+        { tsMs: t0 + 3200, value: -35 }, // -1.17 pts on 3 cts
+        { tsMs: t0 + 6100, value: 160 }, // +5.33 pts on 3 cts
+        { tsMs: t0 + 14_000, value: 120 },
+      ],
+      workspace: WDO_WORKSPACE,
+      mode: 'TREINO',
+      activeOpKey: null,
+    });
+
+    assert.ok(res.draft);
+    assert.equal(res.rdBefore, 240);
+    assert.equal(res.rdAfter, 360);
+    assert.equal(res.draft.corretora?.lado, 'VENDA');
+    assert.equal(res.draft.corretora?.qtd, 3);
+    assert.equal(res.draft.corretora?.res_pontos, 4);
+    assert.equal(res.draft.corretora?.res_bruto, 120);
+    assert.equal(res.draft.ficha?.mep, 5.33);
+    assert.equal(res.draft.ficha?.men, -1.17);
+  });
+});

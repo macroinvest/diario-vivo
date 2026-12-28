@@ -73,15 +73,19 @@ export function pickPrimaryRecordingSlot(
 
 export function pickSupportedVideoMime(withAudio = true): string {
   if (typeof MediaRecorder === 'undefined') return 'video/webm';
-  // Prefer VP8 over VP9: encodes 3-4x faster on Windows Chrome so 4-screen capture never slows down Profit
+  // Prefer H.264 first so Windows Electron/Chromium offloads 4-screen Full HD encoding
+  // to hardware GPU encoders (NVENC / Intel QuickSync / AMD AMF) instead of CPU VP8.
   const candidates = withAudio
     ? [
+        'video/webm;codecs=h264,opus',
+        'video/webm;codecs=h264',
         'video/webm;codecs=vp8,opus',
         'video/webm;codecs=vp9,opus',
         'video/webm;codecs=vp8',
         'video/webm',
       ]
     : [
+        'video/webm;codecs=h264',
         'video/webm;codecs=vp8',
         'video/webm;codecs=vp9',
         'video/webm',
