@@ -808,6 +808,7 @@ function DiarioVivoShell() {
               }
             >
               <AoVivoView
+                isActiveTab={tab === 'live'}
                 workspace={activeWorkspace}
                 workspaces={workspaces}
                 operations={operations}

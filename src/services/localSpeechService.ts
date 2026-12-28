@@ -1,0 +1,234 @@
+/**
+ * Zero-token local PT-BR speech transcription via Whisper Tiny (ONNX/WASM) in a dedicated Web Worker.
+ * - Zero API calls / zero Gemini tokens consumed.
+ * - Runs ONLY asynchronously after a trade closes or a short dictation clip ends (0% CPU while trading).
+ * - Model (~40 MB quantized) is downloaded once into Chromium Cache Storage and works offline thereafter.
+ */
+
+import {
+  cleanWhisperTranscript,
+  hasAudibleSpeech,
+  WHISPER_MAX_CLIP_SECONDS,
+  WHISPER_TARGET_SAMPLE_RATE,
+} from '../utils/localSpeech';
+
+export interface LocalSpeechProgress {
+  status: 'loading_model' | 'transcribing' | 'ready' | 'error';
+  progressPct?: number;
+  message?: string;
+}
+
+interface WorkerPending {
+  resolve: (text: string) => void;
+  reject: (err: Error) => void;
+  onProgress?: (p: LocalSpeechProgress) => void;
+}
+
+const WORKER_SCRIPT = `
+let transcriberPromise = null;
+
+async function getTranscriber(reportProgress) {
+  if (!transcriberPromise) {
+    transcriberPromise = (async () => {
+      const mod = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1/+esm');
+      if (mod.env) {
+        mod.env.allowLocalModels = false;
+        mod.env.useBrowserCache = true;
+      }
+      return mod.pipeline('automatic-speech-recognition', 'Xenova/whisper-tiny', {
+        dtype: 'q8',
+        device: 'wasm',
+        progress_callback: (info) => {
+          if (info && typeof info.progress === 'number') {
+            reportProgress(Math.round(info.progress));
+          }
+        },
+      });
+    })().catch((err) => {
+      transcriberPromise = null;
+      throw err;
+    });
+  }
+  return transcriberPromise;
+}
+
+self.onmessage = async (event) => {
+  const { id, pcm } = event.data || {};
+  if (!id || !pcm) return;
+  try {
+    self.postMessage({ id, type: 'progress', status: 'loading_model' });
+    const asr = await getTranscriber((pct) => {
+      self.postMessage({ id, type: 'progress', status: 'loading_model', progressPct: pct });
+    });
+    self.postMessage({ id, type: 'progress', status: 'transcribing' });
+    const output = await asr(pcm, {
+      language: 'portuguese',
+      task: 'transcribe',
+      chunk_length_s: 25,
+      stride_length_s: 4,
+      return_timestamps: false,
+    });
+    const text = typeof output === 'string'
+      ? output
+      : Array.isArray(output)
+        ? output.map((x) => (x && x.text) || '').join(' ')
+        : (output && output.text) || '';
+    self.postMessage({ id, type: 'result', text: String(text || '') });
+  } catch (err) {
+    self.postMessage({
+      id,
+      type: 'error',
+      error: err && err.message ? String(err.message) : 'Falha na transcrição local.',
+    });
+  }
+};
+`;
+
+let workerInstance: Worker | null = null;
+let workerBlobUrl: string | null = null;
+let modelLoadedOnce = false;
+let reqSeq = 0;
+const pendingMap = new Map<number, WorkerPending>();
+
+function getOrCreateWorker(): Worker {
+  if (workerInstance) return workerInstance;
+  const blob = new Blob([WORKER_SCRIPT], { type: 'text/javascript' });
+  workerBlobUrl = URL.createObjectURL(blob);
+  const w = new Worker(workerBlobUrl, { type: 'module' });
+  w.onmessage = (event: MessageEvent) => {
+    const data = event.data as {
+      id?: number;
+      type?: 'progress' | 'result' | 'error';
+      status?: 'loading_model' | 'transcribing';
+      progressPct?: number;
+      text?: string;
+      error?: string;
+    };
+    if (!data || typeof data.id !== 'number') return;
+    const entry = pendingMap.get(data.id);
+    if (!entry) return;
+    if (data.type === 'progress') {
+      if (data.status === 'transcribing') modelLoadedOnce = true;
+      entry.onProgress?.({
+        status: data.status || 'loading_model',
+        progressPct: data.progressPct,
+      });
+      return;
+    }
+    pendingMap.delete(data.id);
+    if (data.type === 'result') {
+      modelLoadedOnce = true;
+      entry.onProgress?.({ status: 'ready' });
+      entry.resolve(cleanWhisperTranscript(data.text || ''));
+    } else {
+      const errMsg = data.error || 'Falha na transcrição local.';
+      entry.onProgress?.({ status: 'error', message: errMsg });
+      entry.reject(new Error(errMsg));
+    }
+  };
+  w.onerror = (ev) => {
+    const err = new Error(ev.message || 'Erro no worker de transcrição local.');
+    for (const [, p] of pendingMap) {
+      p.reject(err);
+    }
+    pendingMap.clear();
+    disposeLocalSpeechWorker();
+  };
+  workerInstance = w;
+  return w;
+}
+
+export function isLocalWhisperReady(): boolean {
+  return modelLoadedOnce;
+}
+
+export function disposeLocalSpeechWorker(): void {
+  if (workerInstance) {
+    try {
+      workerInstance.terminate();
+    } catch {
+      // ignore
+    }
+    workerInstance = null;
+  }
+  if (workerBlobUrl) {
+    try {
+      URL.revokeObjectURL(workerBlobUrl);
+    } catch {
+      // ignore
+    }
+    workerBlobUrl = null;
+  }
+}
+
+/**
+ * Decodes an audio Blob (WebM/Opus/WAV/OGG) to 16 kHz mono Float32Array PCM using Web Audio API.
+ */
+async function decodeBlobToPcm16k(blob: Blob): Promise<Float32Array | null> {
+  if (!blob || blob.size < 400) return null;
+  const AudioCtx =
+    window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx || typeof OfflineAudioContext === 'undefined') return null;
+
+  const arrayBuffer = await blob.arrayBuffer();
+  const ctx = new AudioCtx();
+  try {
+    const decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
+    const clampedDuration = Math.min(decoded.duration, WHISPER_MAX_CLIP_SECONDS);
+    if (!Number.isFinite(clampedDuration) || clampedDuration < 0.35) return null;
+
+    const targetFrames = Math.max(1, Math.ceil(clampedDuration * WHISPER_TARGET_SAMPLE_RATE));
+    const offline = new OfflineAudioContext(1, targetFrames, WHISPER_TARGET_SAMPLE_RATE);
+    const src = offline.createBufferSource();
+    src.buffer = decoded;
+    src.connect(offline.destination);
+    // If longer than max clip seconds, transcribe the most recent tail (contains exit + post-trade reflection)
+    const offsetSec = Math.max(0, decoded.duration - clampedDuration);
+    src.start(0, offsetSec, clampedDuration);
+    const rendered = await offline.startRendering();
+    return new Float32Array(rendered.getChannelData(0));
+  } catch {
+    return null;
+  } finally {
+    void ctx.close().catch(() => {});
+  }
+}
+
+/**
+ * Transcribes a recorded audio Blob locally in PT-BR with zero API calls / zero tokens.
+ * Returns null if the clip is silent or too short.
+ */
+export async function transcribeAudioBlobLocally(
+  blob: Blob,
+  onProgress?: (p: LocalSpeechProgress) => void
+): Promise<string | null> {
+  const pcm = await decodeBlobToPcm16k(blob);
+  if (!pcm || !hasAudibleSpeech(pcm)) {
+    return null;
+  }
+
+  const worker = getOrCreateWorker();
+  const id = ++reqSeq;
+  return new Promise<string | null>((resolve, reject) => {
+    const timeout = window.setTimeout(() => {
+      if (pendingMap.has(id)) {
+        pendingMap.delete(id);
+        reject(new Error('Tempo esgotado na transcrição local.'));
+      }
+    }, 90_000);
+
+    pendingMap.set(id, {
+      onProgress,
+      resolve: (text) => {
+        window.clearTimeout(timeout);
+        resolve(text || null);
+      },
+      reject: (err) => {
+        window.clearTimeout(timeout);
+        reject(err);
+      },
+    });
+
+    worker.postMessage({ id, pcm }, [pcm.buffer]);
+  });
+}

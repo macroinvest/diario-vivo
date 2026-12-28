@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   buildWindowsConnectorBat,
   buildWindowsRtdBridgeScript,
+  computeTurboTargetHz,
   deriveFichaFromRtd,
   getRtdPriceBoundsInWindow,
   parseRtdBridgePayload,
@@ -161,6 +162,9 @@ describe('rtdBridge', () => {
     assert.match(script, /\/hf-monitors/);
     assert.match(script, /\/hf-config/);
     assert.match(script, /\/hf-frames/);
+    assert.match(script, /max\(15, min\(240/);
+    assert.equal(computeTurboTargetHz(false), 30);
+    assert.equal(computeTurboTargetHz(true), 90);
   });
 
   it('tracks rolling RTD tick windows, merges bridge high2s/low2s/recentTicks, and filters glitch outliers', () => {

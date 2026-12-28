@@ -6,13 +6,13 @@ export const COMPOSITE_HEIGHT = 900;
 
 export const PRIMARY_RECORD_MAX_WIDTH = 1920;
 export const PRIMARY_RECORD_MAX_HEIGHT = 1080;
-export const PRIMARY_RECORD_FPS = 10;
-export const PRIMARY_RECORD_BITRATE = 1_400_000;
+export const PRIMARY_RECORD_FPS = 16;
+export const PRIMARY_RECORD_BITRATE = 1_800_000;
 
-export const AUX_RECORD_MAX_WIDTH = 1280;
-export const AUX_RECORD_MAX_HEIGHT = 720;
-export const AUX_RECORD_FPS = 2;
-export const AUX_RECORD_BITRATE = 350_000;
+export const AUX_RECORD_MAX_WIDTH = 1920;
+export const AUX_RECORD_MAX_HEIGHT = 1080;
+export const AUX_RECORD_FPS = 8;
+export const AUX_RECORD_BITRATE = 900_000;
 
 export interface ScreenRecordingProfile {
   slot: 1 | 2 | 3 | 4;
@@ -231,7 +231,6 @@ export function createSingleScreenRecordingStream(
 
   const canUseDirectTrack =
     !hasPrivacy &&
-    profile.isPrimary &&
     videoTrack &&
     videoTrack.readyState === 'live' &&
     srcW <= profile.maxWidth &&

@@ -9,6 +9,12 @@ export const DEFAULT_PROFIT_UIA_URL = 'http://127.0.0.1:8765/profit-uia';
 export const DEFAULT_HF_MONITORS_URL = 'http://127.0.0.1:8765/hf-monitors';
 export const DEFAULT_HF_CONFIG_URL = 'http://127.0.0.1:8765/hf-config';
 export const DEFAULT_HF_FRAMES_URL = 'http://127.0.0.1:8765/hf-frames';
+export const TURBO_IDLE_HZ = 30;
+export const TURBO_IN_POSITION_HZ = 90;
+
+export function computeTurboTargetHz(inPosition: boolean): number {
+  return inPosition ? TURBO_IN_POSITION_HZ : TURBO_IDLE_HZ;
+}
 
 export interface RtdTickSample {
   tsMs: number;
@@ -859,7 +865,7 @@ def hf_capture_loop():
         while True:
             with hf_lock:
                 enabled = bool(hf_state["enabled"])
-                target_hz = max(60, min(240, int(hf_state["targetHz"] or 160)))
+                target_hz = max(15, min(240, int(hf_state["targetHz"] or 30)))
                 rois_copy = dict(hf_state["rois"])
 
             if not enabled or not rois_copy:
@@ -1542,7 +1548,7 @@ class RtdHttpHandler(BaseHTTPRequestHandler):
             raw = self.rfile.read(min(length, 65536)) if length > 0 else b"{}"
             cfg = json.loads(raw.decode("utf-8"))
             enabled = bool(cfg.get("enabled", False))
-            hz = max(60, min(240, int(cfg.get("hz", 160) or 160)))
+            hz = max(15, min(240, int(cfg.get("hz", 30) or 30)))
             clean_rois = {}
             raw_rois = cfg.get("rois") or {}
             if isinstance(raw_rois, dict):

@@ -66,7 +66,7 @@ describe('multiScreenCapture', () => {
     );
   });
 
-  it('assigns HD high-FPS profile + audio to the boleta slot and lightweight 5fps HD to aux slots', () => {
+  it('assigns Full HD 16 FPS + audio to boleta slot and Full HD 8 FPS to auxiliary slots', () => {
     const primarySlot = pickPrimaryRecordingSlot(
       [
         { slot: 1, rois: [{ id: 'r1', kind: 'grafico', label: 'Gráfico', x: 0, y: 0, w: 0.2, h: 0.2 }] },
@@ -79,13 +79,17 @@ describe('multiScreenCapture', () => {
 
     const pMain = computeScreenRecordingProfile(3, 'T3 Boleta', true);
     assert.equal(pMain.maxWidth, 1920);
+    assert.equal(pMain.maxHeight, 1080);
     assert.equal(pMain.fps, PRIMARY_RECORD_FPS);
+    assert.ok(pMain.fps >= 8 && pMain.fps <= 16);
     assert.equal(pMain.videoBitsPerSecond, PRIMARY_RECORD_BITRATE);
     assert.equal(pMain.withAudio, true);
 
     const pAux = computeScreenRecordingProfile(2, 'T2 Gráfico', false);
-    assert.equal(pAux.maxWidth, 1280);
+    assert.equal(pAux.maxWidth, 1920);
+    assert.equal(pAux.maxHeight, 1080);
     assert.equal(pAux.fps, AUX_RECORD_FPS);
+    assert.ok(pAux.fps >= 8 && pAux.fps <= 16);
     assert.equal(pAux.videoBitsPerSecond, AUX_RECORD_BITRATE);
     assert.equal(pAux.withAudio, false);
   });

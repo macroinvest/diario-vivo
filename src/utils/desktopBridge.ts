@@ -233,9 +233,9 @@ export async function captureDesktopDisplayStream(
     throw new Error('Captura nativa indisponível neste ambiente.');
   }
 
-  const maxFrameRate = options.isPrimaryOcr ? 15 : 4;
-  const maxWidth = options.isPrimaryOcr ? Math.max(1920, display.width || 1920) : Math.min(1280, display.width || 1280);
-  const maxHeight = options.isPrimaryOcr ? Math.max(1080, display.height || 1080) : Math.min(720, display.height || 720);
+  const maxFrameRate = options.isPrimaryOcr ? 16 : 8;
+  const maxWidth = Math.max(1920, display.width || 1920);
+  const maxHeight = Math.max(1080, display.height || 1080);
 
   // Electron desktopCapturer requires legacy Chromium mandatory constraints for silent monitor streams
   const constraints = {

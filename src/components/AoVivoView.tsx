@@ -22,6 +22,7 @@ import {
   Radio,
   RefreshCw,
   Send,
+  SlidersHorizontal,
   Square,
   Video,
   Volume2,
@@ -134,28 +135,38 @@ import {
 import {
   buildWindowsConnectorBat,
   buildWindowsRtdBridgeScript,
+  computeTurboTargetHz,
   DEFAULT_HF_CONFIG_URL,
   DEFAULT_HF_FRAMES_URL,
   DEFAULT_HF_MONITORS_URL,
   DEFAULT_PROFIT_AUDIT_URL,
   DEFAULT_PROFIT_EXPORTS_URL,
-  DEFAULT_PROFIT_UIA_URL,
   DEFAULT_RTD_BRIDGE_URL,
   deriveFichaFromRtd,
   getRtdPriceBoundsInWindow,
   parseRtdBridgePayload,
   pushRtdTick,
   selectRtdQuoteForAsset,
+  TURBO_IDLE_HZ,
+  TURBO_IN_POSITION_HZ,
   type ProfitAuditBridgePayload,
   type ProfitExportWatcherPayload,
-  type ProfitUiaProbePayload,
-  type ProfitUiaStatus,
   type RtdBridgePayload,
   type RtdTickSample,
   type WindowsHfFramesPayload,
   type WindowsHfMonitor,
   type WindowsHfMonitorsPayload,
 } from '../utils/rtdBridge.ts';
+import {
+  formatMicDeviceLabel,
+  pickPreferredMicDeviceId,
+  type AudioInputOption,
+} from '../utils/localSpeech.ts';
+import {
+  disposeLocalSpeechWorker,
+  transcribeAudioBlobLocally,
+  type LocalSpeechProgress,
+} from '../services/localSpeechService.ts';
 import {
   validateVisualAuditMatch,
   type ProfitAuditSource,
@@ -279,6 +290,7 @@ interface LocalRecording {
 }
 
 interface AoVivoViewProps {
+  isActiveTab?: boolean;
   workspace: Workspace;
   workspaces: Workspace[];
   operations: Operation[];
@@ -305,6 +317,7 @@ function ScreenSlotCard({
   showRoiOverlay,
   isGuidedTarget,
   canSwap,
+  pausePreview,
   isDesktopMode,
   desktopDisplays,
   onVideoRef,
@@ -319,6 +332,7 @@ function ScreenSlotCard({
   showRoiOverlay: boolean;
   isGuidedTarget: boolean;
   canSwap: boolean;
+  pausePreview?: boolean;
   isDesktopMode?: boolean;
   desktopDisplays?: DesktopDisplaySource[];
   onVideoRef: (id: string, el: HTMLVideoElement | null) => void;
@@ -338,12 +352,24 @@ function ScreenSlotCard({
     onVideoRef(screen.id, el);
     if (el && el.srcObject !== screen.stream) {
       el.srcObject = screen.stream;
-      void el.play().catch(() => undefined);
+      if (!pausePreview) {
+        void el.play().catch(() => undefined);
+      }
     }
     return () => {
       onVideoRef(screen.id, null);
     };
-  }, [screen, onVideoRef]);
+  }, [screen, onVideoRef, pausePreview]);
+
+  useEffect(() => {
+    const el = localRef.current;
+    if (!el || !screen) return;
+    if (pausePreview) {
+      if (!el.paused) el.pause();
+    } else if (el.paused) {
+      void el.play().catch(() => undefined);
+    }
+  }, [pausePreview, screen]);
 
   return (
     <div
@@ -497,6 +523,7 @@ export function AoVivoView({
   onOpenReplay,
   onCreateCheckin,
   onGoAjustes,
+  isActiveTab = true,
   onOpenProfitPaste,
   onCommitExecutions,
   notify,
@@ -528,6 +555,22 @@ export function AoVivoView({
   const [micStreamActive, setMicStreamActive] = useState(false);
   const [micMuted, setMicMuted] = useState(false);
   const [micError, setMicError] = useState<string | null>(null);
+  const [micDevices, setMicDevices] = useState<AudioInputOption[]>([]);
+  const [selectedMicId, setSelectedMicId] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem('dv_selected_mic_id') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [micLevelPct, setMicLevelPct] = useState<number>(0);
+  const [localSttState, setLocalSttState] = useState<LocalSpeechProgress | null>(null);
+  const [localDictating, setLocalDictating] = useState(false);
+  const [advancedToolsOpen, setAdvancedToolsOpen] = useState(false);
+  const [docHidden, setDocHidden] = useState<boolean>(() =>
+    typeof document !== 'undefined' ? document.hidden : false
+  );
+  const previewHidden = !isActiveTab || docHidden;
   const [aiReading, setAiReading] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
   const [tracked, setTracked] = useState<TrackedTradeState>(() => emptyTrackedTrade());
@@ -612,14 +655,14 @@ export function AoVivoView({
     timer: number | null;
   } | null>(null);
 
-  // Optional Profit Pro RTD Local Bridge (http://127.0.0.1:8765/rtd) — enabled by default in Windows Desktop app (native bundled connector)
+  // Profit Pro RTD Local Bridge (http://127.0.0.1:8765/rtd) — ALWAYS enabled in Windows Desktop app
   const [rtdEnabled, setRtdEnabled] = useState<boolean>(() => {
+    if (isDesktopApp()) return true;
     try {
       const saved = window.localStorage.getItem('dv_rtd_bridge_enabled');
-      if (saved === null) return isDesktopApp();
       return saved === '1';
     } catch {
-      return isDesktopApp();
+      return false;
     }
   });
   const [rtdStatus, setRtdStatus] = useState<'off' | 'connecting' | 'connected' | 'offline'>('off');
@@ -628,8 +671,6 @@ export function AoVivoView({
   const [rtdLastPrice, setRtdLastPrice] = useState<number | null>(null);
   const [rtdGuideOpen, setRtdGuideOpen] = useState(false);
   const [rtdWatchDir, setRtdWatchDir] = useState<string | null>(null);
-  const [uiaStatus, setUiaStatus] = useState<ProfitUiaStatus | null>(null);
-  const [testingUia, setTestingUia] = useState(false);
   const [hfTurboEnabled, setHfTurboEnabled] = useState<boolean>(() => {
     try {
       const saved = window.localStorage.getItem('dv_hf_turbo_enabled');
@@ -672,10 +713,13 @@ export function AoVivoView({
   const lastSeenExportMtimeRef = useRef<number>(0);
   const lastSeenClipboardSeqRef = useRef<number>(0);
   const bridgeReachableRef = useRef(false);
-  const uiaStatusRef = useRef<ProfitUiaStatus | null>(null);
   const reportBeforeCropRef = useRef<string | null>(null);
   const hfTurboEnabledRef = useRef(hfTurboEnabled);
   const hfActualHzRef = useRef(hfActualHz);
+  const hfRoisPayloadRef = useRef<Record<string, { left: number; top: number; width: number; height: number }>>({});
+  const localVoiceRecorderRef = useRef<{ recorder: MediaRecorder; chunks: Blob[] } | null>(null);
+  const localDictateRecorderRef = useRef<{ recorder: MediaRecorder; chunks: Blob[] } | null>(null);
+  const selectedMicIdRef = useRef(selectedMicId);
   const hfQueueRef = useRef<HighFreqFrameQueue>(new HighFreqFrameQueue(180));
   const hfSamplesRef = useRef<{ ultimo: HighFreqDecodedSample[]; res_aberto: HighFreqDecodedSample[] }>({
     ultimo: [],
@@ -697,9 +741,9 @@ export function AoVivoView({
   const tradeEntryRtdPayloadRef = useRef<RtdBridgePayload | null>(null);
   rtdEnabledRef.current = rtdEnabled;
   bridgeReachableRef.current = bridgeReachable;
-  uiaStatusRef.current = uiaStatus;
   hfTurboEnabledRef.current = hfTurboEnabled;
   hfActualHzRef.current = hfActualHz;
+  selectedMicIdRef.current = selectedMicId;
 
   screensRef.current = screens;
   sensorSlotsRef.current = sensorSlots;
@@ -860,7 +904,6 @@ export function AoVivoView({
         }
         if (!data || cancelled) return;
         if (data.watchDir) setRtdWatchDir(data.watchDir);
-        if (data.uiaStatus) setUiaStatus(data.uiaStatus);
 
         const latest = data.latestFile;
         if (latest && latest.mtimeMs > lastSeenExportMtimeRef.current && latest.content.trim()) {
@@ -975,6 +1018,150 @@ export function AoVivoView({
     setRecordingNow(false);
   }, [stopPreRollBanks]);
 
+  // Track browser/window minimization so background previews & VU meter pause cleanly
+  useEffect(() => {
+    const onVis = () => setDocHidden(document.hidden);
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, []);
+
+  // Enumerate connected Windows audio input devices (microphones) and listen for plug/unplug
+  const refreshMicDevices = useCallback(async () => {
+    if (!navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      const all = await navigator.mediaDevices.enumerateDevices();
+      const inputs: AudioInputOption[] = all
+        .filter((d) => d.kind === 'audioinput')
+        .map((d, idx) => ({
+          deviceId: d.deviceId,
+          label: formatMicDeviceLabel(d.label, idx),
+        }));
+      setMicDevices(inputs);
+      setSelectedMicId((prev) => {
+        const resolved = pickPreferredMicDeviceId(inputs, prev);
+        if (resolved !== prev) {
+          try {
+            window.localStorage.setItem('dv_selected_mic_id', resolved);
+          } catch {
+            // ignore
+          }
+        }
+        return resolved;
+      });
+    } catch {
+      // ignore enumeration errors
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshMicDevices();
+    const md = navigator.mediaDevices;
+    if (!md?.addEventListener) return;
+    const onChange = () => void refreshMicDevices();
+    md.addEventListener('devicechange', onChange);
+    return () => md.removeEventListener('devicechange', onChange);
+  }, [refreshMicDevices]);
+
+  // Lightweight VU volume meter (pauses automatically when minimized, muted, or away from Ao Vivo)
+  useEffect(() => {
+    if (!micStreamActive || micMuted || previewHidden || !micStreamRef.current) {
+      setMicLevelPct(0);
+      return;
+    }
+    const AudioCtx =
+      window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+
+    let closed = false;
+    let ctx: AudioContext | null = null;
+    let timerId: number | null = null;
+    try {
+      ctx = new AudioCtx();
+      const source = ctx.createMediaStreamSource(micStreamRef.current);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.65;
+      source.connect(analyser);
+      const data = new Uint8Array(analyser.fftSize);
+      timerId = window.setInterval(() => {
+        if (closed) return;
+        analyser.getByteTimeDomainData(data);
+        let sumSq = 0;
+        for (let i = 0; i < data.length; i++) {
+          const v = (data[i] - 128) / 128;
+          sumSq += v * v;
+        }
+        const rms = Math.sqrt(sumSq / data.length);
+        const pct = Math.min(100, Math.round(rms * 320));
+        setMicLevelPct(pct);
+      }, 120);
+    } catch {
+      setMicLevelPct(0);
+    }
+    return () => {
+      closed = true;
+      if (timerId != null) window.clearInterval(timerId);
+      if (ctx) void ctx.close().catch(() => {});
+      setMicLevelPct(0);
+    };
+  }, [micStreamActive, micMuted, previewHidden]);
+
+  // Helper to create a lightweight 24 kbps audio-only MediaRecorder on the active mic stream
+  const createAudioOnlyRecorder = useCallback((stream: MediaStream): { recorder: MediaRecorder; chunks: Blob[] } | null => {
+    const audioTracks = stream.getAudioTracks().filter((t) => t.readyState === 'live');
+    if (audioTracks.length === 0 || typeof MediaRecorder === 'undefined') return null;
+    try {
+      const audioStream = new MediaStream(audioTracks);
+      const preferredMimes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus'];
+      const mimeType = preferredMimes.find((m) => MediaRecorder.isTypeSupported?.(m)) || '';
+      const recorder = new MediaRecorder(
+        audioStream,
+        mimeType ? { mimeType, audioBitsPerSecond: 24_000 } : { audioBitsPerSecond: 24_000 }
+      );
+      const chunks: Blob[] = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+      };
+      recorder.start(1000);
+      return { recorder, chunks };
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const stopAudioOnlyRecorder = useCallback(
+    async (entry: { recorder: MediaRecorder; chunks: Blob[] } | null): Promise<Blob | null> => {
+      if (!entry) return null;
+      const { recorder, chunks } = entry;
+      if (recorder.state !== 'inactive') {
+        await new Promise<void>((resolve) => {
+          const timer = window.setTimeout(resolve, 1200);
+          recorder.onstop = () => {
+            window.clearTimeout(timer);
+            resolve();
+          };
+          try {
+            recorder.stop();
+          } catch {
+            window.clearTimeout(timer);
+            resolve();
+          }
+        });
+      }
+      if (chunks.length === 0) return null;
+      return new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+    },
+    []
+  );
+
+  const startLocalTradeVoiceCapture = useCallback(() => {
+    // Only needed when browser WebSpeech is unavailable (Desktop Electron or WebSpeech network failure)
+    if (!desktopMode && !speechUnsupportedRef.current) return;
+    if (localVoiceRecorderRef.current) return;
+    if (!micStreamRef.current || micMutedRef.current) return;
+    localVoiceRecorderRef.current = createAudioOnlyRecorder(micStreamRef.current);
+  }, [createAudioOnlyRecorder, desktopMode]);
+
   const stopMicStream = useCallback(() => {
     manualMicWantRef.current = false;
     if (recognitionRef.current) {
@@ -985,6 +1172,27 @@ export function AoVivoView({
       }
       recognitionRef.current = null;
     }
+    if (localVoiceRecorderRef.current) {
+      try {
+        if (localVoiceRecorderRef.current.recorder.state !== 'inactive') {
+          localVoiceRecorderRef.current.recorder.stop();
+        }
+      } catch {
+        // ignore
+      }
+      localVoiceRecorderRef.current = null;
+    }
+    if (localDictateRecorderRef.current) {
+      try {
+        if (localDictateRecorderRef.current.recorder.state !== 'inactive') {
+          localDictateRecorderRef.current.recorder.stop();
+        }
+      } catch {
+        // ignore
+      }
+      localDictateRecorderRef.current = null;
+      setLocalDictating(false);
+    }
     setMicListening(false);
     if (micStreamRef.current) {
       micStreamRef.current.getTracks().forEach((t) => t.stop());
@@ -992,6 +1200,7 @@ export function AoVivoView({
     }
     setMicStreamActive(false);
     setMicMuted(false);
+    setMicLevelPct(0);
   }, []);
 
   const stopAllScreens = useCallback(() => {
@@ -1029,6 +1238,7 @@ export function AoVivoView({
       stopAllScreens();
       stopMicStream();
       stopSpeaking();
+      disposeLocalSpeechWorker();
       if (ocrWorkerRef.current) {
         void ocrWorkerRef.current.terminate();
         ocrWorkerRef.current = null;
@@ -1189,8 +1399,9 @@ export function AoVivoView({
     if (startedCount === 0) return { started: false, preRollSec: 0 };
     peakRecordedScreensRef.current = Math.max(peakRecordedScreensRef.current, startedCount);
     setRecordingNow(true);
+    startLocalTradeVoiceCapture();
     return { started: true, preRollSec: 0 };
-  }, [discardRecorderBank, hasActiveRecorder, startSlotRecorder]);
+  }, [discardRecorderBank, hasActiveRecorder, startLocalTradeVoiceCapture, startSlotRecorder]);
 
   const stopAutoRecorderAndGetBlobs = useCallback(async (): Promise<{
     tracks: RecordedSlotTrack[];
@@ -1393,18 +1604,88 @@ export function AoVivoView({
     if (pending.finalizeTimer != null) window.clearTimeout(pending.finalizeTimer);
     if (pending.fallbackTimer != null) window.clearTimeout(pending.fallbackTimer);
 
+    const voiceRecEntry = localVoiceRecorderRef.current;
+    localVoiceRecorderRef.current = null;
+
     const recordedResult = hasActiveRecorder() ? await stopAutoRecorderAndGetBlobs() : null;
     if (recordedResult && recordedResult.tracks.length > 0) {
       queueReplayUpload(pending.op, recordedResult.tracks, recordedResult.screenCount);
     }
+
+    // Zero-token offline Whisper transcription (runs asynchronously after trade closes — 0% CPU while trading!)
+    if (voiceRecEntry) {
+      void stopAudioOnlyRecorder(voiceRecEntry).then(async (audioBlob) => {
+        if (!audioBlob) return;
+        try {
+          const spoken = await transcribeAudioBlobLocally(audioBlob, (prog) => {
+            setLocalSttState(prog);
+          });
+          if (spoken) {
+            const line = pushFeed('trader', spoken);
+            const cls = classifyPostTradeAnswer(spoken);
+            const nextTranscript = [...pending.transcript, line].slice(-100);
+            const nextFicha = { ...pending.ficha };
+            if (cls.emocional_palavra && !nextFicha.emocional_palavra) nextFicha.emocional_palavra = cls.emocional_palavra;
+            if (cls.emocional && !nextFicha.emocional) nextFicha.emocional = cls.emocional;
+            if (cls.sentimentos.length > 0 && (!nextFicha.sentimentos || nextFicha.sentimentos.length === 0)) {
+              nextFicha.sentimentos = cls.sentimentos;
+            }
+            if (cls.boa_operacao != null && nextFicha.boa_operacao == null) nextFicha.boa_operacao = cls.boa_operacao;
+            const updatedOp: Operation = {
+              ...pending.op,
+              protocolo_verbal: true,
+              live_transcript: nextTranscript,
+              ficha: nextFicha,
+            };
+            if (onUpdateOperation) {
+              await onUpdateOperation(pending.op.id, {
+                protocolo_verbal: true,
+                live_transcript: nextTranscript,
+                ficha: nextFicha,
+              });
+            }
+            const emoTag = cls.emocional_palavra ? ` (${cls.emocional_palavra})` : '';
+            pushFeed('sistema', `Transcrição local (0 tokens) salva${emoTag}.`);
+            enqueueBackgroundAiFicha(updatedOp);
+            window.setTimeout(() => setLocalSttState(null), 3500);
+            return;
+          }
+        } catch (err) {
+          pushFeed(
+            'sistema',
+            err instanceof Error
+              ? `Transcrição local indisponível: ${err.message}`
+              : 'Transcrição local indisponível neste momento.'
+          );
+        }
+        window.setTimeout(() => setLocalSttState(null), 3500);
+        enqueueBackgroundAiFicha(pending.op);
+      });
+      return;
+    }
+
     enqueueBackgroundAiFicha(pending.op);
-  }, [enqueueBackgroundAiFicha, hasActiveRecorder, queueReplayUpload, stopAutoRecorderAndGetBlobs]);
+  }, [
+    enqueueBackgroundAiFicha,
+    hasActiveRecorder,
+    onUpdateOperation,
+    pushFeed,
+    queueReplayUpload,
+    stopAudioOnlyRecorder,
+    stopAutoRecorderAndGetBlobs,
+  ]);
 
   const beginPostTradeWindow = useCallback(
     (created: Operation) => {
+      // When relying on offline Whisper (Electron Desktop), close the post-trade window in 14s
+      // so the trader has time to answer aloud and transcription runs automatically without waiting 30s.
+      const windowMs =
+        desktopMode || speechUnsupportedRef.current
+          ? POST_ANSWER_TAIL_MS + 4000
+          : POST_ANSWER_FALLBACK_TIMEOUT_MS;
       const fallbackTimer = window.setTimeout(() => {
         void finalizePendingPostTrade();
-      }, POST_ANSWER_FALLBACK_TIMEOUT_MS);
+      }, windowMs);
       pendingPostTradeRef.current = {
         op: created,
         transcript: [...(created.live_transcript ?? [])],
@@ -1416,7 +1697,7 @@ export function AoVivoView({
       };
       setPostTradeTailActive(true);
     },
-    [finalizePendingPostTrade]
+    [desktopMode, finalizePendingPostTrade]
   );
 
   const handlePostTradeTraderReply = useCallback(
@@ -1483,67 +1764,170 @@ export function AoVivoView({
     }
   }, [hasActiveRecorder, notify, pushFeed, queueReplayUpload, startAutoRecorder, stopAutoRecorderAndGetBlobs]);
 
-  const ensureMicStream = useCallback(async (): Promise<boolean> => {
-    if (micStreamRef.current && micStreamRef.current.getAudioTracks().some((t) => t.readyState === 'live')) {
-      syncAllRecorderAudio();
-      setMicStreamActive(true);
-      setMicError(null);
-      return true;
-    }
-    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
-      const msg = 'Navegador sem suporte a captura de microfone (getUserMedia).';
-      setMicError(msg);
-      return false;
-    }
-    try {
-      let stream: MediaStream;
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-          video: false,
-        });
-      } catch (constraintErr) {
-        const cName = constraintErr instanceof Error ? constraintErr.name : '';
-        if (cName === 'OverconstrainedError' || cName === 'ConstraintNotSatisfiedError' || cName === 'TypeError') {
-          stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-        } else {
-          throw constraintErr;
-        }
+  const ensureMicStream = useCallback(
+    async (overrideDeviceId?: string): Promise<boolean> => {
+      const requestedDeviceId =
+        overrideDeviceId !== undefined ? overrideDeviceId : selectedMicIdRef.current;
+      const switchingDevice = overrideDeviceId !== undefined;
+      if (
+        !switchingDevice &&
+        micStreamRef.current &&
+        micStreamRef.current.getAudioTracks().some((t) => t.readyState === 'live')
+      ) {
+        syncAllRecorderAudio();
+        setMicStreamActive(true);
+        setMicError(null);
+        return true;
       }
-      micStreamRef.current = stream;
-      setMicStreamActive(true);
-      setMicMuted(false);
-      micMutedRef.current = false;
-      setMicError(null);
-      stream.getAudioTracks().forEach((t) => {
-        t.enabled = true;
-        t.addEventListener('ended', () => {
-          setMicStreamActive(false);
+      if (switchingDevice && micStreamRef.current) {
+        micStreamRef.current.getTracks().forEach((t) => t.stop());
+        micStreamRef.current = null;
+      }
+      if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+        const msg = 'Navegador sem suporte a captura de microfone (getUserMedia).';
+        setMicError(msg);
+        return false;
+      }
+      try {
+        let stream: MediaStream;
+        const audioConstraints: MediaTrackConstraints = {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          ...(requestedDeviceId ? { deviceId: { ideal: requestedDeviceId } } : {}),
+        };
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: audioConstraints,
+            video: false,
+          });
+        } catch (constraintErr) {
+          const cName = constraintErr instanceof Error ? constraintErr.name : '';
+          if (
+            cName === 'OverconstrainedError' ||
+            cName === 'ConstraintNotSatisfiedError' ||
+            cName === 'TypeError' ||
+            cName === 'NotFoundError'
+          ) {
+            stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+          } else {
+            throw constraintErr;
+          }
+        }
+        micStreamRef.current = stream;
+        setMicStreamActive(true);
+        setMicMuted(false);
+        micMutedRef.current = false;
+        setMicError(null);
+        stream.getAudioTracks().forEach((t) => {
+          t.enabled = true;
+          t.addEventListener('ended', () => {
+            setMicStreamActive(false);
+          });
         });
-      });
-      syncAllRecorderAudio();
-      pushFeed('sistema', 'Microfone conectado — áudio gravado no replay.');
-      return true;
-    } catch (err) {
-      const errName = err instanceof Error ? err.name : '';
-      const raw = err instanceof Error ? err.message : String(err ?? '');
-      const low = raw.toLowerCase();
-      const msg =
-        errName === 'NotAllowedError' || errName === 'PermissionDeniedError' || low.includes('denied') || low.includes('notallowed')
-          ? 'Permissão de microfone negada. Libere o acesso ao microfone nas configurações do Windows / navegador.'
-          : errName === 'NotFoundError' || errName === 'DevicesNotFoundError' || low.includes('not found')
-            ? 'Nenhum microfone detectado no Windows. Conecte um headset/microfone e clique em Mic.'
-            : 'Não foi possível acessar o microfone. Verifique se ele não está em uso exclusivo por outro app.';
-      setMicError(msg);
-      setMicStreamActive(false);
-      notify(msg, 'warn');
-      return false;
+        syncAllRecorderAudio();
+        void refreshMicDevices();
+        const activeLabel = stream.getAudioTracks()[0]?.label;
+        pushFeed(
+          'sistema',
+          activeLabel
+            ? `Microfone conectado (${activeLabel}) — áudio no replay e transcrição local (0 tokens).`
+            : 'Microfone conectado — áudio no replay e transcrição local (0 tokens).'
+        );
+        return true;
+      } catch (err) {
+        const errName = err instanceof Error ? err.name : '';
+        const raw = err instanceof Error ? err.message : String(err ?? '');
+        const low = raw.toLowerCase();
+        const msg =
+          errName === 'NotAllowedError' || errName === 'PermissionDeniedError' || low.includes('denied') || low.includes('notallowed')
+            ? 'Permissão de microfone negada. Libere o acesso ao microfone nas configurações do Windows / navegador.'
+            : errName === 'NotFoundError' || errName === 'DevicesNotFoundError' || low.includes('not found')
+              ? 'Nenhum microfone detectado no Windows. Conecte um headset/microfone e clique em Ativar mic.'
+              : 'Não foi possível acessar o microfone. Verifique se ele não está em uso exclusivo por outro app.';
+        setMicError(msg);
+        setMicStreamActive(false);
+        notify(msg, 'warn');
+        return false;
+      }
+    },
+    [notify, pushFeed, refreshMicDevices]
+  );
+
+  const handleSelectMicDevice = useCallback(
+    async (deviceId: string) => {
+      setSelectedMicId(deviceId);
+      selectedMicIdRef.current = deviceId;
+      try {
+        window.localStorage.setItem('dv_selected_mic_id', deviceId);
+      } catch {
+        // ignore
+      }
+      if (micStreamRef.current) {
+        await ensureMicStream(deviceId);
+      }
+    },
+    [ensureMicStream]
+  );
+
+  // Manual push-to-dictate via 0-token local Whisper (for Desktop notes anytime)
+  const toggleLocalDictation = useCallback(async () => {
+    if (localDictateRecorderRef.current) {
+      const entry = localDictateRecorderRef.current;
+      localDictateRecorderRef.current = null;
+      setLocalDictating(false);
+      const blob = await stopAudioOnlyRecorder(entry);
+      if (!blob) return;
+      try {
+        const text = await transcribeAudioBlobLocally(blob, (p) => setLocalSttState(p));
+        if (text) {
+          const line = pushFeed('trader', text);
+          setOpenTrade((prev) => (prev ? { ...prev, transcript: [...prev.transcript, line] } : prev));
+          if (trackedRef.current.inPosition) {
+            trackedRef.current = {
+              ...trackedRef.current,
+              transcript: [...trackedRef.current.transcript, line].slice(-100),
+            };
+          } else if (pendingPostTradeRef.current) {
+            handlePostTradeTraderReply(line);
+          }
+          notify('Nota transcrita localmente (0 tokens).', 'ok');
+        } else {
+          notify('Nenhuma fala detectada no áudio gravado.', 'warn');
+        }
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Falha na transcrição local.', 'warn');
+      } finally {
+        window.setTimeout(() => setLocalSttState(null), 2500);
+      }
+      return;
     }
-  }, [notify, pushFeed]);
+
+    const ok = await ensureMicStream();
+    if (!ok || !micStreamRef.current) return;
+    if (micMutedRef.current) {
+      micMutedRef.current = false;
+      setMicMuted(false);
+      micStreamRef.current.getAudioTracks().forEach((t) => {
+        t.enabled = true;
+      });
+    }
+    const rec = createAudioOnlyRecorder(micStreamRef.current);
+    if (!rec) {
+      notify('Não foi possível iniciar o ditado local neste microfone.', 'warn');
+      return;
+    }
+    localDictateRecorderRef.current = rec;
+    setLocalDictating(true);
+    notify('Falando... clique novamente em "Parar ditado" para transcrever (0 tokens).', 'ok');
+  }, [
+    createAudioOnlyRecorder,
+    ensureMicStream,
+    handlePostTradeTraderReply,
+    notify,
+    pushFeed,
+    stopAudioOnlyRecorder,
+  ]);
 
   const addScreen = useCallback(async (targetSlot?: 1 | 2 | 3 | 4, autoRouteByLabel = false): Promise<boolean> => {
     setCaptureError(null);
@@ -1586,17 +1970,19 @@ export function AoVivoView({
             (r) => r.kind === 'qtd' || r.kind === 'medio' || r.kind === 'res_aberto'
           )
         );
-      // Fast monitor capture: avoid spawning 4 Windows WASAPI loopback audio pipelines and cap aux monitor FPS/resolution
+      // Full HD (1920x1080) across all 4 monitors, capped at 8-16 FPS (no redundant WASAPI loopback)
       const displayMediaOptions = {
         video: isPrimaryCandidate
           ? {
-              frameRate: { ideal: 12, max: 15 },
+              frameRate: { ideal: 12, max: 16 },
+              width: { ideal: 1920 },
+              height: { ideal: 1080 },
               displaySurface: 'monitor',
             }
           : {
-              frameRate: { ideal: 4, max: 6 },
-              width: { ideal: 1280, max: 1920 },
-              height: { ideal: 720, max: 1080 },
+              frameRate: { ideal: 8, max: 12 },
+              width: { ideal: 1920 },
+              height: { ideal: 1080 },
               displaySurface: 'monitor',
             },
         audio: false,
@@ -2030,102 +2416,12 @@ export function AoVivoView({
     return el;
   }, []);
 
-  const runUiaProbe = useCallback(
-    async (force = false): Promise<{ supported: boolean; stampedCount: number; reason?: string }> => {
-      try {
-        const ctrl = new AbortController();
-        const timer = window.setTimeout(() => ctrl.abort(), 2500);
-        const res = await fetch(`${DEFAULT_PROFIT_UIA_URL}${force ? '?force=1' : ''}`, {
-          method: 'GET',
-          cache: 'no-store',
-          signal: ctrl.signal,
-        });
-        window.clearTimeout(timer);
-        if (!res.ok) {
-          return { supported: false, stampedCount: 0, reason: `HTTP ${res.status}` };
-        }
-        const data = (await res.json()) as ProfitUiaProbePayload;
-        const nextStatus: ProfitUiaStatus = {
-          tested: true,
-          supported: Boolean(data.supported),
-          lastCheckedMs: data.tsMs ?? Date.now(),
-          windowTitle: data.windowTitle,
-          rowsCount: data.rowsCount,
-          reason: data.reason,
-        };
-        setUiaStatus(nextStatus);
-
-        if (data.supported && data.rowsText && onCommitExecutions) {
-          const rows = parseProfitText(data.rowsText, workspaceRef.current);
-          if (rows.length > 0) {
-            const commitRes = await onCommitExecutions(rows, {
-              onlyReconcile: true,
-              auditSource: 'PROFIT_UIA',
-            });
-            return {
-              supported: true,
-              stampedCount: commitRes.casadas,
-              reason: data.reason,
-            };
-          }
-        }
-        return {
-          supported: Boolean(data.supported),
-          stampedCount: 0,
-          reason: data.reason,
-        };
-      } catch (err) {
-        return {
-          supported: false,
-          stampedCount: 0,
-          reason: err instanceof Error ? err.message : 'Conector Windows indisponível',
-        };
-      }
-    },
-    [onCommitExecutions]
-  );
-
-  const handleTestUiaLayer = useCallback(async () => {
-    setTestingUia(true);
-    try {
-      const res = await runUiaProbe(true);
-      if (res.supported) {
-        notify(
-          res.stampedCount > 0
-            ? `Camada 1 (UIA) ativa! ${res.stampedCount} operação(ões) carimbada(s) direto do Profit.`
-            : 'Camada 1 (UIA) compatível com seu Profit! Pronta para carimbar MEP/MEN automaticamente.',
-          'ok'
-        );
-      } else {
-        notify(
-          `Camada 1 (UIA) indisponível nesta grade do Profit (${res.reason || 'grade gráfica'}). Camadas 2 (Visual REL) e 3 (Auto-Sync Ctrl+C) seguem ativas!`,
-          'warn'
-        );
-      }
-    } finally {
-      setTestingUia(false);
-    }
-  }, [notify, runUiaProbe]);
-
   const runPostTradeOfficialAudit = useCallback(
     async (createdOp: Operation, beforeCrop: string | null) => {
       const waitMs = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
       await waitMs(1600);
 
-      // Camada 1: Windows UI Automation (zero OCR, passive probe on trade close)
-      if (bridgeReachableRef.current && uiaStatusRef.current?.supported !== false) {
-        const uiaRes = await runUiaProbe(false);
-        if (uiaRes.supported && uiaRes.stampedCount > 0) {
-          pushFeed(
-            'sistema',
-            'Carimbo Oficial Profit (Camada 1 · UIA): MEP/MEN atualizados diretamente da grade do Profit.'
-          );
-          notify('MEP/MEN oficiais do Profit carimbados (Camada 1 · UIA)!', 'ok');
-          return;
-        }
-      }
-
-      // Camada 2: Visual Report Crop (ROI 'relatorio_ops' -> Gemini Vision)
+      // Optional Visual Report Crop (only if user explicitly configured ROI 'relatorio_ops')
       const relTarget = findBoletaRoi(sensorSlotsRef.current, 'relatorio_ops');
       if (!relTarget || !onUpdateOperation) return;
 
@@ -2183,13 +2479,12 @@ export function AoVivoView({
                 : '—';
             pushFeed(
               'sistema',
-              `Carimbo Oficial Profit (Camada 2 · Visual REL): MEP ${mepLabel} | MEN ${menLabel}.`
+              `Carimbo Oficial Profit (Visual REL): MEP ${mepLabel} | MEN ${menLabel}.`
             );
-            notify(`MEP/MEN oficiais do Profit carimbados (Camada 2 · Visual): ${mepLabel} / ${menLabel}`, 'ok');
+            notify(`MEP/MEN oficiais do Profit carimbados: ${mepLabel} / ${menLabel}`, 'ok');
             return;
           }
 
-          // If mismatch on first try (e.g. previous trade still at bottom before Profit painted new row), retry once
           if (attempt === 0) continue;
           break;
         } catch {
@@ -2197,7 +2492,7 @@ export function AoVivoView({
         }
       }
     },
-    [getVideoForBoletaSlot, notify, onUpdateOperation, pushFeed, runUiaProbe]
+    [getVideoForBoletaSlot, notify, onUpdateOperation, pushFeed]
   );
 
   const captureCompositeFrameNow = useCallback((): string | null => {
@@ -3162,8 +3457,8 @@ export function AoVivoView({
       const nowPerf = performance.now();
       if (nowPerf - lastSampleMsByKind[kind] < 120) return;
       lastSampleMsByKind[kind] = nowPerf;
-      // Skip duplicate browser work if native Windows 120-200 Hz Turbo is actively streaming
-      if (hfTurboEnabledRef.current && bridgeReachableRef.current && hfActualHzRef.current >= 45) {
+      // Skip duplicate browser work if native Windows Turbo (30 Hz idle / 90 Hz active) is streaming
+      if (hfTurboEnabledRef.current && bridgeReachableRef.current && hfActualHzRef.current >= 20) {
         return;
       }
       const target = findBoletaRoi(sensorSlotsRef.current, kind);
@@ -3261,15 +3556,16 @@ export function AoVivoView({
     };
   }, [sessionActive, aiEnabled, screens.length, sensorSlots, getVideoForBoletaSlot, ingestHighFreqBuffer]);
 
-  // Windows Native 120-200 Hz Turbo GDI Capture (runs outside Chrome, immune to background throttling!)
+  // Windows Native Turbo GDI Capture (30 Hz while flat -> automatically boosts to 90 Hz in-position!)
   useEffect(() => {
     if (!rtdEnabled || !bridgeReachable || !hfTurboEnabled || !sessionActive || !aiEnabled || screens.length === 0) {
       setHfActualHz(0);
+      hfRoisPayloadRef.current = {};
       if (bridgeReachable && (!hfTurboEnabled || !sessionActive || !aiEnabled)) {
         void fetch(DEFAULT_HF_CONFIG_URL, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ enabled: false, hz: 160, rois: {} }),
+          body: JSON.stringify({ enabled: false, hz: TURBO_IDLE_HZ, rois: {} }),
         }).catch(() => {});
       }
       return;
@@ -3301,11 +3597,16 @@ export function AoVivoView({
           }
         }
         if (Object.keys(roisPayload).length === 0 || cancelled) return;
+        hfRoisPayloadRef.current = roisPayload;
 
         await fetch(DEFAULT_HF_CONFIG_URL, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ enabled: true, hz: 160, rois: roisPayload }),
+          body: JSON.stringify({
+            enabled: true,
+            hz: computeTurboTargetHz(trackedRef.current.inPosition),
+            rois: roisPayload,
+          }),
         });
 
         const pullFrames = async () => {
@@ -3372,6 +3673,22 @@ export function AoVivoView({
     ingestHighFreqBuffer,
   ]);
 
+  // Dynamically switch Windows Turbo GDI rate: 30 Hz when flat -> 90 Hz immediately upon entering a trade
+  useEffect(() => {
+    if (!rtdEnabled || !bridgeReachable || !hfTurboEnabled || !sessionActive || !aiEnabled) return;
+    const rois = hfRoisPayloadRef.current;
+    if (!rois || Object.keys(rois).length === 0) return;
+    void fetch(DEFAULT_HF_CONFIG_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        enabled: true,
+        hz: computeTurboTargetHz(tracked.inPosition),
+        rois,
+      }),
+    }).catch(() => {});
+  }, [tracked.inPosition, rtdEnabled, bridgeReachable, hfTurboEnabled, sessionActive, aiEnabled]);
+
   const handleDownloadBlob = (blob: Blob, fileName: string) => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -3400,12 +3717,19 @@ export function AoVivoView({
 
   const startVoiceRecognition = useCallback(
     (showToast = false) => {
+      if (desktopMode) {
+        speechUnsupportedRef.current = true;
+        if (showToast) {
+          notify('Microfone ativo — áudio gravado no replay + transcrição local offline (0 tokens).', 'ok');
+        }
+        return;
+      }
       if (recognitionRef.current || speechUnsupportedRef.current) return;
       const Ctor = getSpeechRecognitionCtor();
       if (!Ctor) {
         speechUnsupportedRef.current = true;
         if (showToast) {
-          notify('Seu navegador não suporta ditado por voz ao vivo. Use Chrome ou Edge.', 'warn');
+          notify('Microfone ativo — transcrição local offline (0 tokens) será usada ao encerrar o trade.', 'ok');
         }
         return;
       }
@@ -3454,12 +3778,7 @@ export function AoVivoView({
           } else if (evt.error === 'network') {
             speechUnsupportedRef.current = true;
             manualMicWantRef.current = false;
-            const msg = isDesktopApp()
-              ? 'Mic conectado para gravação no replay (ditado ao vivo requer Chrome/Edge).'
-              : 'Ditado ao vivo indisponível (erro de rede do serviço de voz). O áudio continua sendo gravado no replay.';
-            setMicError(msg);
-            pushFeed('sistema', msg);
-            if (showToast) notify(msg, 'warn');
+            pushFeed('sistema', 'Usando transcrição local offline (0 tokens) ao encerrar operações.');
           } else if (evt.error !== 'no-speech' && evt.error !== 'aborted') {
             if (showToast) notify(`Microfone: ${evt.error}.`, 'warn');
           }
@@ -4023,6 +4342,50 @@ export function AoVivoView({
                     </option>
                   ))}
                 </select>
+                {screens.length === 0 && (
+                  <button
+                    type="button"
+                    disabled={guidedSlot !== null}
+                    onClick={() => void addScreen(1, false)}
+                    title="Conecta apenas a Tela 1 (Boleta) em 1 clique — mais rápido quando você não precisa gravar todos os monitores"
+                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/45 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 px-2.5 py-1 text-[11px] font-semibold hover:bg-emerald-500/20 disabled:opacity-50"
+                  >
+                    <Monitor className="w-3 h-3" />
+                    Só Tela 1 (1 clique)
+                  </button>
+                )}
+                {pendingEnabledSlots.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={guidedSlot !== null}
+                    onClick={() => void connectPendingPresetSlots()}
+                    className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 px-2.5 py-1 text-[11px] font-semibold hover:bg-sky-500/20 disabled:opacity-50"
+                  >
+                    <Plus className="w-3 h-3" />
+                    {screens.length === 0
+                      ? `Conectar ${pendingEnabledSlots.length} telas`
+                      : `Conectar pendentes (${pendingEnabledSlots.length})`}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setAdvancedToolsOpen((v) => !v)}
+                  aria-expanded={advancedToolsOpen}
+                  title="Ferramentas técnicas de OCR, máscaras, gravação manual e conciliação"
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+                    advancedToolsOpen
+                      ? 'border-sky-500/50 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                      : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <SlidersHorizontal className="w-3 h-3" />
+                  Avançado
+                </button>
+              </div>
+            </div>
+
+            {advancedToolsOpen && (
+              <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 px-2.5 py-2">
                 {screens.length > 0 && boletaCalib.hasQtd && (
                   <button
                     type="button"
@@ -4038,7 +4401,6 @@ export function AoVivoView({
                     {hasBaseline ? 'Base OK' : 'Base Zerado'}
                   </button>
                 )}
-
                 <button
                   type="button"
                   onClick={() => setShowRoiOverlay((v) => !v)}
@@ -4100,33 +4462,19 @@ export function AoVivoView({
                     )}
                   </>
                 )}
-                {screens.length === 0 && (
+                {onOpenProfitPaste && (
                   <button
                     type="button"
-                    disabled={guidedSlot !== null}
-                    onClick={() => void addScreen(1, false)}
-                    title="Conecta apenas a Tela 1 (Boleta) em 1 clique — mais rápido quando você não precisa gravar todos os monitores"
-                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/45 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 px-2.5 py-1 text-[11px] font-semibold hover:bg-emerald-500/20 disabled:opacity-50"
+                    onClick={onOpenProfitPaste}
+                    title="Cole (Ctrl+V) a Lista de Operações do Relatório de Performance do Profit Pro para conciliar MEP/MEN"
+                    className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-[11px] font-semibold text-sky-700 dark:text-sky-300 hover:bg-sky-500/20"
                   >
-                    <Monitor className="w-3 h-3" />
-                    Só Tela 1 (1 clique)
-                  </button>
-                )}
-                {pendingEnabledSlots.length > 0 && (
-                  <button
-                    type="button"
-                    disabled={guidedSlot !== null}
-                    onClick={() => void connectPendingPresetSlots()}
-                    className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 px-2.5 py-1 text-[11px] font-semibold hover:bg-sky-500/20 disabled:opacity-50"
-                  >
-                    <Plus className="w-3 h-3" />
-                    {screens.length === 0
-                      ? `Conectar ${pendingEnabledSlots.length} telas`
-                      : `Conectar pendentes (${pendingEnabledSlots.length})`}
+                    <ClipboardPaste className="w-3 h-3" />
+                    Colar do Profit (MEP/MEN)
                   </button>
                 )}
               </div>
-            </div>
+            )}
 
             {/* Detected Profit Pro CSV Export Auto-Reconcile Banner (from local Windows Connector) */}
             {detectedExportFile && onCommitExecutions && (
@@ -4249,64 +4597,77 @@ export function AoVivoView({
                   )}
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (desktopMode && rtdEnabled && !bridgeReachable) {
-                        const dApi = getDesktopApi();
-                        if (dApi?.restartConnector) {
-                          setRestartingConnector(true);
-                          void dApi
-                            .restartConnector()
-                            .then((st) => {
-                              if (st?.error) notify(st.error, 'warn');
-                              else notify('Conector nativo reiniciado!', 'ok');
-                            })
-                            .finally(() => setRestartingConnector(false));
-                          return;
-                        }
-                      }
-                      setRtdEnabled((v) => !v);
-                    }}
-                    title={
-                      desktopMode
-                        ? 'Conector Windows Nativo integrado ao app Desktop (RTD 50ms + Turbo 160 Hz + UIA + Clipboard/CSV)'
-                        : 'Conectar ao Conector Local Windows (RTD 50ms + Camada 1 UIA + Camada 3 Clipboard/CSV)'
-                    }
-                    className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition ${
-                      rtdEnabled && rtdStatus === 'connected'
-                        ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                  {desktopMode ? (
+                    bridgeReachable ? (
+                      <span
+                        title="Conector Windows Nativo sempre ativo (RTD 50ms + Turbo 30/90 Hz)"
+                        className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold ${
+                          rtdStatus === 'connected'
+                            ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            : 'border-sky-500/50 bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                        }`}
+                      >
+                        <Radio className={`w-3 h-3 ${rtdStatus === 'connected' ? 'animate-pulse' : ''}`} />
+                        {rtdStatus === 'connected'
+                          ? `Nativo · RTD ${rtdActiveSymbol ? rtdActiveSymbol.replace(/_[GF]_0$/, '') : 'OK'}${rtdLastPrice != null ? ` · ${rtdLastPrice}` : ''}`
+                          : 'Conector Nativo OK'}
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={restartingConnector}
+                        onClick={() => {
+                          const dApi = getDesktopApi();
+                          if (dApi?.restartConnector) {
+                            setRestartingConnector(true);
+                            void dApi
+                              .restartConnector()
+                              .then((st) => {
+                                if (st?.error) notify(st.error, 'warn');
+                                else notify('Conector nativo reiniciado!', 'ok');
+                              })
+                              .finally(() => setRestartingConnector(false));
+                          }
+                        }}
+                        title="Clique para reiniciar o Conector Windows Nativo"
+                        className="inline-flex items-center gap-1 rounded-md border border-amber-500/50 bg-amber-500/10 px-2 py-1 text-[11px] font-semibold text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
+                      >
+                        <Radio className="w-3 h-3" />
+                        {restartingConnector ? 'Reiniciando...' : 'Reiniciar Conector'}
+                      </button>
+                    )
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setRtdEnabled((v) => !v)}
+                      title="Conectar ao Conector Local Windows (RTD 50ms + Turbo 30/90 Hz + Clipboard/CSV)"
+                      className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition ${
+                        rtdEnabled && rtdStatus === 'connected'
+                          ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                          : rtdEnabled && bridgeReachable
+                            ? 'border-sky-500/50 bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                            : rtdEnabled
+                              ? 'border-amber-500/50 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                              : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <Radio className={`w-3 h-3 ${rtdEnabled && rtdStatus === 'connected' ? 'animate-pulse' : ''}`} />
+                      {rtdEnabled && rtdStatus === 'connected'
+                        ? `RTD ${rtdActiveSymbol ? rtdActiveSymbol.replace(/_[GF]_0$/, '') : 'OK'}${rtdLastPrice != null ? ` · ${rtdLastPrice}` : ''}`
                         : rtdEnabled && bridgeReachable
-                          ? 'border-sky-500/50 bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                          ? 'Conector OK'
                           : rtdEnabled
-                            ? 'border-amber-500/50 bg-amber-500/10 text-amber-700 dark:text-amber-300'
-                            : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-                    }`}
-                  >
-                    <Radio className={`w-3 h-3 ${rtdEnabled && rtdStatus === 'connected' ? 'animate-pulse' : ''}`} />
-                    {restartingConnector
-                      ? 'Reiniciando Conector...'
-                      : rtdEnabled && rtdStatus === 'connected'
-                        ? `${desktopMode ? 'Nativo · ' : ''}RTD ${rtdActiveSymbol ? rtdActiveSymbol.replace(/_[GF]_0$/, '') : 'OK'}${rtdLastPrice != null ? ` · ${rtdLastPrice}` : ''}`
-                        : rtdEnabled && bridgeReachable
-                          ? desktopMode
-                            ? 'Conector Nativo OK'
-                            : 'Conector OK (Clipboard/UIA)'
-                          : rtdEnabled
-                            ? desktopMode
-                              ? 'Reiniciar Conector'
-                              : 'Aguardando Conector'
-                            : desktopMode
-                              ? 'Conector Nativo: Off'
-                              : 'RTD / Conector'}
-                  </button>
+                            ? 'Aguardando Conector'
+                            : 'RTD / Conector'}
+                    </button>
+                  )}
                   {rtdEnabled && bridgeReachable && (
                     <button
                       type="button"
                       onClick={() => setHfTurboEnabled((v) => !v)}
-                      title="Captura nativa 120–200 Hz fora do navegador (GDI BitBlt) focada em LAST + Res. Aberto — funciona no Profit One (Ao Vivo e Replay) sem depender de Relatório, T&T ou Gráfico"
+                      title={`Turbo GDI nativo nas máscaras da boleta: ${TURBO_IDLE_HZ} Hz zerado → ${TURBO_IN_POSITION_HZ} Hz em operação`}
                       className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition ${
-                        hfTurboEnabled && hfActualHz >= 45
+                        hfTurboEnabled && hfActualHz >= 20
                           ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                           : hfTurboEnabled
                             ? 'border-cyan-500/40 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20'
@@ -4314,58 +4675,21 @@ export function AoVivoView({
                       }`}
                     >
                       {hfTurboEnabled
-                        ? hfActualHz >= 45
+                        ? hfActualHz >= 20
                           ? `Turbo ${hfActualHz} Hz`
-                          : 'Turbo 160 Hz'
-                        : 'Turbo 160 Hz: Off'}
-                    </button>
-                  )}
-                  {rtdEnabled && bridgeReachable && (
-                    <button
-                      type="button"
-                      disabled={testingUia}
-                      onClick={() => void handleTestUiaLayer()}
-                      title={
-                        uiaStatus?.reason ||
-                        'Camada 1: testar leitura direta da janela Relatório de Performance do Profit via Windows UI Automation'
-                      }
-                      className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition disabled:opacity-50 ${
-                        uiaStatus?.supported === true
-                          ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                          : uiaStatus?.supported === false
-                            ? 'border-slate-400/50 bg-slate-500/10 text-slate-600 dark:text-slate-400'
-                            : 'border-cyan-500/40 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20'
-                      }`}
-                    >
-                      {testingUia
-                        ? 'Testando UIA...'
-                        : uiaStatus?.supported === true
-                          ? 'C1 UIA: Ativo'
-                          : uiaStatus?.supported === false
-                            ? 'C1 UIA: Bloq. (C2/C3 OK)'
-                            : 'Testar C1 UIA'}
+                          : `Turbo ${TURBO_IDLE_HZ}/${TURBO_IN_POSITION_HZ} Hz`
+                        : 'Turbo: Off'}
                     </button>
                   )}
                   {!desktopMode && (
                     <button
                       type="button"
                       onClick={() => setRtdGuideOpen(true)}
-                      title="Baixar Conector Windows 1-clique (RTD 50ms + Camada 1 UIA + Camada 3 Clipboard/CSV)"
+                      title="Baixar Conector Windows 1-clique (RTD 50ms + Turbo 30/90 Hz)"
                       className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 px-2 py-1 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
                     >
                       <Download className="w-3 h-3" />
                       Conector Windows
-                    </button>
-                  )}
-                  {onOpenProfitPaste && (
-                    <button
-                      type="button"
-                      onClick={onOpenProfitPaste}
-                      title="Cole (Ctrl+V) a Lista de Operações do Relatório de Performance do Profit Pro para deixar MEP/MEN 100% exatos (funciona no Replay e no Real)"
-                      className="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/10 px-2 py-1 text-[11px] font-semibold text-sky-700 dark:text-sky-300 hover:bg-sky-500/20"
-                    >
-                      <ClipboardPaste className="w-3 h-3" />
-                      Colar do Profit (MEP/MEN)
                     </button>
                   )}
                   {!boletaCalib.hasQtd && (
@@ -4591,6 +4915,9 @@ export function AoVivoView({
                   <div className={`grid grid-cols-1 ${visibleSlots.length >= 2 ? 'sm:grid-cols-2' : ''} gap-2.5`}>
                     {visibleSlots.map((slotCfg) => {
                       const liveScreen = screens.find((sc) => sc.slot === slotCfg.slot) ?? null;
+                      const hasBoletaRois = slotCfg.rois.some((r) => r.kind !== 'privacidade');
+                      const hasPrivacy = slotCfg.rois.some((r) => r.kind === 'privacidade');
+                      const shouldPausePreview = previewHidden && !hasBoletaRois && (!recordingNow || !hasPrivacy);
                       return (
                         <ScreenSlotCard
                           key={slotCfg.slot}
@@ -4599,6 +4926,7 @@ export function AoVivoView({
                           showRoiOverlay={showRoiOverlay}
                           isGuidedTarget={guidedSlot === slotCfg.slot}
                           canSwap={screens.length >= 2}
+                          pausePreview={shouldPausePreview}
                           isDesktopMode={desktopMode}
                           desktopDisplays={desktopDisplays}
                           onVideoRef={registerVideoRef}
@@ -4682,7 +5010,7 @@ export function AoVivoView({
                   roi={qtdTarget?.roi ?? null}
                   videoEl={qtdVideo}
                   lastQtdRaw={lastQtdRaw}
-                  paused={guidedSlot !== null || aoVivoStage === 'cockpit'}
+                  paused={guidedSlot !== null || aoVivoStage === 'cockpit' || previewHidden}
                   onCalibrate={(slot) => setEditingSlot(slot)}
                 />
               );
@@ -4727,6 +5055,70 @@ export function AoVivoView({
                 </div>
               );
             })()}
+
+            {/* Microphone Device Selector + Live Signal Meter + Zero-Token Local Transcription */}
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 p-2.5 space-y-2 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="dv-mic-select" className="text-[11px] font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                  {micStreamActive && !micMuted ? (
+                    <Mic className="w-3.5 h-3.5 text-emerald-500" />
+                  ) : (
+                    <MicOff className="w-3.5 h-3.5 text-slate-400" />
+                  )}
+                  Microfone
+                </label>
+                <button
+                  type="button"
+                  onClick={() => void toggleMic()}
+                  className={`rounded-md border px-2 py-0.5 text-[10px] font-semibold transition ${
+                    micStreamActive && !micMuted
+                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                      : micMuted
+                        ? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                        : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {micStreamActive && !micMuted ? 'Silenciar' : micMuted ? 'Reativar' : 'Testar / Ativar'}
+                </button>
+              </div>
+              <select
+                id="dv-mic-select"
+                value={selectedMicId}
+                onChange={(e) => void handleSelectMicDevice(e.target.value)}
+                className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F14] px-2 py-1 text-[11px] text-slate-800 dark:text-slate-200"
+              >
+                <option value="">Padrão do Windows</option>
+                {micDevices.map((d) => (
+                  <option key={d.deviceId} value={d.deviceId}>
+                    {d.label}
+                  </option>
+                ))}
+              </select>
+              <div className="space-y-1">
+                <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-100 ${
+                      micLevelPct > 65 ? 'bg-amber-500' : 'bg-emerald-500'
+                    }`}
+                    style={{ width: `${micStreamActive && !micMuted ? Math.max(4, micLevelPct) : 0}%` }}
+                  />
+                </div>
+                <div className="flex items-center justify-between text-[10px] text-slate-500">
+                  <span>
+                    {localSttState?.status === 'loading_model'
+                      ? `Preparando Whisper local${localSttState.progressPct != null ? ` (${localSttState.progressPct}%)` : '...'}`
+                      : localSttState?.status === 'transcribing'
+                        ? 'Transcrevendo áudio local (0 tokens)...'
+                        : desktopMode
+                          ? 'Áudio no replay + transcrição local (0 tokens)'
+                          : 'Áudio no replay + transcrição gratuita'}
+                  </span>
+                  {micStreamActive && !micMuted && (
+                    <span className="font-mono text-emerald-600 dark:text-emerald-400">ON</span>
+                  )}
+                </div>
+              </div>
+            </div>
 
             <div className="space-y-1">
               <div className="text-[11px] font-medium text-slate-500">Modo do Copiloto</div>
@@ -5352,6 +5744,21 @@ export function AoVivoView({
                     ? 'Mic mudo'
                     : 'Ativar mic'}
               </button>
+              {desktopMode && (
+                <button
+                  type="button"
+                  onClick={() => void toggleLocalDictation()}
+                  title="Ditar nota por voz usando Whisper local offline (0 tokens)"
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition shrink-0 ${
+                    localDictating
+                      ? 'border-rose-500/50 bg-rose-500/15 text-rose-600 dark:text-rose-400 animate-pulse'
+                      : 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/20'
+                  }`}
+                >
+                  <Mic className="w-3.5 h-3.5" />
+                  {localDictating ? 'Parar ditado' : 'Ditar (0 tokens)'}
+                </button>
+              )}
               <input
                 value={noteInput}
                 onChange={(e) => setNoteInput(e.target.value)}
