@@ -15,7 +15,7 @@ export const DEFAULT_BUNDLE_POP_URL = 'http://127.0.0.1:8765/bundle-pop';
 export const DEFAULT_BUNDLE_PROBE_URL = 'http://127.0.0.1:8765/bundle-probe';
 export const TURBO_IDLE_HZ = 30;
 export const TURBO_IN_POSITION_HZ = 90;
-export const CONNECTOR_VERSION = '1.0.9';
+export const CONNECTOR_VERSION = '1.0.10';
 
 export function computeTurboTargetHz(inPosition: boolean): number {
   return inPosition ? TURBO_IN_POSITION_HZ : TURBO_IDLE_HZ;
@@ -580,7 +580,7 @@ except ImportError:
 
 PORT = ${port}
 CONNECTOR_VERSION = "${CONNECTOR_VERSION}"
-POLL_INTERVAL_SEC = 0.05
+POLL_INTERVAL_SEC = 0.20
 TICK_WINDOW_MS = 3000
 
 EXPORT_WATCH_DIR = Path.home() / "Documents" / "DiarioVivo" / "ProfitExports"
@@ -923,7 +923,7 @@ def _get_tls_gdi_cache(gdi32, screen_dc, w, h):
         mem_dc = gdi32.CreateCompatibleDC(screen_dc)
         if not mem_dc:
             return None
-        cache = {"mem_dc": mem_dc, "bmp": None, "old_obj": None, "w": 0, "h": 0, "buf": None}
+        cache = {"mem_dc": mem_dc, "bmp": None, "old_obj": None, "w": 0, "h": 0, "buf": None, "bmi": None}
         _gdi_tls.ctx = cache
     if cache["bmp"] is None or cache["w"] != w or cache["h"] != h:
         if cache["old_obj"] is not None:
@@ -940,15 +940,22 @@ def _get_tls_gdi_cache(gdi32, screen_dc, w, h):
         cache["w"] = w
         cache["h"] = h
         cache["buf"] = (ctypes.c_ubyte * (w * h * 4))()
+        bmi = BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = w
+        bmi.bmiHeader.biHeight = -h  # top-down DIB
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+        bmi.bmiHeader.biCompression = 0  # BI_RGB
+        cache["bmi"] = bmi
     return cache
 
 
-def capture_rect_rgba(screen_dc, left, top, width, height, skip_if_hash=None):
-    """Captures a tiny desktop rectangle (<0.3ms) via cached Win32 GDI BitBlt and returns top-down RGBA bytes."""
+def capture_rect_rgba(screen_dc, left, top, width, height, skip_if_hash=None, return_digest=False):
+    """Captures a tiny desktop rectangle (<0.15ms) via cached Win32 GDI SRCCOPY (no DWM CAPTUREBLT stall)."""
     _configure_gdi_signatures()
     gdi32 = ctypes.windll.gdi32
     SRCCOPY = 0x00CC0020
-    CAPTUREBLT = 0x40000000
     DIB_RGB_COLORS = 0
 
     w = max(8, min(640, int(width)))
@@ -960,34 +967,32 @@ def capture_rect_rgba(screen_dc, left, top, width, height, skip_if_hash=None):
     mem_dc = cache["mem_dc"]
     bmp = cache["bmp"]
     buf = cache["buf"]
-    ok = gdi32.BitBlt(mem_dc, 0, 0, w, h, screen_dc, int(left), int(top), SRCCOPY | CAPTUREBLT)
+    bmi = cache["bmi"]
+    # Pure SRCCOPY avoids Windows 10/11 DWM synchronous layered-window composition flushes
+    # that CAPTUREBLT forces on every call across multi-monitor setups.
+    ok = gdi32.BitBlt(mem_dc, 0, 0, w, h, screen_dc, int(left), int(top), SRCCOPY)
     if not ok:
         return None
 
-    bmi = BITMAPINFO()
-    bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-    bmi.bmiHeader.biWidth = w
-    bmi.bmiHeader.biHeight = -h  # top-down DIB
-    bmi.bmiHeader.biPlanes = 1
-    bmi.bmiHeader.biBitCount = 32
-    bmi.bmiHeader.biCompression = 0  # BI_RGB
     lines = gdi32.GetDIBits(mem_dc, bmp, 0, h, buf, byref(bmi), DIB_RGB_COLORS)
     if lines <= 0:
         return None
 
-    raw_bytes = bytes(buf)
-    if skip_if_hash is not None:
-        step = max(4, (len(raw_bytes) // 4 // 192) * 4)
-        sampled = bytes((raw_bytes[i + 2] & 0xF8) for i in range(0, len(raw_bytes), step))
-        digest = hashlib.blake2b(sampled, digest_size=8).hexdigest()
-        if digest == skip_if_hash:
-            return None
+    mv = memoryview(buf)
+    buf_len = w * h * 4
+    step = max(4, (buf_len // 4 // 192) * 4)
+    sampled = bytes((mv[i + 2] & 0xF8) for i in range(0, buf_len, step))
+    digest = hashlib.blake2b(sampled, digest_size=8).hexdigest()
+    if skip_if_hash is not None and digest == skip_if_hash:
+        return None
 
-    rgba = bytearray(raw_bytes)
+    rgba = bytearray(buf)
     b_chan = rgba[0::4]
     rgba[0::4] = rgba[2::4]
     rgba[2::4] = b_chan
     rgba[3::4] = bytes([255]) * (w * h)
+    if return_digest:
+        return bytes(rgba), w, h, digest
     return bytes(rgba), w, h
 
 
@@ -1001,11 +1006,11 @@ def compute_fast_roi_digest(rgba_bytes, width, height):
 
 
 def hf_capture_loop():
-    """Native 120-200 Hz Windows GDI BitBlt watcher for LAST + Res. Aberto (zero extra pip deps)."""
+    """Native Windows GDI BitBlt watcher for LAST + Res. Aberto (zero extra pip deps)."""
     winmm = None
+    timer_hi = False
     try:
         winmm = ctypes.windll.winmm
-        winmm.timeBeginPeriod(1)
     except Exception:
         winmm = None
 
@@ -1023,13 +1028,26 @@ def hf_capture_loop():
                 rois_copy = dict(hf_state["rois"])
 
             if not enabled or not rois_copy:
+                if timer_hi and winmm is not None:
+                    try:
+                        winmm.timeEndPeriod(1)
+                    except Exception:
+                        pass
+                    timer_hi = False
                 with hf_lock:
                     hf_state["actualHz"] = 0.0
                 last_hashes.clear()
-                time.sleep(0.2)
+                time.sleep(0.25)
                 sec_start = time.perf_counter()
                 ticks_in_sec = 0
                 continue
+
+            if not timer_hi and winmm is not None:
+                try:
+                    winmm.timeBeginPeriod(1)
+                    timer_hi = True
+                except Exception:
+                    pass
 
             loop_t0 = time.perf_counter()
             screen_dc = None
@@ -1041,18 +1059,20 @@ def hf_capture_loop():
                     for kind, rect in rois_copy.items():
                         if kind not in ("ultimo", "res_aberto"):
                             continue
+                        prev_h = last_hashes.get(kind)
                         cap = capture_rect_rgba(
                             screen_dc,
                             rect.get("left", 0),
                             rect.get("top", 0),
                             rect.get("width", 0),
                             rect.get("height", 0),
+                            skip_if_hash=prev_h,
+                            return_digest=True,
                         )
                         if not cap:
                             continue
-                        rgba_bytes, w, h = cap
-                        digest = compute_fast_roi_digest(rgba_bytes, w, h)
-                        if digest and last_hashes.get(kind) != digest:
+                        rgba_bytes, w, h, digest = cap
+                        if digest and prev_h != digest:
                             last_hashes[kind] = digest
                             b64 = base64.b64encode(rgba_bytes).decode("ascii")
                             with hf_lock:
@@ -1092,7 +1112,7 @@ def hf_capture_loop():
             if rem > 0.0005:
                 time.sleep(rem)
     finally:
-        if winmm is not None:
+        if timer_hi and winmm is not None:
             try:
                 winmm.timeEndPeriod(1)
             except Exception:
@@ -1199,9 +1219,9 @@ def bundle_capture_loop():
       - SETTLING: captures post-close res_dia at +150ms, +450ms, +850ms; ABORTS immediately if a new trade opens so Trade 2 never bleeds into Trade 1.
     """
     winmm = None
+    timer_hi = False
     try:
         winmm = ctypes.windll.winmm
-        winmm.timeBeginPeriod(1)
     except Exception:
         winmm = None
 
@@ -1230,11 +1250,11 @@ def bundle_capture_loop():
             rect.get("width", 0),
             rect.get("height", 0),
             skip_if_hash=skip_if_hash,
+            return_digest=True,
         )
         if not cap:
             return None
-        rgba_bytes, w, h = cap
-        digest = compute_fast_roi_digest(rgba_bytes, w, h)
+        rgba_bytes, w, h, digest = cap
         return {
             "tsMs": now_ms,
             "hash": digest,
@@ -1263,6 +1283,12 @@ def bundle_capture_loop():
                 last_roi_gen = roi_gen
 
             if not enabled or "qtd" not in rois_copy:
+                if timer_hi and winmm is not None:
+                    try:
+                        winmm.timeEndPeriod(1)
+                    except Exception:
+                        pass
+                    timer_hi = False
                 if active_bundle is not None:
                     active_bundle["closedMs"] = int(time.time() * 1000)
                     _finalize_settling(active_bundle)
@@ -1284,10 +1310,25 @@ def bundle_capture_loop():
                     bundle_state["startedMs"] = None
                     bundle_state["capturedFrames"] = 0
                     bundle_state["idleBrightBaseline"] = None
-                time.sleep(0.15)
+                time.sleep(0.2)
                 sec_start = time.perf_counter()
                 ticks_in_sec = 0
                 continue
+
+            # Only elevate Windows global timer resolution to 1ms while actively inside a trade
+            want_hi = active_bundle is not None
+            if want_hi and not timer_hi and winmm is not None:
+                try:
+                    winmm.timeBeginPeriod(1)
+                    timer_hi = True
+                except Exception:
+                    pass
+            elif not want_hi and timer_hi and winmm is not None:
+                try:
+                    winmm.timeEndPeriod(1)
+                except Exception:
+                    pass
+                timer_hi = False
 
             loop_t0 = time.perf_counter()
             target_hz = active_hz if active_bundle is not None else idle_hz
@@ -1480,7 +1521,7 @@ def bundle_capture_loop():
             if rem > 0.0005:
                 time.sleep(rem)
     finally:
-        if winmm is not None:
+        if timer_hi and winmm is not None:
             try:
                 winmm.timeEndPeriod(1)
             except Exception:
@@ -1582,7 +1623,7 @@ def clipboard_watcher_loop():
                     print(f"[Auditoria Camada 3] Relatório do Profit detectado no Clipboard ({rows_count} linhas)!")
         except Exception:
             pass
-        time.sleep(0.5)
+        time.sleep(1.0)
 
 
 def probe_profit_uia_operations(force=False):

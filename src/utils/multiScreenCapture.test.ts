@@ -67,7 +67,7 @@ describe('multiScreenCapture', () => {
     );
   });
 
-  it('assigns Full HD 16 FPS + audio to boleta slot and Full HD 8 FPS to auxiliary slots', () => {
+  it('assigns Full HD 1080p 10 FPS + audio to boleta slot and HD 720p 4 FPS to auxiliary slots', () => {
     const primarySlot = pickPrimaryRecordingSlot(
       [
         { slot: 1, rois: [{ id: 'r1', kind: 'grafico', label: 'Gráfico', x: 0, y: 0, w: 0.2, h: 0.2 }] },
@@ -82,15 +82,15 @@ describe('multiScreenCapture', () => {
     assert.equal(pMain.maxWidth, 1920);
     assert.equal(pMain.maxHeight, 1080);
     assert.equal(pMain.fps, PRIMARY_RECORD_FPS);
-    assert.ok(pMain.fps >= 8 && pMain.fps <= 16);
+    assert.ok(pMain.fps >= 8 && pMain.fps <= 12);
     assert.equal(pMain.videoBitsPerSecond, PRIMARY_RECORD_BITRATE);
     assert.equal(pMain.withAudio, true);
 
     const pAux = computeScreenRecordingProfile(2, 'T2 Gráfico', false);
-    assert.equal(pAux.maxWidth, 1920);
-    assert.equal(pAux.maxHeight, 1080);
+    assert.equal(pAux.maxWidth, 1280);
+    assert.equal(pAux.maxHeight, 720);
     assert.equal(pAux.fps, AUX_RECORD_FPS);
-    assert.ok(pAux.fps >= 8 && pAux.fps <= 16);
+    assert.ok(pAux.fps >= 2 && pAux.fps <= 6);
     assert.equal(pAux.videoBitsPerSecond, AUX_RECORD_BITRATE);
     assert.equal(pAux.withAudio, false);
   });

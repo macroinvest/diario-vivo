@@ -254,9 +254,13 @@ export async function captureDesktopDisplayStream(
     throw new Error('Captura nativa indisponível neste ambiente.');
   }
 
-  const maxFrameRate = options.isPrimaryOcr ? 16 : 8;
-  const maxWidth = Math.min(1920, Math.max(640, display.width || 1920));
-  const maxHeight = Math.min(1080, Math.max(360, display.height || 1080));
+  const maxFrameRate = options.isPrimaryOcr ? 10 : 4;
+  const maxWidth = options.isPrimaryOcr
+    ? Math.min(1920, Math.max(640, display.width || 1920))
+    : Math.min(1280, Math.max(640, display.width || 1280));
+  const maxHeight = options.isPrimaryOcr
+    ? Math.min(1080, Math.max(360, display.height || 1080))
+    : Math.min(720, Math.max(360, display.height || 720));
 
   const enforceTrackFps = async (stream: MediaStream): Promise<MediaStream> => {
     const vTrack = stream.getVideoTracks()[0];

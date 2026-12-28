@@ -918,11 +918,13 @@ export function AoVivoView({
             }
             rtdTickHistoryRef.current = nextHist;
           }
-          setRtdStatus('connected');
-          setRtdActiveSymbol(sel?.key ?? null);
-          setRtdLastPrice(sel?.quote.ult ?? null);
+          setRtdStatus((prev) => (prev === 'connected' ? prev : 'connected'));
+          const nextSym = sel?.key ?? null;
+          setRtdActiveSymbol((prev) => (prev === nextSym ? prev : nextSym));
+          const nextUlt = sel?.quote.ult ?? null;
+          setRtdLastPrice((prev) => (prev === nextUlt ? prev : nextUlt));
         } else {
-          setRtdStatus('offline');
+          setRtdStatus((prev) => (prev === 'offline' ? prev : 'offline'));
         }
       } catch {
         window.clearTimeout(abortId);
@@ -930,16 +932,16 @@ export function AoVivoView({
           rtdConsecFailsRef.current += 1;
           if (shouldMarkBridgeUnreachable(rtdConsecFailsRef.current, 3)) {
             setBridgeReachable(false);
-            setRtdStatus('offline');
+            setRtdStatus((prev) => (prev === 'offline' ? prev : 'offline'));
           }
           if (Date.now() - rtdLastOkMsRef.current > 3500) {
-            setRtdActiveSymbol(null);
-            setRtdLastPrice(null);
+            setRtdActiveSymbol((prev) => (prev === null ? prev : null));
+            setRtdLastPrice((prev) => (prev === null ? prev : null));
           }
         }
       }
       if (!cancelled) {
-        const delayMs = sessionActiveRef.current ? 150 : 750;
+        const delayMs = sessionActiveRef.current ? 400 : 1200;
         timerId = window.setTimeout(() => void pollRtd(), delayMs);
       }
     };
@@ -2121,19 +2123,19 @@ export function AoVivoView({
             (r) => r.kind === 'qtd' || r.kind === 'medio' || r.kind === 'res_aberto'
           )
         );
-      // Full HD (1920x1080) across all 4 monitors, capped at 8-16 FPS (no redundant WASAPI loopback)
+      // Lightweight HD capture: 1080p @ 10 FPS primary (crisp ROI/OCR), 720p @ 4 FPS aux monitors
       const displayMediaOptions = {
         video: isPrimaryCandidate
           ? {
-              frameRate: { ideal: 12, max: 16 },
+              frameRate: { ideal: 10, max: 12 },
               width: { ideal: 1920 },
               height: { ideal: 1080 },
               displaySurface: 'monitor',
             }
           : {
-              frameRate: { ideal: 8, max: 12 },
-              width: { ideal: 1920 },
-              height: { ideal: 1080 },
+              frameRate: { ideal: 4, max: 6 },
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
               displaySurface: 'monitor',
             },
         audio: false,
@@ -4400,15 +4402,36 @@ export function AoVivoView({
             if (stResp.ok && !cancelled) {
               const st = (await stResp.json()) as WindowsBundleStatusPayload;
               if (st.ok && st.enabled) {
-                setHfActualHz(Math.round(st.actualHz || 0));
-                setPendingBundlesCount(st.sealedCount || 0);
-                setBundleDiag({
-                  connectorVersion: st.connectorVersion,
-                  phase: st.phase,
-                  lastError: st.lastError,
-                  lastBuyPx: st.lastBuyPx,
-                  lastRedPx: st.lastRedPx,
-                  lastBrightPx: st.lastBrightPx,
+                const nextHz = Math.round(st.actualHz || 0);
+                setHfActualHz((prev) => (prev === nextHz ? prev : nextHz));
+                const nextSealed = st.sealedCount || 0;
+                setPendingBundlesCount((prev) => (prev === nextSealed ? prev : nextSealed));
+                setBundleDiag((prev) => {
+                  const nextVer = st.connectorVersion;
+                  const nextPhase = st.phase;
+                  const nextErr = st.lastError;
+                  const nextBuy = st.lastBuyPx;
+                  const nextRed = st.lastRedPx;
+                  const nextBright = st.lastBrightPx;
+                  if (
+                    prev &&
+                    prev.connectorVersion === nextVer &&
+                    prev.phase === nextPhase &&
+                    prev.lastError === nextErr &&
+                    prev.lastBuyPx === nextBuy &&
+                    prev.lastRedPx === nextRed &&
+                    prev.lastBrightPx === nextBright
+                  ) {
+                    return prev;
+                  }
+                  return {
+                    connectorVersion: nextVer,
+                    phase: nextPhase,
+                    lastError: nextErr,
+                    lastBuyPx: nextBuy,
+                    lastRedPx: nextRed,
+                    lastBrightPx: nextBright,
+                  };
                 });
 
                 const wasInPos = bundleInPositionRef.current;
@@ -4503,7 +4526,10 @@ export function AoVivoView({
             // Ignore transient localhost poll error
           } finally {
             if (!cancelled) {
-              pollTimer = window.setTimeout(() => void pollStatus(), 180);
+              pollTimer = window.setTimeout(
+                () => void pollStatus(),
+                bundleInPositionRef.current ? 250 : 350
+              );
             }
           }
         };

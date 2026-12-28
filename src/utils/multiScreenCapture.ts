@@ -6,13 +6,13 @@ export const COMPOSITE_HEIGHT = 900;
 
 export const PRIMARY_RECORD_MAX_WIDTH = 1920;
 export const PRIMARY_RECORD_MAX_HEIGHT = 1080;
-export const PRIMARY_RECORD_FPS = 16;
-export const PRIMARY_RECORD_BITRATE = 1_400_000;
+export const PRIMARY_RECORD_FPS = 10;
+export const PRIMARY_RECORD_BITRATE = 1_200_000;
 
-export const AUX_RECORD_MAX_WIDTH = 1920;
-export const AUX_RECORD_MAX_HEIGHT = 1080;
-export const AUX_RECORD_FPS = 8;
-export const AUX_RECORD_BITRATE = 650_000;
+export const AUX_RECORD_MAX_WIDTH = 1280;
+export const AUX_RECORD_MAX_HEIGHT = 720;
+export const AUX_RECORD_FPS = 4;
+export const AUX_RECORD_BITRATE = 500_000;
 
 export interface ScreenRecordingProfile {
   slot: 1 | 2 | 3 | 4;
@@ -288,7 +288,7 @@ export function createSingleScreenRecordingStream(
       const sameScale = width === srcW && height === srcH;
       ctx.imageSmoothingEnabled = !sameScale;
       if (!sameScale) {
-        ctx.imageSmoothingQuality = profile.isPrimary ? 'medium' : 'low';
+        ctx.imageSmoothingQuality = 'low';
       }
       ctx.fillStyle = '#0B0F14';
       ctx.fillRect(0, 0, width, height);
