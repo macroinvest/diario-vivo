@@ -1,5 +1,6 @@
 'use strict';
 
+const { spawn, execFileSync } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -85,6 +86,237 @@ let updateState = {
   phase: 'idle',
   currentVersion: app.getVersion(),
 };
+
+const CONNECTOR_PORT = 8765;
+let connectorProc = null;
+let connectorStopping = false;
+let connectorRestartCount = 0;
+let connectorState = {
+  bundled: false,
+  running: false,
+  external: false,
+  port: CONNECTOR_PORT,
+  pid: null,
+  error: null,
+};
+
+function resolveConnectorBinaryPath() {
+  const candidates = [];
+  if (app.isPackaged && process.resourcesPath) {
+    candidates.push(path.join(process.resourcesPath, 'connector', 'diario-vivo-connector.exe'));
+  }
+  candidates.push(path.join(__dirname, 'connector-bin', 'diario-vivo-connector.exe'));
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) return p;
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+function probeLocalConnectorPort(timeoutMs = 700) {
+  return new Promise((resolve) => {
+    const req = http.get(`http://127.0.0.1:${CONNECTOR_PORT}/rtd`, { timeout: timeoutMs }, (res) => {
+      res.resume();
+      resolve(res.statusCode >= 200 && res.statusCode < 500);
+    });
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(false);
+    });
+  });
+}
+
+function stopNativeConnector() {
+  connectorStopping = true;
+  const proc = connectorProc;
+  connectorProc = null;
+  if (proc && !proc.killed) {
+    try {
+      proc.kill();
+    } catch {
+      // ignore
+    }
+    if (process.platform === 'win32' && proc.pid) {
+      try {
+        execFileSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], {
+          windowsHide: true,
+          stdio: 'ignore',
+          timeout: 2000,
+        });
+      } catch {
+        // Already exited
+      }
+    }
+  }
+  connectorState = {
+    ...connectorState,
+    running: false,
+    external: false,
+    pid: null,
+  };
+}
+
+async function startNativeConnector(isManualRestart = false) {
+  const binPath = resolveConnectorBinaryPath();
+  connectorState.bundled = Boolean(binPath);
+
+  if (process.platform !== 'win32') {
+    connectorState = {
+      ...connectorState,
+      running: false,
+      external: false,
+      pid: null,
+      error: 'Conector nativo disponível apenas no Windows.',
+    };
+    return connectorState;
+  }
+
+  if (isManualRestart) {
+    stopNativeConnector();
+    connectorRestartCount = 0;
+  }
+
+  connectorStopping = false;
+
+  if (connectorProc && !connectorProc.killed) {
+    connectorState.running = true;
+    return connectorState;
+  }
+
+  const alreadyUp = await probeLocalConnectorPort(600);
+  if (alreadyUp) {
+    connectorState = {
+      bundled: Boolean(binPath),
+      running: true,
+      external: true,
+      port: CONNECTOR_PORT,
+      pid: null,
+      error: null,
+    };
+    return connectorState;
+  }
+
+  if (!binPath) {
+    connectorState = {
+      bundled: false,
+      running: false,
+      external: false,
+      port: CONNECTOR_PORT,
+      pid: null,
+      error: 'Binário do conector nativo não encontrado neste pacote.',
+    };
+    return connectorState;
+  }
+
+  try {
+    const child = spawn(binPath, [], {
+      windowsHide: true,
+      stdio: ['ignore', 'ignore', 'pipe'],
+      cwd: path.dirname(binPath),
+    });
+    connectorProc = child;
+    let stderrTail = '';
+    if (child.stderr) {
+      child.stderr.on('data', (chunk) => {
+        stderrTail = (stderrTail + chunk.toString('utf8')).slice(-600);
+      });
+    }
+    connectorState = {
+      bundled: true,
+      running: true,
+      external: false,
+      port: CONNECTOR_PORT,
+      pid: child.pid ?? null,
+      error: null,
+    };
+
+    child.on('error', (err) => {
+      if (connectorProc === child) connectorProc = null;
+      connectorState = {
+        ...connectorState,
+        running: false,
+        pid: null,
+        error: err instanceof Error ? err.message : 'Falha ao iniciar conector nativo.',
+      };
+    });
+
+    child.on('exit', (code) => {
+      if (connectorProc === child) connectorProc = null;
+      if (connectorStopping) return;
+      connectorState = {
+        ...connectorState,
+        running: false,
+        pid: null,
+        error: stderrTail.trim() || (code != null ? `Conector encerrou (código ${code}).` : 'Conector encerrado.'),
+      };
+      if (connectorRestartCount < 2) {
+        connectorRestartCount += 1;
+        setTimeout(() => {
+          if (!connectorStopping) void startNativeConnector(false);
+        }, 2500);
+      }
+    });
+  } catch (err) {
+    connectorState = {
+      ...connectorState,
+      running: false,
+      pid: null,
+      error: err instanceof Error ? err.message : 'Erro ao executar conector nativo.',
+    };
+  }
+  return connectorState;
+}
+
+function getWindowStatePath() {
+  return path.join(app.getPath('userData'), 'window-state.json');
+}
+
+function loadSavedWindowState() {
+  try {
+    const raw = fs.readFileSync(getWindowStatePath(), 'utf8');
+    const st = JSON.parse(raw);
+    if (!st || typeof st !== 'object') return null;
+    const width = Math.max(1024, Math.round(Number(st.width) || 1440));
+    const height = Math.max(680, Math.round(Number(st.height) || 900));
+    const x = Number.isFinite(Number(st.x)) ? Math.round(Number(st.x)) : null;
+    const y = Number.isFinite(Number(st.y)) ? Math.round(Number(st.y)) : null;
+    if (x == null || y == null) return { width, height, maximized: Boolean(st.maximized) };
+    // Verify saved position is still on a currently connected display
+    const displays = screen.getAllDisplays();
+    const visible = displays.some((d) => {
+      const b = d.workArea || d.bounds;
+      return x + 120 >= b.x && x <= b.x + b.width - 120 && y + 80 >= b.y && y <= b.y + b.height - 80;
+    });
+    if (!visible) return { width, height, maximized: Boolean(st.maximized) };
+    return { x, y, width, height, maximized: Boolean(st.maximized) };
+  } catch {
+    return null;
+  }
+}
+
+let saveWindowStateTimer = null;
+function scheduleSaveWindowState() {
+  if (saveWindowStateTimer) clearTimeout(saveWindowStateTimer);
+  saveWindowStateTimer = setTimeout(() => {
+    saveWindowStateTimer = null;
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    try {
+      const maximized = mainWindow.isMaximized();
+      const bounds = maximized ? mainWindow.getNormalBounds() : mainWindow.getBounds();
+      fs.writeFileSync(
+        getWindowStatePath(),
+        JSON.stringify({ x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height, maximized }),
+        'utf8'
+      );
+    } catch {
+      // Ignore write errors
+    }
+  }, 350);
+}
 
 function sanitizeWorkspaceId(wsId) {
   const raw = String(wsId || 'default').trim();
@@ -556,6 +788,52 @@ function registerIpcHandlers() {
     cancelActiveExternalGoogleSignIn();
     return true;
   });
+
+  ipcMain.handle('desktop:get-connector-status', async (event) => {
+    assertTrustedIpc(event);
+    if (!connectorState.running) {
+      const alive = await probeLocalConnectorPort(400);
+      if (alive) {
+        connectorState = { ...connectorState, running: true, external: true, error: null };
+      }
+    }
+    return { ...connectorState };
+  });
+
+  ipcMain.handle('desktop:restart-connector', async (event) => {
+    assertTrustedIpc(event);
+    return startNativeConnector(true);
+  });
+
+  ipcMain.handle('desktop:get-window-display', (event) => {
+    assertTrustedIpc(event);
+    if (!mainWindow || mainWindow.isDestroyed()) return null;
+    try {
+      const bounds = mainWindow.getBounds();
+      const disp = screen.getDisplayMatching(bounds);
+      const primaryId = String(screen.getPrimaryDisplay().id);
+      const scaleFactor = Number(disp.scaleFactor || 1);
+      return {
+        displayId: String(disp.id),
+        isPrimary: String(disp.id) === primaryId,
+        x: Math.round(disp.bounds.x * scaleFactor),
+        y: Math.round(disp.bounds.y * scaleFactor),
+        width: Math.round(disp.bounds.width * scaleFactor),
+        height: Math.round(disp.bounds.height * scaleFactor),
+      };
+    } catch {
+      return null;
+    }
+  });
+
+  ipcMain.handle('desktop:minimize-window', (event) => {
+    assertTrustedIpc(event);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.minimize();
+      return true;
+    }
+    return false;
+  });
 }
 
 let activeAuthSession = null;
@@ -753,9 +1031,11 @@ function createMainWindow() {
 
   Menu.setApplicationMenu(null);
 
+  const savedWin = loadSavedWindowState();
   mainWindow = new BrowserWindow({
-    width: 1440,
-    height: 900,
+    width: savedWin?.width || 1440,
+    height: savedWin?.height || 900,
+    ...(savedWin?.x != null && savedWin?.y != null ? { x: savedWin.x, y: savedWin.y } : {}),
     minWidth: 1024,
     minHeight: 680,
     title: 'Diário Vivo',
@@ -769,12 +1049,22 @@ function createMainWindow() {
       backgroundThrottling: false,
     },
   });
+  if (savedWin?.maximized) {
+    mainWindow.maximize();
+  }
+  mainWindow.on('move', scheduleSaveWindowState);
+  mainWindow.on('resize', scheduleSaveWindowState);
+  mainWindow.on('close', scheduleSaveWindowState);
 
   // Auto-grant screen/microphone/notifications permissions only for trusted Diário Vivo origins
+  const allowedPermissions = new Set(['media', 'display-capture', 'audioCapture', 'notifications', 'clipboard-read']);
+  session.defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) => {
+    const url = requestingOrigin || webContents?.getURL?.() || '';
+    return isTrustedSenderUrl(url) && allowedPermissions.has(permission);
+  });
   session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
-    const allowed = new Set(['media', 'display-capture', 'audioCapture', 'notifications', 'clipboard-read']);
     const url = webContents?.getURL?.() || '';
-    callback(isTrustedSenderUrl(url) && allowed.has(permission));
+    callback(isTrustedSenderUrl(url) && allowedPermissions.has(permission));
   });
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -856,6 +1146,7 @@ if (!gotSingleLock) {
   app.whenReady().then(() => {
     setupReplayProtocol();
     registerIpcHandlers();
+    void startNativeConnector(false);
     createMainWindow();
     setupAutoUpdater();
   });
@@ -868,6 +1159,7 @@ if (!gotSingleLock) {
 
   app.on('before-quit', () => {
     cancelActiveExternalGoogleSignIn();
+    stopNativeConnector();
   });
 
   app.on('activate', () => {

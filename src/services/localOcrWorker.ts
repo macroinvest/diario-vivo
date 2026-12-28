@@ -1,6 +1,5 @@
 import {
   buildGlyphOcrCanvas,
-  buildPillOcrCanvas,
   buildStandardOcrCanvas,
   computeLumaStats,
   detectPillSide,
@@ -26,7 +25,7 @@ import {
 } from '../utils/highFreqCapture.ts';
 
 const TESSERACT_CDN_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js@7.0.0/dist/tesseract.esm.min.js';
-const OCR_WORKER_POOL_SIZE = 4;
+const OCR_WORKER_POOL_SIZE = 2;
 
 const OEM = {
   LSTM_ONLY: 1,
@@ -212,8 +211,10 @@ export class LocalOcrWorker {
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) return null;
     const clamped =
-      img.data instanceof Uint8ClampedArray ? img.data : new Uint8ClampedArray(img.data);
-    const imageData = new ImageData(new Uint8ClampedArray(clamped), img.width, img.height);
+      img.data instanceof Uint8ClampedArray && img.data.buffer instanceof ArrayBuffer
+        ? (img.data as Uint8ClampedArray<ArrayBuffer>)
+        : new Uint8ClampedArray(img.data);
+    const imageData = new ImageData(clamped, img.width, img.height);
     ctx.putImageData(imageData, 0, 0);
     return { canvas, imageData };
   }
@@ -246,7 +247,9 @@ export class LocalOcrWorker {
     const cacheKey = `ultimo|${h}`;
     if (value != null && (!ativoBase || value > 0)) {
       this.hfValueCache.set(cacheKey, value, raw);
-      this.fastPriceReader.learn(img, raw);
+      if (/^\d[\d.,\s]*$/.test(raw.trim())) {
+        this.fastPriceReader.learn(targetData, raw);
+      }
       return { value, raw, source: 'TESSERACT_QUEUE' };
     }
     return { value: null, raw, source: 'TESSERACT_QUEUE' };
@@ -280,7 +283,9 @@ export class LocalOcrWorker {
     const cacheKey = `res_aberto|${h}`;
     if (value != null) {
       this.hfValueCache.set(cacheKey, value, raw);
-      this.fastMoneyReader.learn(img, raw);
+      if (/^(?:(?:US|R)\s*[$S]\s*)?[-–—+]?\s*\d[\d.,\s]*$/i.test(raw.trim())) {
+        this.fastMoneyReader.learn(targetData, raw);
+      }
       return { value, raw, source: 'TESSERACT_QUEUE' };
     }
     return { value: null, raw, source: 'TESSERACT_QUEUE' };
@@ -385,10 +390,9 @@ export class LocalOcrWorker {
   }
 
   /**
-   * Pre-warms parallel Tesseract Web Workers while the trader is flat (3 by default, 4 when
-   * optional LAST ROI is calibrated) so the first tick of a trade has 0ms spawn stall.
+   * Pre-warms parallel Tesseract Web Workers while the trader is flat (2 max to avoid CPU/RAM contention with Profit Pro).
    */
-  async warmupPool(desiredSize = 3): Promise<void> {
+  async warmupPool(desiredSize = 2): Promise<void> {
     try {
       await this.ensureReady();
       const target = Math.max(1, Math.min(OCR_WORKER_POOL_SIZE, Math.floor(desiredSize)));
@@ -540,11 +544,9 @@ export class LocalOcrWorker {
       return res;
     }
 
-    // Fallback pass 2: standard high-contrast, glyph word mode, and pill isolation
+    // Single fallback pass (2 passes max instead of 4) to keep CPU contention low
     const passes: Array<{ build: () => HTMLCanvasElement; psm: PsmValue }> = [
       { build: () => buildStandardOcrCanvas(rData), psm: this.psmSingleLine },
-      { build: () => glyphCanvas, psm: this.psmSingleWord },
-      { build: () => buildPillOcrCanvas(rData), psm: this.psmSingleLine },
     ];
     let bestRaw = p1.normalized;
     for (const pass of passes) {
@@ -616,7 +618,9 @@ export class LocalOcrWorker {
       if (value != null) {
         const res = { value, raw };
         this.setCached(cacheKey, frameSig, res);
-        this.fastMoneyReader.learn(cap.imageData, raw);
+        if (/^(?:(?:US|R)\s*[$S]\s*)?[-–—+]?\s*\d[\d.,\s]*$/i.test(raw.trim())) {
+          this.fastMoneyReader.learn(data, raw);
+        }
         this.hfValueCache.set(`res_aberto|${computeRoiChangeHash(cap.imageData, true)}`, value, raw);
         return res;
       }
@@ -660,7 +664,9 @@ export class LocalOcrWorker {
       if (value != null && (!ativoBase || value > 0)) {
         const res = { value, raw };
         this.setCached(cacheKey, frameSig, res);
-        this.fastPriceReader.learn(cap.imageData, raw);
+        if (/^\d[\d.,\s]*$/.test(raw.trim())) {
+          this.fastPriceReader.learn(item.data, raw);
+        }
         this.hfValueCache.set(`ultimo|${computeRoiChangeHash(cap.imageData, false)}`, value, raw);
         return res;
       }

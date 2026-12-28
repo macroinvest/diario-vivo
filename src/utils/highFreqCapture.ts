@@ -548,6 +548,86 @@ export function filterPlausibleHighFreqPrices(params: {
 }
 
 /**
+ * Filters high-frequency Res. Aberto (R$) samples for isolated 1-frame OCR spikes
+ * (e.g. decimal slip 50,00 -> 5000) and isolated sign-flip glitches (e.g. -50 -> +50).
+ */
+export function filterPlausibleHighFreqMoney(params: {
+  samples: Array<{ tsMs: number; value: number }>;
+  maxContratos?: number | null;
+  ativoBase: string;
+  workspace?: Partial<Workspace>;
+  refMoney?: number | null;
+  maxSingleFrameJumpTicks?: number;
+}): number[] {
+  const { samples, maxContratos, ativoBase, workspace, refMoney, maxSingleFrameJumpTicks = 12 } = params;
+  const vp = getValorPonto(workspace, ativoBase);
+  const tickM = getTickMoney(workspace, ativoBase);
+  const effCtrs = Math.max(1, maxContratos ?? 1);
+  const maxPlausibleMoney = vp && vp > 0 ? Math.max(5000, effCtrs * vp * 120) : 50_000;
+  const baseTickM = tickM && tickM > 0 ? tickM : vp && vp > 0 ? vp * 0.5 : 10;
+  const maxJumpRs = Math.max(baseTickM * effCtrs * maxSingleFrameJumpTicks, 200);
+
+  const cleaned: number[] = [];
+  for (const s of samples) {
+    const v = s.value;
+    if (!Number.isFinite(v) || Math.abs(v) > maxPlausibleMoney) continue;
+    cleaned.push(v);
+  }
+  if (cleaned.length <= 2) return cleaned;
+
+  const result: number[] = [];
+  for (let i = 0; i < cleaned.length; i++) {
+    const cur = cleaned[i];
+    const prev = i > 0 ? cleaned[i - 1] : null;
+    const next = i < cleaned.length - 1 ? cleaned[i + 1] : null;
+
+    const farFromPrev = prev != null && Math.abs(cur - prev) > maxJumpRs;
+    const farFromNext = next != null && Math.abs(cur - next) > maxJumpRs;
+    if (farFromPrev && farFromNext) {
+      continue;
+    }
+
+    // Reject isolated sign-flip glitch (e.g. -50, +50, -50 or +80, -80, +80)
+    if (
+      prev != null &&
+      next != null &&
+      Math.abs(cur) >= Math.max(baseTickM * 2, 15) &&
+      ((cur > 0 && prev < -baseTickM && next < -baseTickM) ||
+        (cur < 0 && prev > baseTickM && next > baseTickM))
+    ) {
+      const avgNeighbor = (prev + next) / 2;
+      if (Math.abs(cur - avgNeighbor) > Math.max(baseTickM * effCtrs * 3, 25)) {
+        continue;
+      }
+    }
+
+    if (
+      i === 0 &&
+      next != null &&
+      refMoney != null &&
+      Number.isFinite(refMoney) &&
+      Math.abs(cur - next) > maxJumpRs &&
+      Math.abs(cur - refMoney) > maxJumpRs
+    ) {
+      continue;
+    }
+    if (
+      i === cleaned.length - 1 &&
+      prev != null &&
+      refMoney != null &&
+      Number.isFinite(refMoney) &&
+      Math.abs(cur - prev) > maxJumpRs &&
+      Math.abs(cur - refMoney) > maxJumpRs
+    ) {
+      continue;
+    }
+
+    result.push(cur);
+  }
+  return result;
+}
+
+/**
  * Post-trade high-frequency excursion merger: combines drained 60-200 Hz LAST prices and
  * Res. Aberto peaks captured during [startedMs, closedMs] into an Operation's MEP/MEN.
  * Strictly guards against downgrading higher-priority official Profit stamps.
@@ -597,10 +677,13 @@ export function mergeHighFreqExcursionsIntoOperation(params: {
   const tickM = getTickMoney(workspace, ativoBase);
   const effCtrs = Math.max(1, maxContratos ?? op.corretora?.qtd ?? 1);
   if (!hadPartial && vp != null && vp > 0 && resAbertoValues.length > 0) {
-    const maxPlausibleMoney = Math.max(5000, effCtrs * vp * 120);
-    const validRs = resAbertoValues
-      .map((s) => s.value)
-      .filter((v) => Number.isFinite(v) && Math.abs(v) <= maxPlausibleMoney);
+    const validRs = filterPlausibleHighFreqMoney({
+      samples: resAbertoValues,
+      maxContratos: effCtrs,
+      ativoBase,
+      workspace,
+      refMoney: op.corretora?.res_bruto ?? null,
+    });
     if (validRs.length > 0) {
       const snapRs = (v: number) => (tickM && tickM > 0 ? Math.round(v / tickM) * tickM : v);
       const maxRs = Math.max(0, ...validRs.map(snapRs));

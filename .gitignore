@@ -13,4 +13,7 @@ public/assets/aistudio/
 !.env.example
 desktop/node_modules/
 desktop/dist/
+desktop/connector/
+desktop/connector-bin/
+desktop/connector-build/
 

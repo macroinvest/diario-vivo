@@ -9,7 +9,7 @@ on:
       app_version:
         description: 'Versão do instalador (ex: 1.0.0, 1.0.1 — deixe vazio para usar a do package.json)'
         required: false
-        default: '1.0.2'
+        default: '1.0.3'
         type: string
       publish_release:
         description: 'Publicar Release no GitHub para ativar Auto-Update?'
@@ -51,6 +51,25 @@ jobs:
             npm version $env:MANUAL_VER --no-git-tag-version --allow-same-version
             Write-Host "Versão definida manualmente para v$($env:MANUAL_VER)"
           }
+
+      - name: Setup Python 3.12 (for Native Windows Connector)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build Native Windows Connector (diario-vivo-connector.exe)
+        working-directory: .
+        shell: pwsh
+        run: |
+          node --experimental-strip-types desktop/scripts/export-connector.mjs
+          python -m pip install --upgrade pip --no-cache-dir
+          python -m pip install --no-cache-dir comtypes pyinstaller
+          New-Item -ItemType Directory -Force -Path desktop/connector-bin | Out-Null
+          python -m PyInstaller --onefile --noconsole --clean --name diario-vivo-connector --distpath desktop/connector-bin --workpath desktop/connector-build --specpath desktop/connector-build --hidden-import comtypes --hidden-import comtypes.client --hidden-import comtypes.automation --hidden-import comtypes.server --hidden-import comtypes.server.localserver desktop/connector/diario_vivo_connector.py
+          if (-not (Test-Path "desktop/connector-bin/diario-vivo-connector.exe")) {
+            throw "Falha ao compilar diario-vivo-connector.exe"
+          }
+          Get-Item "desktop/connector-bin/diario-vivo-connector.exe" | Select-Object Name, Length
 
       - name: Install Electron desktop dependencies
         run: npm install --no-audit --no-fund

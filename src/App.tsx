@@ -85,6 +85,7 @@ function DiarioVivoShell() {
   const [operations, setOperations] = useState<Operation[]>([]);
   const [checkins, setCheckins] = useState<Checkin[]>([]);
   const [loadingData, setLoadingData] = useState(false);
+  const [workspaceReady, setWorkspaceReady] = useState(false);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
 
@@ -185,6 +186,7 @@ function DiarioVivoShell() {
       setActiveWsId('');
       setOperations([]);
       setCheckins([]);
+      setWorkspaceReady(false);
       setConnectionError(null);
       return;
     }
@@ -192,6 +194,7 @@ function DiarioVivoShell() {
     let cancelled = false;
     const bootstrap = async () => {
       setLoadingData(true);
+      setWorkspaceReady(false);
       setConnectionError(null);
       try {
         await ensureFirestoreOnline();
@@ -203,11 +206,19 @@ function DiarioVivoShell() {
           await setActiveWorkspacePref(user.uid, saved.id).catch(() => undefined);
         }
         if (cancelled) return;
-        setWorkspaces(wsList);
         const savedWsPref = localStorage.getItem(`diariovivo:ws:${user.uid}`);
         const initialWs = wsList.find((w) => w.id === savedWsPref)?.id ?? wsList[0].id;
+        const [ops, chks] = await Promise.all([
+          listOperations(user.uid, initialWs),
+          listCheckins(user.uid, initialWs),
+        ]);
+        if (cancelled) return;
+        setWorkspaces(wsList);
         setActiveWsId(initialWs);
-        await loadWorkspaceData(user.uid, initialWs);
+        setOperations(ops);
+        setCheckins(chks);
+        setSelectedReplayId(ops[0]?.id ?? null);
+        setWorkspaceReady(true);
       } catch (err) {
         if (!cancelled) {
           const msg = formatFirestoreErrorForUser(err);
@@ -222,7 +233,7 @@ function DiarioVivoShell() {
     return () => {
       cancelled = true;
     };
-  }, [authReady, user, loadWorkspaceData, notify, retryNonce]);
+  }, [authReady, user, notify, retryNonce]);
 
   const activeWorkspace = workspaces.find((w) => w.id === activeWsId) ?? workspaces[0];
 
@@ -231,9 +242,11 @@ function DiarioVivoShell() {
     setActiveWsId(wsId);
     localStorage.setItem(`diariovivo:ws:${user.uid}`, wsId);
     setLoadingData(true);
+    setWorkspaceReady(false);
     try {
       await loadWorkspaceData(user.uid, wsId);
       await setActiveWorkspacePref(user.uid, wsId).catch(() => undefined);
+      setWorkspaceReady(true);
     } finally {
       setLoadingData(false);
     }
@@ -763,9 +776,9 @@ function DiarioVivoShell() {
 
       {/* Main Content */}
       <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 sm:px-6 py-5">
-        {loadingData && !activeWorkspace ? (
+        {!connectionError && (loadingData || !workspaceReady) ? (
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11161E] p-10 text-center text-sm text-slate-500">
-            Preparando seu workspace na nuvem...
+            Carregando seu workspace e operações...
           </div>
         ) : !activeWorkspace && connectionError ? (
           <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 dark:bg-amber-500/5 p-8 text-center space-y-3 max-w-lg mx-auto my-8">

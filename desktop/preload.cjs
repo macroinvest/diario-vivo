@@ -25,6 +25,12 @@ contextBridge.exposeInMainWorld('diarioDesktop', {
   startGoogleSignIn: () => ipcRenderer.invoke('desktop:google-sign-in'),
   cancelGoogleSignIn: () => ipcRenderer.invoke('desktop:cancel-google-sign-in'),
 
+  getConnectorStatus: () => ipcRenderer.invoke('desktop:get-connector-status'),
+  restartConnector: () => ipcRenderer.invoke('desktop:restart-connector'),
+
+  getWindowDisplay: () => ipcRenderer.invoke('desktop:get-window-display'),
+  minimizeWindow: () => ipcRenderer.invoke('desktop:minimize-window'),
+
   onUpdateStatus: (callback) => {
     if (typeof callback !== 'function') return () => {};
     const listener = (_event, state) => {

@@ -192,8 +192,8 @@ export function isBoletaRowOccludedBuffer(
     const baseRightMeanLuma = rightTotal > 0 ? baseRightLumaSum / rightTotal : 0;
     const rightWindowCovered =
       baseMeanLuma < 105 &&
-      (rightBrightRatio >= 0.16 || (baseRightMeanLuma < 85 && rightMeanLuma >= 145));
-    return { occluded: leftDiff >= 0.38 || rightWindowCovered, ratioFull, leftDiff };
+      (rightBrightRatio >= 0.28 || (baseRightMeanLuma < 85 && rightMeanLuma >= 158));
+    return { occluded: leftDiff >= 0.45 || rightWindowCovered, ratioFull, leftDiff };
   }
   const meanLuma = lumaSum / totalPx;
   const fullBrightRatio = fullBrightNeutralNew / totalPx;
@@ -269,7 +269,7 @@ export function parseQtdText(
     return { state: pillSide, qty: q, normalized: `${q}${pillSide[0]}*` };
   }
 
-  if (['-', '–', '—', '--', '0'].includes(normalized) && meanL < 120) {
+  if (['-', '–', '—', '--', '0'].includes(normalized) && pillSide === null && meanL < 220) {
     return { state: 'ZERADO', qty: 0, normalized };
   }
 
@@ -278,10 +278,10 @@ export function parseQtdText(
   }
 
   if (ZERO_TOKENS.has(normalized)) {
-    if (!isWide && hasBaseline && ratio > 0.75) {
+    if (!isWide && hasBaseline && ratio > 0.78) {
       return { state: 'OCCLUDED', qty: null, normalized: 'OCCLUDED' };
     }
-    if (meanL < 115 && pillSide === null) {
+    if (pillSide === null && meanL < 200) {
       return { state: 'ZERADO', qty: 0, normalized: normalized || '-' };
     }
     return { state: 'UNKNOWN', qty: null, normalized: normalized || 'OCCLUDED' };

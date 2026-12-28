@@ -9,6 +9,11 @@ files:
   - desktop.config.json
   - package.json
 asar: true
+extraResources:
+  - from: connector-bin
+    to: connector
+    filter:
+      - "**/*"
 forceCodeSigning: false
 win:
   target:

@@ -69,7 +69,6 @@ import {
   ROI_KIND_META,
 } from '../utils/sensorRoi.ts';
 import {
-  captureVideoFrameSnapshot,
   extractVideoRoiImageData,
   isPlausiblePrice,
   shouldRejectUnconfirmedOcrOpen,
@@ -122,8 +121,6 @@ import {
   POST_ANSWER_TAIL_MS,
   PRE_ROLL_TARGET_MS,
   shortenLiveQuestion,
-  shouldRotatePreRoll,
-  shouldStartStandbyB,
 } from '../utils/postTradeWorkflow.ts';
 import { formatDuration, formatMoney, getTickSize, makeSafeId, parseProfitText, roundHalfUp } from '../utils/tradingMath.ts';
 import {
@@ -167,10 +164,10 @@ import {
 import {
   computeRoiChangeHash,
   decodeBase64RgbaBuffer,
+  filterPlausibleHighFreqMoney,
   filterPlausibleHighFreqPrices,
   HighFreqFrameQueue,
   mapSlotRoiToWindowsRect,
-  mergeHighFreqExcursionsIntoOperation,
   pickMatchingWindowsMonitor,
   type HighFreqDecodedSample,
   type HighFreqRoiKind,
@@ -579,14 +576,12 @@ export function AoVivoView({
   const ocrAssetRef = useRef(ocrAsset);
   const readingInFlightRef = useRef(false);
   const ocrWorkerRef = useRef<LocalOcrWorker | null>(null);
-  const boletaSnapshotCanvasRef = useRef<Map<number, HTMLCanvasElement>>(new Map());
   const qtdBaselineRef = useRef<RgbaBuffer | null>(null);
   const flatRdHistRef = useRef<Array<{ ms: number; value: number }>>([]);
   const lastClosedTradeMsRef = useRef<number | null>(null);
   const lastRdReadMsRef = useRef(0);
   const priorFeeCtRef = useRef<number | null>(null);
   const preEntryBufRef = useRef<PreEntryBufferItem[]>([]);
-  const lastPreBufMsRef = useRef(0);
   const tradeKeyframesRef = useRef<TradeKeyframe[]>([]);
   const savedMepPtsRef = useRef<number | null>(null);
   const savedMenPtsRef = useRef<number | null>(null);
@@ -605,6 +600,7 @@ export function AoVivoView({
   const peakRecordedScreensRef = useRef(0);
   const voiceEnabledRef = useRef(voiceEnabled);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const speechUnsupportedRef = useRef(false);
   const micStreamRef = useRef<MediaStream | null>(null);
   const micMutedRef = useRef(micMuted);
   const manualMicWantRef = useRef(false);
@@ -616,12 +612,14 @@ export function AoVivoView({
     timer: number | null;
   } | null>(null);
 
-  // Optional Profit Pro RTD Local Bridge (http://127.0.0.1:8765/rtd)
+  // Optional Profit Pro RTD Local Bridge (http://127.0.0.1:8765/rtd) — enabled by default in Windows Desktop app (native bundled connector)
   const [rtdEnabled, setRtdEnabled] = useState<boolean>(() => {
     try {
-      return window.localStorage.getItem('dv_rtd_bridge_enabled') === '1';
+      const saved = window.localStorage.getItem('dv_rtd_bridge_enabled');
+      if (saved === null) return isDesktopApp();
+      return saved === '1';
     } catch {
-      return false;
+      return isDesktopApp();
     }
   });
   const [rtdStatus, setRtdStatus] = useState<'off' | 'connecting' | 'connected' | 'offline'>('off');
@@ -653,6 +651,17 @@ export function AoVivoView({
   const desktopMode = isDesktopApp();
   const [desktopDisplays, setDesktopDisplays] = useState<DesktopDisplaySource[]>([]);
   const [desktopReplaysDir, setDesktopReplaysDir] = useState<string>('');
+  const [windowDisplayId, setWindowDisplayId] = useState<string | null>(null);
+  const [restartingConnector, setRestartingConnector] = useState(false);
+  const [revealedExtraSlots, setRevealedExtraSlots] = useState<number[]>([]);
+  const [autoMinimizeOnStart, setAutoMinimizeOnStart] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('dv_desktop_auto_minimize');
+      return saved === null ? true : saved === '1';
+    } catch {
+      return true;
+    }
+  });
   const desktopAutoConnectedWsRef = useRef<string>('');
   const [detectedExportFile, setDetectedExportFile] = useState<{
     name: string;
@@ -1112,25 +1121,6 @@ export function AoVivoView({
     []
   );
 
-  // Pre-roll while waiting flat records ONLY the primary monitor (1–2 lightweight VP8 encoders instead of 8!)
-  // Auxiliary monitors automatically start recording inside startAutoRecorder() the instant a trade opens.
-  const createRecorderBank = useCallback((): PreRollBank | null => {
-    const activeScreens = screensRef.current
-      .filter((s) => s.stream.getVideoTracks().some((t) => t.readyState === 'live'))
-      .sort((a, b) => a.slot - b.slot);
-    if (activeScreens.length === 0) return null;
-    const primarySlot = pickPrimaryRecordingSlot(
-      sensorSlotsRef.current,
-      activeScreens.map((s) => s.slot)
-    );
-    const primaryScreen = activeScreens.find((s) => s.slot === primarySlot) ?? activeScreens[0];
-    const recorders = new Map<number, ActiveSlotRecorder>();
-    const entry = createSlotRecorderEntry(primaryScreen, true);
-    if (entry) recorders.set(primaryScreen.slot, entry);
-    if (recorders.size === 0) return null;
-    return { startedMs: Date.now(), recorders };
-  }, [createSlotRecorderEntry]);
-
   const startSlotRecorder = useCallback(
     (screen: CapturedScreen, isPrimary: boolean): boolean => {
       if (multiRecordersRef.current.has(screen.slot)) return true;
@@ -1347,44 +1337,12 @@ export function AoVivoView({
     [pushFeed]
   );
 
-  // Lightweight 20s staggered A/B pre-roll scheduler while session is active & flat
+  // Idle dual A/B pre-roll recording disabled to prevent heavy CPU encoding while flat.
+  // Recording starts cleanly on demand the instant a trade opens (inside startAutoRecorder).
   useEffect(() => {
-    if (!sessionActive || screens.length === 0) {
-      stopPreRollBanks();
-      return;
-    }
-    const maintainPreRoll = () => {
-      if (
-        !sessionActiveRef.current ||
-        trackedRef.current.inPosition ||
-        pendingPostTradeRef.current ||
-        hasActiveRecorder()
-      ) {
-        return;
-      }
-      const now = Date.now();
-      if (!preRollARef.current) {
-        preRollARef.current = createRecorderBank();
-      }
-      const aAge = preRollARef.current ? now - preRollARef.current.startedMs : null;
-      const bAge = preRollBRef.current ? now - preRollBRef.current.startedMs : null;
-      if (shouldStartStandbyB(aAge, Boolean(preRollBRef.current), PRE_ROLL_TARGET_MS)) {
-        preRollBRef.current = createRecorderBank();
-      } else if (shouldRotatePreRoll(aAge, bAge, PRE_ROLL_TARGET_MS)) {
-        discardRecorderBank(preRollARef.current);
-        preRollARef.current = preRollBRef.current;
-        preRollBRef.current = createRecorderBank();
-      }
-      const readyNow = Boolean(
-        (preRollARef.current && now - preRollARef.current.startedMs >= PRE_ROLL_TARGET_MS) ||
-          (preRollBRef.current && now - preRollBRef.current.startedMs >= PRE_ROLL_TARGET_MS)
-      );
-      setPreRollReady(readyNow);
-    };
-    maintainPreRoll();
-    const id = window.setInterval(maintainPreRoll, 2000);
-    return () => window.clearInterval(id);
-  }, [sessionActive, screens.length, createRecorderBank, discardRecorderBank, hasActiveRecorder, stopPreRollBanks]);
+    stopPreRollBanks();
+    setPreRollReady(false);
+  }, [sessionActive, screens.length, stopPreRollBanks]);
 
   // Sequential, non-overloading background AI Ficha auto-fill dispatcher
   const pumpBackgroundAiQueue = useCallback(() => {
@@ -1538,14 +1496,24 @@ export function AoVivoView({
       return false;
     }
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-        video: false,
-      });
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+          video: false,
+        });
+      } catch (constraintErr) {
+        const cName = constraintErr instanceof Error ? constraintErr.name : '';
+        if (cName === 'OverconstrainedError' || cName === 'ConstraintNotSatisfiedError' || cName === 'TypeError') {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        } else {
+          throw constraintErr;
+        }
+      }
       micStreamRef.current = stream;
       setMicStreamActive(true);
       setMicMuted(false);
@@ -1558,13 +1526,18 @@ export function AoVivoView({
         });
       });
       syncAllRecorderAudio();
-      pushFeed('sistema', 'Microfone conectado — áudio gravado no replay e transcrito ao vivo.');
+      pushFeed('sistema', 'Microfone conectado — áudio gravado no replay.');
       return true;
     } catch (err) {
+      const errName = err instanceof Error ? err.name : '';
       const raw = err instanceof Error ? err.message : String(err ?? '');
-      const msg = raw.toLowerCase().includes('denied') || raw.toLowerCase().includes('notallowed')
-        ? 'Permissão de microfone negada no navegador. Libere o cadeado da barra de endereço para gravar e transcrever sua voz.'
-        : 'Não foi possível acessar o microfone. Verifique se há um mic conectado no Windows.';
+      const low = raw.toLowerCase();
+      const msg =
+        errName === 'NotAllowedError' || errName === 'PermissionDeniedError' || low.includes('denied') || low.includes('notallowed')
+          ? 'Permissão de microfone negada. Libere o acesso ao microfone nas configurações do Windows / navegador.'
+          : errName === 'NotFoundError' || errName === 'DevicesNotFoundError' || low.includes('not found')
+            ? 'Nenhum microfone detectado no Windows. Conecte um headset/microfone e clique em Mic.'
+            : 'Não foi possível acessar o microfone. Verifique se ele não está em uso exclusivo por outro app.';
       setMicError(msg);
       setMicStreamActive(false);
       notify(msg, 'warn');
@@ -1947,15 +1920,19 @@ export function AoVivoView({
 
     const bootstrapDesktop = async () => {
       try {
-        const [info, displays] = await Promise.all([
+        const [info, displays, winDisp] = await Promise.all([
           desktopApi.getInfo().catch(() => null),
           desktopApi.listDisplays().catch(() => []),
+          desktopApi.getWindowDisplay ? desktopApi.getWindowDisplay().catch(() => null) : Promise.resolve(null),
         ]);
         if (cancelled) return;
         if (info?.replaysRootDir) {
           setDesktopReplaysDir(info.replaysRootDir);
         }
         setDesktopDisplays(displays);
+        if (winDisp?.displayId) {
+          setWindowDisplayId(winDisp.displayId);
+        }
 
         if (desktopAutoConnectedWsRef.current === workspace.id || displays.length === 0) {
           return;
@@ -1992,10 +1969,32 @@ export function AoVivoView({
     };
 
     void bootstrapDesktop();
+    const refreshWinDisp = () => {
+      if (desktopApi.getWindowDisplay) {
+        void desktopApi
+          .getWindowDisplay()
+          .then((d) => {
+            if (!cancelled && d?.displayId) setWindowDisplayId(d.displayId);
+          })
+          .catch(() => undefined);
+      }
+    };
+    window.addEventListener('focus', refreshWinDisp);
+    window.addEventListener('resize', refreshWinDisp);
     return () => {
       cancelled = true;
+      window.removeEventListener('focus', refreshWinDisp);
+      window.removeEventListener('resize', refreshWinDisp);
     };
   }, [workspace.id, connectDesktopSlot, notify, pushFeed]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('dv_desktop_auto_minimize', autoMinimizeOnStart ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  }, [autoMinimizeOnStart]);
 
   const handleSaveSlotConfig = useCallback(
     async (updated: SensorSlotConfig) => {
@@ -2239,18 +2238,8 @@ export function AoVivoView({
         setLiveKeyframeCount(selectBestAuditKeyframes(tradeKeyframesRef.current, 6).length);
       };
 
-      // Flat: maintain a lightweight rolling pre-entry buffer (~1 frame every 5s, last 4 frames)
+      // Skip periodic full-screen 1280px JPEG captures while flat to save CPU/RAM during live trading
       if (!prev.inPosition && !next.inPosition) {
-        if (screensRef.current.length > 0 && nowMs - lastPreBufMsRef.current >= 5000) {
-          const snap = captureCompositeFrameNow();
-          if (snap) {
-            lastPreBufMsRef.current = nowMs;
-            preEntryBufRef.current = [
-              ...preEntryBufRef.current.slice(-3),
-              { ms: nowMs, capturedAt: iso, imageDataUrl: snap },
-            ];
-          }
-        }
         return;
       }
 
@@ -2362,38 +2351,24 @@ export function AoVivoView({
       const nowMs = Date.now();
       const iso = nowIso();
 
-      // Freeze ONE synchronized canvas snapshot per distinct boleta video slot (<2ms)
-      // so Qtd, Res. Aberto, Médio, Bid/Ask, and Res. do Dia are all read from the exact same millisecond.
+      // Read directly from each <video> element's ROI pixels instead of copying full 1080p/1440p frames every tick!
       const raTarget = findBoletaRoi(slots, 'res_aberto');
       const rdTarget = findBoletaRoi(slots, 'res_dia');
       const medTarget = findBoletaRoi(slots, 'medio');
       const baTarget = findBoletaRoi(slots, 'bid_ask');
       const ultimoTarget = findBoletaRoi(slots, 'ultimo');
 
-      const frozenBySlot = new Map<number, OcrFrameSource>();
-      const freezeSlot = (slotNum: 1 | 2 | 3 | 4 | undefined): OcrFrameSource | null => {
+      const getSlotVideo = (slotNum: 1 | 2 | 3 | 4 | undefined): OcrFrameSource | null => {
         if (slotNum == null) return null;
-        const cachedSnap = frozenBySlot.get(slotNum);
-        if (cachedSnap) return cachedSnap;
-        const vid = getVideoForBoletaSlot(slotNum);
-        if (!vid) return null;
-        const reuse = boletaSnapshotCanvasRef.current.get(slotNum) ?? null;
-        const snap = captureVideoFrameSnapshot(vid, reuse);
-        if (snap) {
-          boletaSnapshotCanvasRef.current.set(slotNum, snap);
-          frozenBySlot.set(slotNum, snap);
-          return snap;
-        }
-        frozenBySlot.set(slotNum, vid);
-        return vid;
+        return getVideoForBoletaSlot(slotNum);
       };
 
-      const qtdSource = freezeSlot(qtdTarget.slot.slot) ?? qtdVideo;
-      const raSource = freezeSlot(raTarget?.slot.slot);
-      const rdSource = freezeSlot(rdTarget?.slot.slot);
-      const medSource = freezeSlot(medTarget?.slot.slot);
-      const baSource = freezeSlot(baTarget?.slot.slot);
-      const ultimoSource = freezeSlot(ultimoTarget?.slot.slot);
+      const qtdSource = getSlotVideo(qtdTarget.slot.slot) ?? qtdVideo;
+      const raSource = getSlotVideo(raTarget?.slot.slot);
+      const rdSource = getSlotVideo(rdTarget?.slot.slot);
+      const medSource = getSlotVideo(medTarget?.slot.slot);
+      const baSource = getSlotVideo(baTarget?.slot.slot);
+      const ultimoSource = getSlotVideo(ultimoTarget?.slot.slot);
 
       const preferReplayRtd = /replay|sim/i.test(ws.name || '') || modeRef.current === 'TREINO';
       const rtdFresh =
@@ -2404,15 +2379,9 @@ export function AoVivoView({
         ? selectRtdQuoteForAsset(rtdLatestPayloadRef.current, activeAsset, preferReplayRtd)
         : null;
       const rtdHasPrice = rtdSel?.quote.ult != null && Number.isFinite(rtdSel.quote.ult) && rtdSel.quote.ult > 0;
-      const feeAlreadyKnown =
-        priorFeeCtRef.current != null ||
-        cur.openFeeSamples.length >= 2 ||
-        Number(ws.profit_taxa_sim_ct ?? 0) > 0;
-      // Slow 28-char Bid/Ask OCR is only needed until fee is learned, on periodic anchor frames (every 8th),
-      // or when Res. Aberto / Médio are absent. Skipping it on routine ticks speeds up OCR ~2.5x!
+      // Skip slow Bid/Ask OCR whenever BOTH Res. Aberto and Médio ROIs are calibrated (only runs as fallback if raOut misses)
       const shouldReadBidAskInPos =
-        Boolean(baTarget && baSource) &&
-        (!feeAlreadyKnown || !raTarget || !medTarget || cur.readsCount % 8 === 0);
+        Boolean(baTarget && baSource) && (!raTarget || !medTarget);
       const fastLastPass = Boolean(raTarget && medTarget);
 
       // While ALREADY in position, run Qtd + Res. Aberto + Médio (+ optional fast LAST / throttled Bid-Ask)
@@ -2451,11 +2420,23 @@ export function AoVivoView({
       setLastQtdRaw(qtdRes.raw || qtdRes.state);
 
       if (qtdRes.state === 'OCCLUDED') {
-        setOcrOccluded(true);
-        setAiError(null);
-        return;
+        if (!cur.inPosition) {
+          setOcrOccluded(true);
+          setAiError(null);
+          return;
+        }
+        // While in position, don't stall forever on transient OCCLUDED — check Res. Aberto before holding
+        const fallbackRa = preRaOut ?? (raTarget && raSource ? await worker.readMoney(raSource, raTarget.roi) : null);
+        if (fallbackRa?.value == null || Math.abs(fallbackRa.value) >= 0.05) {
+          setOcrOccluded(true);
+          setAiError(null);
+          return;
+        }
+        setOcrOccluded(false);
+        qtdRes = { ...qtdRes, state: 'ZERADO', qty: 0, raw: 'OCCLUDED_FLAT' };
+      } else {
+        setOcrOccluded(false);
       }
-      setOcrOccluded(false);
 
       // Auto-learn ZERADO baseline from the same frozen frame on first confirmed flat read
       if (!qtdBaselineRef.current && !cur.inPosition && qtdRes.state === 'ZERADO') {
@@ -2676,29 +2657,32 @@ export function AoVivoView({
           }
         }
       } else if (!isOpenQtd && cur.inPosition) {
-        if (qtdRes.state === 'UNKNOWN') {
-          // Ambiguous OCR frame while open: hold current state, never close falsely
+        const raCheck =
+          preRaOut ??
+          (raTarget && raSource
+            ? await worker.readMoney(raSource, raTarget.roi)
+            : { value: null, raw: '' });
+        raRes = raCheck;
+        const medBlank = !medTarget || !medSource || preMedOut?.value == null;
+        const unknownLooksFlat =
+          qtdRes.state === 'UNKNOWN' &&
+          qtdRes.pillSide === null &&
+          ((raRes.value != null && Math.abs(raRes.value) < 0.05) || (raRes.value == null && medBlank));
+
+        if (qtdRes.state === 'UNKNOWN' && !unknownLooksFlat) {
+          // Ambiguous OCR frame with active pill or non-zero Res. Aberto: hold position safely
           emPosicao = true;
-          raRes = preRaOut ?? (raTarget && raSource ? await worker.readMoney(raSource, raTarget.roi) : { value: null, raw: '' });
         } else {
-          // Reuse Res. Aberto from the parallel batch and read Res. do Dia immediately (zero redundant RA OCR!)
-          const [raOut, rdClose] = await Promise.all([
-            preRaOut
-              ? Promise.resolve(preRaOut)
-              : raTarget && raSource
-                ? worker.readMoney(raSource, raTarget.roi)
-                : Promise.resolve<{ value: number | null; raw: string }>({ value: null, raw: '' }),
+          // Confirmed flat or blank UNKNOWN with no pill & zero/blank RA/Médio: read Res. do Dia and close cleanly
+          emPosicao = false;
+          const rdClose =
             rdTarget && rdSource
-              ? worker.readMoney(rdSource, rdTarget.roi)
-              : Promise.resolve<{ value: number | null; raw: string }>({ value: null, raw: '' }),
-          ]);
-          raRes = raOut;
-          // Cross-debounce Qtd × Res. Aberto: 2 reads when BOTH Qtd=ZERADO & RA==0 (saves ~350ms on back-to-back trades),
-          // 10 reads if RA still non-zero, 4 reads if RA unavailable.
+              ? await worker.readMoney(rdSource, rdTarget.roi)
+              : { value: null, raw: '' };
           if (raRes.value != null) {
-            closeDebounceNeeded = Math.abs(raRes.value) < 0.05 ? 2 : 10;
+            closeDebounceNeeded = Math.abs(raRes.value) < 0.05 ? 2 : 3;
           } else {
-            closeDebounceNeeded = 4;
+            closeDebounceNeeded = 2;
           }
           if (rdClose.value != null) {
             const safeRd =
@@ -2740,7 +2724,7 @@ export function AoVivoView({
         precoAtual != null ? `Last=${precoAtual}${lastTag}` : '',
       ].filter(Boolean);
 
-      // High-frequency Res. Aberto (R$) min/max observed between main OCR cycles (before partials)
+      // High-frequency Res. Aberto (R$) min/max observed between main OCR cycles (filtered against spikes & sign-flips)
       let hfRaMin: number | null = null;
       let hfRaMax: number | null = null;
       if (emPosicao && !cur.hadPartial) {
@@ -2749,11 +2733,19 @@ export function AoVivoView({
           lastOcrPollMsRef.current > 0 ? lastOcrPollMsRef.current - 150 : nowMs - 2000
         );
         const hfRaInWin = hfSamplesRef.current.res_aberto
-          .filter((s) => s.tsMs >= hfRaWinStart && s.tsMs <= nowMs + 50 && Number.isFinite(s.value))
-          .map((s) => s.value);
+          .filter((s) => s.tsMs >= hfRaWinStart && s.tsMs <= nowMs + 50 && Number.isFinite(s.value));
         if (hfRaInWin.length > 0) {
-          hfRaMin = Math.min(...hfRaInWin);
-          hfRaMax = Math.max(...hfRaInWin);
+          const validHfRa = filterPlausibleHighFreqMoney({
+            samples: hfRaInWin,
+            maxContratos: cur.maxContratos ?? (qtdRes.qty || 1),
+            ativoBase: activeAsset,
+            workspace: ws,
+            refMoney: raRes.value ?? cur.lastResultadoAberto ?? null,
+          });
+          if (validHfRa.length > 0) {
+            hfRaMin = Math.min(...validHfRa);
+            hfRaMax = Math.max(...validHfRa);
+          }
         }
       }
 
@@ -2876,6 +2868,8 @@ export function AoVivoView({
       }
 
       if (step.opened) {
+        // Clear any stale high-frequency samples from before this trade opened
+        hfSamplesRef.current = { ultimo: [], res_aberto: [] };
         // Snapshot Profit Pro RTD market context right at entry for zero-token Ficha Técnica auto-fill
         tradeEntryRtdPayloadRef.current =
           rtdEnabledRef.current && nowMs - rtdLastOkMsRef.current < 2500
@@ -2970,10 +2964,7 @@ export function AoVivoView({
 
         const beforeReportCrop = reportBeforeCropRef.current;
         reportBeforeCropRef.current = null;
-        const closedTradeStartMs = prevStateForKf.startedMs ?? nowMs - 60_000;
-        const closedTradeEndMs = nowMs;
-        const closedTradeMaxCtrs = prevStateForKf.maxContratos ?? draftToSave.corretora?.qtd ?? 1;
-        const closedTradeHadPartial = prevStateForKf.hadPartial;
+        hfSamplesRef.current = { ultimo: [], res_aberto: [] };
 
         // Persist closed trade asynchronously so Firestore network RTT (300-1200ms) NEVER blocks
         // the live OCR sensor from catching a back-to-back trade opening 1-2s later!
@@ -2987,30 +2978,6 @@ export function AoVivoView({
               // Keep recording + listening until 10s AFTER the trader answers the post-trade question!
               beginPostTradeWindow(created);
               pushFeed('sistema', 'Aguardando resposta pós-trade (gravação encerra 10s após sua resposta).');
-              // Flush any final high-frequency LAST / Res. Aberto frames still draining right after trade close
-              if (onUpdateOperation) {
-                window.setTimeout(() => {
-                  const lastInTrade = hfSamplesRef.current.ultimo.filter(
-                    (s) => s.tsMs >= closedTradeStartMs - 250 && s.tsMs <= closedTradeEndMs + 150
-                  );
-                  const raInTrade = hfSamplesRef.current.res_aberto.filter(
-                    (s) => s.tsMs >= closedTradeStartMs - 250 && s.tsMs <= closedTradeEndMs + 150
-                  );
-                  if (lastInTrade.length > 0 || raInTrade.length > 0) {
-                    const hfPatch = mergeHighFreqExcursionsIntoOperation({
-                      op: created,
-                      lastPrices: lastInTrade,
-                      resAbertoValues: raInTrade,
-                      maxContratos: closedTradeMaxCtrs,
-                      hadPartial: closedTradeHadPartial,
-                      workspace: workspaceRef.current,
-                    });
-                    if (hfPatch) {
-                      void onUpdateOperation(created.id, hfPatch);
-                    }
-                  }
-                }, 480);
-              }
               // Fire 3-Layer Official Profit MEP/MEN Audit asynchronously (Camada 1 UIA -> Camada 2 Visual Report Crop)
               void runPostTradeOfficialAudit(created, beforeReportCrop);
             }
@@ -3045,12 +3012,10 @@ export function AoVivoView({
     void readLocalOcrOnce();
   }, [readLocalOcrOnce]);
 
-  // Continuous live sensor loop: 60ms while in position (8–12 Hz synchronized parallel OCR), 120ms flat (0ms pixel-diff fast-path)
+  // Balanced live sensor loop: 320ms while in position, 450ms flat (keeps Profit Pro responsive)
   useEffect(() => {
     if (!sessionActive || !aiEnabled || screens.length === 0) return;
-    // Pre-warm parallel Tesseract Web Workers while flat (4 if optional LAST ROI is calibrated, else 3)
-    const desiredWorkers = findBoletaRoi(sensorSlotsRef.current, 'ultimo') ? 4 : 3;
-    void getOrCreateOcrWorker().warmupPool(desiredWorkers);
+    void getOrCreateOcrWorker().warmupPool(2);
     let cancelled = false;
     let timerId: number | null = null;
     const tick = async () => {
@@ -3059,12 +3024,11 @@ export function AoVivoView({
         await readLocalOcrOnce();
       }
       if (!cancelled) {
-        const rtdAlive = rtdEnabledRef.current && Date.now() - rtdLastOkMsRef.current < 1800;
-        const nextDelay = trackedRef.current.inPosition ? (rtdAlive ? 150 : 75) : 140;
+        const nextDelay = trackedRef.current.inPosition ? 320 : 450;
         timerId = window.setTimeout(() => void tick(), nextDelay);
       }
     };
-    timerId = window.setTimeout(() => void tick(), 100);
+    timerId = window.setTimeout(() => void tick(), 150);
     return () => {
       cancelled = true;
       if (timerId != null) window.clearTimeout(timerId);
@@ -3190,8 +3154,14 @@ export function AoVivoView({
     let cancelled = false;
     let rafId: number | null = null;
     const activeRvfcCleanups: Array<() => void> = [];
+    const lastSampleMsByKind: Record<HighFreqRoiKind, number> = { ultimo: 0, res_aberto: 0 };
 
     const sampleKindFromVideo = (kind: HighFreqRoiKind) => {
+      // Only sample high-freq ROIs while IN POSITION (~8 Hz throttled), 0 Hz while flat
+      if (!trackedRef.current.inPosition) return;
+      const nowPerf = performance.now();
+      if (nowPerf - lastSampleMsByKind[kind] < 120) return;
+      lastSampleMsByKind[kind] = nowPerf;
       // Skip duplicate browser work if native Windows 120-200 Hz Turbo is actively streaming
       if (hfTurboEnabledRef.current && bridgeReachableRef.current && hfActualHzRef.current >= 45) {
         return;
@@ -3430,9 +3400,10 @@ export function AoVivoView({
 
   const startVoiceRecognition = useCallback(
     (showToast = false) => {
-      if (recognitionRef.current) return;
+      if (recognitionRef.current || speechUnsupportedRef.current) return;
       const Ctor = getSpeechRecognitionCtor();
       if (!Ctor) {
+        speechUnsupportedRef.current = true;
         if (showToast) {
           notify('Seu navegador não suporta ditado por voz ao vivo. Use Chrome ou Edge.', 'warn');
         }
@@ -3475,10 +3446,20 @@ export function AoVivoView({
           }
         };
         rec.onerror = (evt) => {
-          if (evt.error === 'not-allowed' || evt.error === 'service-not-allowed') {
+          if (evt.error === 'not-allowed' || evt.error === 'service-not-allowed' || evt.error === 'audio-capture') {
+            speechUnsupportedRef.current = true;
             manualMicWantRef.current = false;
-            setMicError('Permissão de microfone bloqueada para transcrição de voz.');
-            if (showToast) notify(`Microfone: ${evt.error}. Verifique a permissão de áudio.`, 'warn');
+            setMicError('Permissão ou captura de microfone indisponível para transcrição de voz.');
+            if (showToast) notify(`Microfone: ${evt.error}. Verifique a permissão de áudio no Windows.`, 'warn');
+          } else if (evt.error === 'network') {
+            speechUnsupportedRef.current = true;
+            manualMicWantRef.current = false;
+            const msg = isDesktopApp()
+              ? 'Mic conectado para gravação no replay (ditado ao vivo requer Chrome/Edge).'
+              : 'Ditado ao vivo indisponível (erro de rede do serviço de voz). O áudio continua sendo gravado no replay.';
+            setMicError(msg);
+            pushFeed('sistema', msg);
+            if (showToast) notify(msg, 'warn');
           } else if (evt.error !== 'no-speech' && evt.error !== 'aborted') {
             if (showToast) notify(`Microfone: ${evt.error}.`, 'warn');
           }
@@ -3488,9 +3469,18 @@ export function AoVivoView({
           setMicListening(false);
           recognitionRef.current = null;
           // Auto-restart continuous dictation after Chrome's silent timeout while session is active
-          if ((sessionActiveRef.current || manualMicWantRef.current) && !micMutedRef.current) {
+          if (
+            !speechUnsupportedRef.current &&
+            (sessionActiveRef.current || manualMicWantRef.current) &&
+            !micMutedRef.current
+          ) {
             window.setTimeout(() => {
-              if ((sessionActiveRef.current || manualMicWantRef.current) && !micMutedRef.current && !recognitionRef.current) {
+              if (
+                !speechUnsupportedRef.current &&
+                (sessionActiveRef.current || manualMicWantRef.current) &&
+                !micMutedRef.current &&
+                !recognitionRef.current
+              ) {
                 startVoiceRecognition(false);
               }
             }, 600);
@@ -3523,6 +3513,8 @@ export function AoVivoView({
       savedMenPtsRef.current = null;
       setLiveKeyframeCount(0);
       flatRdHistRef.current = [];
+      hfSamplesRef.current = { ultimo: [], res_aberto: [] };
+      speechUnsupportedRef.current = false;
       lastClosedTradeMsRef.current = null;
       lastRdReadMsRef.current = 0;
       setLastQtdRaw('');
@@ -3557,6 +3549,17 @@ export function AoVivoView({
       const [micOk] = await Promise.all([micPromise, capturePromise]);
       if (micOk && sessionActiveRef.current && !micMutedRef.current) {
         startVoiceRecognition(false);
+      }
+      // Option A: in Desktop mode, minimize Diário Vivo automatically on session start so the boleta is never covered
+      if (desktopMode && autoMinimizeOnStart && findBoletaRoi(sensorSlotsRef.current, 'qtd')) {
+        const dApi = getDesktopApi();
+        if (dApi?.minimizeWindow) {
+          window.setTimeout(() => {
+            if (sessionActiveRef.current) {
+              void dApi.minimizeWindow?.();
+            }
+          }, 350);
+        }
       }
     } else {
       sessionActiveRef.current = false;
@@ -3627,6 +3630,7 @@ export function AoVivoView({
 
   const toggleMic = async () => {
     if (!micStreamRef.current || !micStreamRef.current.getAudioTracks().some((t) => t.readyState === 'live')) {
+      speechUnsupportedRef.current = false;
       manualMicWantRef.current = true;
       const ok = await ensureMicStream();
       if (ok) startVoiceRecognition(true);
@@ -4247,8 +4251,28 @@ export function AoVivoView({
                 <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                   <button
                     type="button"
-                    onClick={() => setRtdEnabled((v) => !v)}
-                    title="Conectar ao Conector Local Windows (RTD 50ms + Camada 1 UIA + Camada 3 Clipboard/CSV)"
+                    onClick={() => {
+                      if (desktopMode && rtdEnabled && !bridgeReachable) {
+                        const dApi = getDesktopApi();
+                        if (dApi?.restartConnector) {
+                          setRestartingConnector(true);
+                          void dApi
+                            .restartConnector()
+                            .then((st) => {
+                              if (st?.error) notify(st.error, 'warn');
+                              else notify('Conector nativo reiniciado!', 'ok');
+                            })
+                            .finally(() => setRestartingConnector(false));
+                          return;
+                        }
+                      }
+                      setRtdEnabled((v) => !v);
+                    }}
+                    title={
+                      desktopMode
+                        ? 'Conector Windows Nativo integrado ao app Desktop (RTD 50ms + Turbo 160 Hz + UIA + Clipboard/CSV)'
+                        : 'Conectar ao Conector Local Windows (RTD 50ms + Camada 1 UIA + Camada 3 Clipboard/CSV)'
+                    }
                     className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition ${
                       rtdEnabled && rtdStatus === 'connected'
                         ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
@@ -4260,13 +4284,21 @@ export function AoVivoView({
                     }`}
                   >
                     <Radio className={`w-3 h-3 ${rtdEnabled && rtdStatus === 'connected' ? 'animate-pulse' : ''}`} />
-                    {rtdEnabled && rtdStatus === 'connected'
-                      ? `RTD ${rtdActiveSymbol ? rtdActiveSymbol.replace(/_[GF]_0$/, '') : 'OK'}${rtdLastPrice != null ? ` · ${rtdLastPrice}` : ''}`
-                      : rtdEnabled && bridgeReachable
-                        ? 'Conector OK (Clipboard/UIA)'
-                        : rtdEnabled
-                          ? 'Aguardando Conector'
-                          : 'RTD / Conector'}
+                    {restartingConnector
+                      ? 'Reiniciando Conector...'
+                      : rtdEnabled && rtdStatus === 'connected'
+                        ? `${desktopMode ? 'Nativo · ' : ''}RTD ${rtdActiveSymbol ? rtdActiveSymbol.replace(/_[GF]_0$/, '') : 'OK'}${rtdLastPrice != null ? ` · ${rtdLastPrice}` : ''}`
+                        : rtdEnabled && bridgeReachable
+                          ? desktopMode
+                            ? 'Conector Nativo OK'
+                            : 'Conector OK (Clipboard/UIA)'
+                          : rtdEnabled
+                            ? desktopMode
+                              ? 'Reiniciar Conector'
+                              : 'Aguardando Conector'
+                            : desktopMode
+                              ? 'Conector Nativo: Off'
+                              : 'RTD / Conector'}
                   </button>
                   {rtdEnabled && bridgeReachable && (
                     <button
@@ -4314,15 +4346,17 @@ export function AoVivoView({
                             : 'Testar C1 UIA'}
                     </button>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => setRtdGuideOpen(true)}
-                    title="Baixar Conector Windows 1-clique (RTD 50ms + Camada 1 UIA + Camada 3 Clipboard/CSV)"
-                    className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 px-2 py-1 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-                  >
-                    <Download className="w-3 h-3" />
-                    Conector Windows
-                  </button>
+                  {!desktopMode && (
+                    <button
+                      type="button"
+                      onClick={() => setRtdGuideOpen(true)}
+                      title="Baixar Conector Windows 1-clique (RTD 50ms + Camada 1 UIA + Camada 3 Clipboard/CSV)"
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 px-2 py-1 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    >
+                      <Download className="w-3 h-3" />
+                      Conector Windows
+                    </button>
+                  )}
                   {onOpenProfitPaste && (
                     <button
                       type="button"
@@ -4539,30 +4573,68 @@ export function AoVivoView({
               </div>
             )}
 
-            {/* Fixed 4-Slot Monitor Preset Grid */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              {sensorSlots.map((slotCfg) => {
-                const liveScreen = screens.find((sc) => sc.slot === slotCfg.slot) ?? null;
-                return (
-                  <ScreenSlotCard
-                    key={slotCfg.slot}
-                    slotConfig={slotCfg}
-                    screen={liveScreen}
-                    showRoiOverlay={showRoiOverlay}
-                    isGuidedTarget={guidedSlot === slotCfg.slot}
-                    canSwap={screens.length >= 2}
-                    isDesktopMode={desktopMode}
-                    desktopDisplays={desktopDisplays}
-                    onVideoRef={registerVideoRef}
-                    onConnect={(slot) => void addScreen(slot, false)}
-                    onDisconnect={removeScreen}
-                    onSwap={swapScreenSlot}
-                    onEditRoi={(slot) => setEditingSlot(slot)}
-                    onBindDesktopDisplay={(slot, displayId) => void handleBindDesktopDisplay(slot, displayId)}
-                  />
-                );
-              })}
-            </div>
+            {/* Active Monitor Slots Grid (hides empty Tela 3 / Tela 4 behind "+ Adicionar tela") */}
+            {(() => {
+              const visibleSlots = sensorSlots.filter(
+                (slotCfg) =>
+                  slotCfg.slot === 1 ||
+                  screens.some((sc) => sc.slot === slotCfg.slot) ||
+                  Boolean(slotCfg.desktopDisplayId || slotCfg.desktopBounds || slotCfg.desktopDisplayName) ||
+                  slotCfg.rois.length > 0 ||
+                  revealedExtraSlots.includes(slotCfg.slot)
+              );
+              const hiddenSlots = sensorSlots.filter(
+                (slotCfg) => !visibleSlots.some((v) => v.slot === slotCfg.slot)
+              );
+              return (
+                <>
+                  <div className={`grid grid-cols-1 ${visibleSlots.length >= 2 ? 'sm:grid-cols-2' : ''} gap-2.5`}>
+                    {visibleSlots.map((slotCfg) => {
+                      const liveScreen = screens.find((sc) => sc.slot === slotCfg.slot) ?? null;
+                      return (
+                        <ScreenSlotCard
+                          key={slotCfg.slot}
+                          slotConfig={slotCfg}
+                          screen={liveScreen}
+                          showRoiOverlay={showRoiOverlay}
+                          isGuidedTarget={guidedSlot === slotCfg.slot}
+                          canSwap={screens.length >= 2}
+                          isDesktopMode={desktopMode}
+                          desktopDisplays={desktopDisplays}
+                          onVideoRef={registerVideoRef}
+                          onConnect={(slot) => void addScreen(slot, false)}
+                          onDisconnect={removeScreen}
+                          onSwap={swapScreenSlot}
+                          onEditRoi={(slot) => setEditingSlot(slot)}
+                          onBindDesktopDisplay={(slot, displayId) => void handleBindDesktopDisplay(slot, displayId)}
+                        />
+                      );
+                    })}
+                  </div>
+                  {hiddenSlots.length > 0 && (
+                    <div className="flex items-center justify-end">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = hiddenSlots[0];
+                          if (!next) return;
+                          setRevealedExtraSlots((prev) =>
+                            prev.includes(next.slot) ? prev : [...prev, next.slot]
+                          );
+                          if (!desktopMode) {
+                            void addScreen(next.slot, false);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-dashed border-slate-300 dark:border-slate-700 px-3 py-1.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:border-emerald-500/60 hover:text-emerald-600 dark:hover:text-emerald-400 transition"
+                      >
+                        <Monitor className="w-3.5 h-3.5" />
+                        + Adicionar tela (Tela {hiddenSlots[0].slot} · {hiddenSlots[0].name})
+                      </button>
+                    </div>
+                  )}
+                </>
+              );
+            })()}
             <p className="text-[11px] text-slate-500 leading-relaxed">
               {desktopMode ? (
                 <>
@@ -4628,6 +4700,33 @@ export function AoVivoView({
               {sessionActive ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
               {sessionActive ? 'Encerrar Sessão' : 'Iniciar Sessão'}
             </button>
+
+            {desktopMode && (() => {
+              const boletaSlot = findBoletaRoi(sensorSlots, 'qtd')?.slot ?? sensorSlots[0];
+              const boletaDispId = boletaSlot?.desktopDisplayId || null;
+              const overlapsBoleta = Boolean(windowDisplayId && boletaDispId && windowDisplayId === boletaDispId);
+              return (
+                <div className="space-y-1.5">
+                  <label className="flex items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={autoMinimizeOnStart}
+                      onChange={(e) => setAutoMinimizeOnStart(e.target.checked)}
+                      className="rounded border-slate-300 dark:border-slate-700 accent-emerald-500"
+                    />
+                    <span>Minimizar janela ao iniciar sessão (evita cobrir a boleta)</span>
+                  </label>
+                  {overlapsBoleta && (
+                    <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200 leading-snug">
+                      O Diário Vivo está no mesmo monitor da boleta (Tela {boletaSlot?.slot ?? 1}).{' '}
+                      {autoMinimizeOnStart
+                        ? 'Ele será minimizado automaticamente ao iniciar.'
+                        : 'Arraste para outro monitor ou ative a minimização acima.'}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             <div className="space-y-1">
               <div className="text-[11px] font-medium text-slate-500">Modo do Copiloto</div>

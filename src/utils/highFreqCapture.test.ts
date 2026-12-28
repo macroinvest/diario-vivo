@@ -4,6 +4,7 @@ import {
   computeRoiChangeHash,
   decodeBase64RgbaBuffer,
   FastDigitReader,
+  filterPlausibleHighFreqMoney,
   filterPlausibleHighFreqPrices,
   HighFreqFrameQueue,
   mapSlotRoiToWindowsRect,
@@ -235,5 +236,71 @@ describe('highFreqCapture (60-200 Hz zero-drop LAST + Res. Aberto engine)', () =
       workspace: wsWdo,
     });
     assert.equal(blocked, null);
+  });
+
+  it('filters isolated Res. Aberto OCR spikes and sign-flip glitches in filterPlausibleHighFreqMoney', () => {
+    const filtered = filterPlausibleHighFreqMoney({
+      samples: [
+        { tsMs: 1000, value: -30 },
+        { tsMs: 1120, value: -40 },
+        { tsMs: 1240, value: 40 }, // isolated sign-flip glitch (-40 -> +40)
+        { tsMs: 1360, value: -50 },
+        { tsMs: 1480, value: -5000 }, // isolated decimal-slip OCR spike
+        { tsMs: 1600, value: -45 },
+        { tsMs: 1720, value: -20 },
+      ],
+      maxContratos: 1,
+      ativoBase: 'WDO',
+      workspace: wsWdo,
+      refMoney: -20,
+    });
+    assert.deepEqual(filtered, [-30, -40, -50, -45, -20]);
+
+    // Clean trade with corrupted +50 sign-flip & -5000 spike must NOT poison mergeHighFreqExcursionsIntoOperation
+    const op: Operation = {
+      ownerId: 'u1',
+      id: 'op_hf_money',
+      workspaceId: 'ws_wdo',
+      kind: 'EXECUTADA',
+      mode: 'TREINO',
+      started_at: '2026-12-28T09:00:00',
+      ended_at: '2026-12-28T09:00:15',
+      side_visual: 'COMPRA',
+      corretora: {
+        ativo: 'WDOFUT',
+        ativo_base: 'WDO',
+        lado: 'COMPRA',
+        qtd: 1,
+        preco_entrada: 5036.0,
+        preco_saida: 5034.0,
+        res_pontos: -2.0,
+        res_bruto: -20,
+        res_liquido: -24.55,
+      },
+      ficha: {
+        mep: 0,
+        men: -2.0,
+        mep_men_origem: 'OCR_TEMPO_REAL',
+      },
+    };
+    const patch = mergeHighFreqExcursionsIntoOperation({
+      op,
+      lastPrices: [],
+      resAbertoValues: [
+        { tsMs: 1000, value: -30 },
+        { tsMs: 1120, value: -40 },
+        { tsMs: 1240, value: 40 },
+        { tsMs: 1360, value: -50 },
+        { tsMs: 1480, value: -5000 },
+        { tsMs: 1600, value: -45 },
+        { tsMs: 1720, value: -20 },
+      ],
+      maxContratos: 1,
+      hadPartial: false,
+      workspace: wsWdo,
+    });
+    assert.ok(patch);
+    assert.equal(patch.ficha?.mep, 0);
+    assert.equal(patch.ficha?.men, -5);
   });
 });

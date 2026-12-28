@@ -654,21 +654,27 @@ function buildClosedDraft(
   // Before any partial exit, Res. Aberto excursions and price-bound excursions measure the exact same
   // position — merge both so a fast wick seen by Res. Aberto is never discarded by a lagging LAST read.
   // After a partial exit, keep price-bound excursions authoritative since Res. Aberto shrinks on partials.
-  const hasPriceExcursions = priceExcursions.mep != null && priceExcursions.men != null;
-  const finalMep = hasPriceExcursions
-    ? !state.hadPartial && profitExcursions?.mep != null
-      ? mergeMep(priceExcursions.mep, profitExcursions.mep)
-      : priceExcursions.mep
-    : profitExcursions?.mep != null
-      ? profitExcursions.mep
-      : mergeMep(state.mep, priceExcursions.mep);
-  const finalMen = hasPriceExcursions
-    ? !state.hadPartial && profitExcursions?.men != null
-      ? mergeMen(priceExcursions.men, profitExcursions.men)
-      : priceExcursions.men
-    : profitExcursions?.men != null
-      ? profitExcursions.men
-      : mergeMen(state.men, priceExcursions.men);
+  const excAgreeTol = Math.max(6, Math.abs(resPontosFinal ?? 0) * 1.5 + 8);
+  const finalMep =
+    priceExcursions.mep != null && priceExcursions.men != null
+      ? !state.hadPartial && profitExcursions?.mep != null
+        ? Math.abs(priceExcursions.mep - profitExcursions.mep) <= excAgreeTol
+          ? mergeMep(priceExcursions.mep, profitExcursions.mep)
+          : profitExcursions.mep
+        : priceExcursions.mep
+      : profitExcursions?.mep != null
+        ? profitExcursions.mep
+        : mergeMep(state.mep, priceExcursions.mep);
+  const finalMen =
+    priceExcursions.mep != null && priceExcursions.men != null
+      ? !state.hadPartial && profitExcursions?.men != null
+        ? Math.abs(priceExcursions.men - profitExcursions.men) <= excAgreeTol
+          ? mergeMen(priceExcursions.men, profitExcursions.men)
+          : profitExcursions.men
+        : priceExcursions.men
+      : profitExcursions?.men != null
+        ? profitExcursions.men
+        : mergeMen(state.men, priceExcursions.men);
   const enforced = enforceMepMenInvariant(
     {
       mep: finalMep,
@@ -1151,13 +1157,32 @@ export function applyScreenSnapshot(
             )
           : snap.res_aberto_min_janela
         : null;
+    // Guard against isolated OCR money spikes (e.g. sign-flip or dropped comma) poisoning maxGainRs / minLossRs
+    const tickMCur = activeBase ? getTickMoney(workspace, activeBase) ?? 5 : 5;
+    const refPrevRs = prev.lastResultadoAberto ?? 0;
+    const maxSingleStepRs = Math.max(
+      tickMCur * Math.max(1, nextCtrs ?? 1) * 12,
+      Math.abs(refPrevRs) * 3,
+      250
+    );
+    const guardRsSpike = (cand: number | null): number | null => {
+      if (cand == null || !Number.isFinite(cand)) return null;
+      if (Math.abs(cand - refPrevRs) <= maxSingleStepRs) return cand;
+      if (directLastRs != null && Math.abs(cand - directLastRs) <= tickMCur * Math.max(1, nextCtrs ?? 1) * 3) {
+        return cand;
+      }
+      return null;
+    };
+    const safeDerivedRs = guardRsSpike(derivedRs);
+    const safeHfRsMaxCur = guardRsSpike(hfRsMaxCur);
+    const safeHfRsMinCur = guardRsSpike(hfRsMinCur);
     const nextMaxGainRs =
-      derivedRs != null || directLastRs != null || hfRsMaxCur != null
-        ? roundHalfUp(Math.max(prev.maxGainRs ?? 0, derivedRs ?? 0, directLastRs ?? 0, hfRsMaxCur ?? 0), 2)
+      safeDerivedRs != null || directLastRs != null || safeHfRsMaxCur != null
+        ? roundHalfUp(Math.max(prev.maxGainRs ?? 0, safeDerivedRs ?? 0, directLastRs ?? 0, safeHfRsMaxCur ?? 0), 2)
         : prev.maxGainRs;
     const nextMinLossRs =
-      derivedRs != null || directLastRs != null || hfRsMinCur != null
-        ? roundHalfUp(Math.min(prev.minLossRs ?? 0, derivedRs ?? 0, directLastRs ?? 0, hfRsMinCur ?? 0), 2)
+      safeDerivedRs != null || directLastRs != null || safeHfRsMinCur != null
+        ? roundHalfUp(Math.min(prev.minLossRs ?? 0, safeDerivedRs ?? 0, directLastRs ?? 0, safeHfRsMinCur ?? 0), 2)
         : prev.minLossRs;
     const useRsExcursions = snap.source === 'OCR_LOCAL' || snap.pontos_abertos == null;
     // Before any partial exit, Profit Pro's Médio IS the live blended entry price
