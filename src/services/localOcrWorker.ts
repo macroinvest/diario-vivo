@@ -226,6 +226,13 @@ export class LocalOcrWorker {
     cacheKind: 'ultimo' | 'medio' = 'ultimo'
   ): Promise<{ value: number | null; raw: string; source: 'HASH_CACHE' | 'FAST_DIGIT' | 'TESSERACT_QUEUE' }> {
     const h = hash || computeRoiChangeHash(img, false);
+    if (cacheKind !== 'ultimo') {
+      const cachedKind = this.hfValueCache.get(`${cacheKind}|${h}`);
+      if (cachedKind && cachedKind.value != null) {
+        this.fastHitCount += 1;
+        return { value: cachedKind.value, raw: cachedKind.raw, source: 'HASH_CACHE' };
+      }
+    }
     const fast = this.tryFastDecodeBuffer('ultimo', img, h);
     if (fast) return fast;
 

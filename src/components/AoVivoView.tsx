@@ -910,12 +910,17 @@ export function AoVivoView({
             /replay|sim/i.test(wsNow.name || '') || modeRef.current === 'TREINO';
           const sel = selectRtdQuoteForAsset(parsed, ocrAssetRef.current, preferReplay);
           if (sel?.quote.ult != null) {
-            let nextHist = pushRtdTick(rtdTickHistoryRef.current, sel.quote.ult, nowTs, 4000);
-            if (sel.quote.recentTicks) {
+            const prevHist = rtdTickHistoryRef.current;
+            const lastTs = prevHist.length > 0 ? prevHist[prevHist.length - 1].tsMs : 0;
+            let nextHist = prevHist;
+            if (sel.quote.recentTicks && sel.quote.recentTicks.length > 0) {
               for (const tk of sel.quote.recentTicks) {
-                nextHist = pushRtdTick(nextHist, tk.ult, tk.tsMs, 4000);
+                if (tk.tsMs > lastTs) {
+                  nextHist = pushRtdTick(nextHist, tk.ult, tk.tsMs, 4000);
+                }
               }
             }
+            nextHist = pushRtdTick(nextHist, sel.quote.ult, nowTs, 4000);
             rtdTickHistoryRef.current = nextHist;
           }
           setRtdStatus((prev) => (prev === 'connected' ? prev : 'connected'));
@@ -4913,11 +4918,29 @@ export function AoVivoView({
       if (pendingPostTradeRef.current) {
         await finalizePendingPostTrade();
       }
+      const stoppedBundleId = wasBundleMode ? bundleActiveIdRef.current : null;
+      const stoppedVoiceRec = wasBundleMode ? localVoiceRecorderRef.current : null;
+      if (stoppedVoiceRec) {
+        localVoiceRecorderRef.current = null;
+      }
       // Always save any active multi-screen recording before stopping tracks
       const recordedResult = hasActiveRecorder() ? await stopAutoRecorderAndGetBlobs() : null;
+      const stoppedAudioBlob = stoppedVoiceRec ? await stopAudioOnlyRecorder(stoppedVoiceRec) : null;
 
       if (wasBundleMode) {
-        // Disable connector capture (seals any open/settling trade) and reconstruct all sealed bundles immediately
+        if (
+          stoppedBundleId != null &&
+          ((recordedResult && recordedResult.tracks.length > 0) || stoppedAudioBlob)
+        ) {
+          bundleRecordingsMapRef.current.set(stoppedBundleId, {
+            tracks: recordedResult?.tracks ?? [],
+            screenCount: recordedResult?.screenCount ?? 0,
+            audioBlob: stoppedAudioBlob,
+          });
+        } else if (recordedResult && recordedResult.tracks.length > 0) {
+          queueReplayUpload(null, recordedResult.tracks, recordedResult.screenCount);
+        }
+        // Disable connector capture (synchronously seals any open/settling trade) and reconstruct all sealed bundles
         try {
           await fetch(DEFAULT_BUNDLE_CONFIG_URL, {
             method: 'POST',
@@ -4931,15 +4954,22 @@ export function AoVivoView({
         bundleActiveIdRef.current = null;
         trackedRef.current = emptyTrackedTrade();
         setTracked(emptyTrackedTrade());
-        if (recordedResult && recordedResult.tracks.length > 0) {
-          queueReplayUpload(null, recordedResult.tracks, recordedResult.screenCount);
-        }
         setSessionActive(false);
         setAoVivoStage('prep');
         setSessionStartMs(null);
         stopMicStream();
         pushFeed('sistema', `Sessão encerrada (${formatDuration(elapsedSec)}). Processando operações capturadas em segundo plano...`);
-        void drainSealedBundles(true);
+        void drainSealedBundles(true).then(() => {
+          if (stoppedBundleId != null) {
+            const leftover = bundleRecordingsMapRef.current.get(stoppedBundleId);
+            if (leftover) {
+              bundleRecordingsMapRef.current.delete(stoppedBundleId);
+              if (leftover.tracks.length > 0) {
+                queueReplayUpload(null, leftover.tracks, leftover.screenCount);
+              }
+            }
+          }
+        });
         return;
       }
 

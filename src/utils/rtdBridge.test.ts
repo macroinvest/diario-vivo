@@ -242,19 +242,27 @@ describe('rtdBridge', () => {
     assert.doesNotMatch(py, /flip_candidate_side/);
   });
 
-  it('tracks connector version 1.0.10, tolerates transient localhost failures, exposes pill diagnostics, and eliminates DWM/CPU stalls', () => {
-    assert.equal(CONNECTOR_VERSION, '1.0.10');
+  it('tracks connector version 1.0.11, tolerates transient localhost failures, exposes pill diagnostics, and eliminates DWM/CPU stalls', () => {
+    assert.equal(CONNECTOR_VERSION, '1.0.11');
     assert.equal(shouldMarkBridgeUnreachable(1), false);
     assert.equal(shouldMarkBridgeUnreachable(2), false);
     assert.equal(shouldMarkBridgeUnreachable(3), true);
 
     const py = buildWindowsRtdBridgeScript(8765);
-    assert.match(py, /CONNECTOR_VERSION = "1\.0\.10"/);
+    assert.match(py, /CONNECTOR_VERSION = "1\.0\.11"/);
     assert.match(py, /POLL_INTERVAL_SEC = 0\.20/);
     assert.match(py, /def _inspect_pill_metrics\(/);
     assert.match(py, /def _get_tls_gdi_cache\(/);
     assert.match(py, /skip_if_hash/);
     assert.match(py, /return_digest/);
+    assert.match(py, /return_unchanged/);
+    assert.match(py, /alpha_fill/);
+    assert.match(py, /last_qtd_digest/);
+    assert.match(py, /cached_pill_metrics/);
+    assert.match(py, /bundle_idle_event/);
+    assert.match(py, /bundle_wake_event/);
+    assert.match(py, /_export_cache_lock/);
+    assert.match(py, /class _ConnectorHttpServer\(/);
     assert.match(py, /timer_hi/);
     assert.doesNotMatch(py, /SRCCOPY \| CAPTUREBLT/);
     assert.match(py, /backoff_sec/);

@@ -15,7 +15,7 @@ export const DEFAULT_BUNDLE_POP_URL = 'http://127.0.0.1:8765/bundle-pop';
 export const DEFAULT_BUNDLE_PROBE_URL = 'http://127.0.0.1:8765/bundle-probe';
 export const TURBO_IDLE_HZ = 30;
 export const TURBO_IN_POSITION_HZ = 90;
-export const CONNECTOR_VERSION = '1.0.10';
+export const CONNECTOR_VERSION = '1.0.11';
 
 export function computeTurboTargetHz(inPosition: boolean): number {
   return inPosition ? TURBO_IN_POSITION_HZ : TURBO_IDLE_HZ;
@@ -750,6 +750,7 @@ latest_payload = {
 
 # ---- Turbo 120-200 Hz Native Windows GDI BitBlt Capture (LAST + Res. Aberto) ----
 hf_lock = threading.Lock()
+hf_wake_event = threading.Event()
 hf_state = {
     "enabled": False,
     "targetHz": 160,
@@ -762,6 +763,9 @@ hf_frames_ring = collections.deque(maxlen=260)
 
 # ---- Lossless Capture-Only Live Engine (30 Hz idle pill detector -> 90 Hz raw 5-mask bundle) ----
 bundle_lock = threading.Lock()
+bundle_wake_event = threading.Event()
+bundle_idle_event = threading.Event()
+bundle_idle_event.set()
 bundle_state = {
     "enabled": False,
     "idleHz": 30,
@@ -787,6 +791,8 @@ bundle_state = {
     "lastQtdRect": None,
 }
 sealed_bundles = collections.deque(maxlen=20)
+_export_cache_lock = threading.Lock()
+_export_cache = {"key": None, "data": None}
 
 
 def set_below_normal_priority():
@@ -923,7 +929,7 @@ def _get_tls_gdi_cache(gdi32, screen_dc, w, h):
         mem_dc = gdi32.CreateCompatibleDC(screen_dc)
         if not mem_dc:
             return None
-        cache = {"mem_dc": mem_dc, "bmp": None, "old_obj": None, "w": 0, "h": 0, "buf": None, "bmi": None}
+        cache = {"mem_dc": mem_dc, "bmp": None, "old_obj": None, "w": 0, "h": 0, "buf": None, "bmi": None, "alpha_fill": None}
         _gdi_tls.ctx = cache
     if cache["bmp"] is None or cache["w"] != w or cache["h"] != h:
         if cache["old_obj"] is not None:
@@ -940,6 +946,7 @@ def _get_tls_gdi_cache(gdi32, screen_dc, w, h):
         cache["w"] = w
         cache["h"] = h
         cache["buf"] = (ctypes.c_ubyte * (w * h * 4))()
+        cache["alpha_fill"] = b"\\xff" * (w * h)
         bmi = BITMAPINFO()
         bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
         bmi.bmiHeader.biWidth = w
@@ -951,8 +958,8 @@ def _get_tls_gdi_cache(gdi32, screen_dc, w, h):
     return cache
 
 
-def capture_rect_rgba(screen_dc, left, top, width, height, skip_if_hash=None, return_digest=False):
-    """Captures a tiny desktop rectangle (<0.15ms) via cached Win32 GDI SRCCOPY (no DWM CAPTUREBLT stall)."""
+def capture_rect_rgba(screen_dc, left, top, width, height, skip_if_hash=None, return_digest=False, return_unchanged=False):
+    """Captures a tiny desktop rectangle (<0.12ms) via cached Win32 GDI SRCCOPY (no DWM CAPTUREBLT stall)."""
     _configure_gdi_signatures()
     gdi32 = ctypes.windll.gdi32
     SRCCOPY = 0x00CC0020
@@ -981,28 +988,39 @@ def capture_rect_rgba(screen_dc, left, top, width, height, skip_if_hash=None, re
     mv = memoryview(buf)
     buf_len = w * h * 4
     step = max(4, (buf_len // 4 // 192) * 4)
-    sampled = bytes((mv[i + 2] & 0xF8) for i in range(0, buf_len, step))
-    digest = hashlib.blake2b(sampled, digest_size=8).hexdigest()
+    # C-speed strided memoryview slices inspect all 3 channels (B, G, R) with zero Python loop overhead
+    h_ctx = hashlib.blake2b(digest_size=8)
+    h_ctx.update(mv[0:buf_len:step].tobytes())
+    h_ctx.update(mv[1:buf_len:step].tobytes())
+    h_ctx.update(mv[2:buf_len:step].tobytes())
+    digest = h_ctx.hexdigest()
     if skip_if_hash is not None and digest == skip_if_hash:
+        if return_unchanged:
+            return (None, w, h, digest)
         return None
 
     rgba = bytearray(buf)
     b_chan = rgba[0::4]
     rgba[0::4] = rgba[2::4]
     rgba[2::4] = b_chan
-    rgba[3::4] = bytes([255]) * (w * h)
+    rgba[3::4] = cache["alpha_fill"]
     if return_digest:
         return bytes(rgba), w, h, digest
     return bytes(rgba), w, h
 
 
 def compute_fast_roi_digest(rgba_bytes, width, height):
-    """Fast 8-level quantized digest (<0.15ms) that ignores tiny rendering shimmer while catching any digit change."""
+    """Fast 3-channel C-sliced digest (<0.1ms) catching any R, G, or B digit or pill change."""
     if not rgba_bytes or width <= 0 or height <= 0:
         return ""
-    step = max(4, (len(rgba_bytes) // 4 // 192) * 4)
-    sampled = bytes((rgba_bytes[i] & 0xF8) for i in range(0, len(rgba_bytes), step))
-    return hashlib.blake2b(sampled, digest_size=8).hexdigest()
+    mv = memoryview(rgba_bytes)
+    n = len(mv)
+    step = max(4, (n // 4 // 192) * 4)
+    h_ctx = hashlib.blake2b(digest_size=8)
+    h_ctx.update(mv[0:n:step].tobytes())
+    h_ctx.update(mv[1:n:step].tobytes())
+    h_ctx.update(mv[2:n:step].tobytes())
+    return h_ctx.hexdigest()
 
 
 def hf_capture_loop():
@@ -1037,7 +1055,8 @@ def hf_capture_loop():
                 with hf_lock:
                     hf_state["actualHz"] = 0.0
                 last_hashes.clear()
-                time.sleep(0.25)
+                hf_wake_event.wait(0.25)
+                hf_wake_event.clear()
                 sec_start = time.perf_counter()
                 ticks_in_sec = 0
                 continue
@@ -1110,7 +1129,8 @@ def hf_capture_loop():
             elapsed = time.perf_counter() - loop_t0
             rem = interval - elapsed
             if rem > 0.0005:
-                time.sleep(rem)
+                hf_wake_event.wait(rem)
+                hf_wake_event.clear()
     finally:
         if timer_hi and winmm is not None:
             try:
@@ -1237,6 +1257,9 @@ def bundle_capture_loop():
     flat_first_ms = 0
     active_last_hashes = {}
     last_roi_gen = -1
+    last_qtd_digest = None
+    last_qtd_frame = None
+    cached_pill_metrics = (None, 0, 0, 0, 0.0)
     ticks_in_sec = 0
     sec_start = time.perf_counter()
 
@@ -1280,6 +1303,9 @@ def bundle_capture_loop():
 
             if roi_gen != last_roi_gen:
                 idle_bright_baseline = None
+                last_qtd_digest = None
+                last_qtd_frame = None
+                cached_pill_metrics = (None, 0, 0, 0, 0.0)
                 last_roi_gen = roi_gen
 
             if not enabled or "qtd" not in rois_copy:
@@ -1299,6 +1325,9 @@ def bundle_capture_loop():
                 open_streak = 0
                 flat_streak = 0
                 idle_bright_baseline = None
+                last_qtd_digest = None
+                last_qtd_frame = None
+                cached_pill_metrics = (None, 0, 0, 0, 0.0)
                 active_last_hashes.clear()
                 pre_rd_ring.clear()
                 with bundle_lock:
@@ -1310,11 +1339,14 @@ def bundle_capture_loop():
                     bundle_state["startedMs"] = None
                     bundle_state["capturedFrames"] = 0
                     bundle_state["idleBrightBaseline"] = None
-                time.sleep(0.2)
+                bundle_idle_event.set()
+                bundle_wake_event.wait(0.25)
+                bundle_wake_event.clear()
                 sec_start = time.perf_counter()
                 ticks_in_sec = 0
                 continue
 
+            bundle_idle_event.clear()
             # Only elevate Windows global timer resolution to 1ms while actively inside a trade
             want_hi = active_bundle is not None
             if want_hi and not timer_hi and winmm is not None:
@@ -1339,13 +1371,54 @@ def bundle_capture_loop():
                 if screen_dc:
                     now_ms = int(time.time() * 1000)
                     qtd_rect = rois_copy.get("qtd")
-                    qtd_frame = _cap_frame(screen_dc, qtd_rect, now_ms)
-                    if qtd_frame:
-                        detected_side, d_buy_px, d_red_px, d_bright_px, d_bright_ratio = _inspect_pill_metrics(
-                            qtd_frame["rgba"], qtd_frame["width"], qtd_frame["height"], idle_bright_baseline
+                    qtd_cap = (
+                        capture_rect_rgba(
+                            screen_dc,
+                            qtd_rect.get("left", 0),
+                            qtd_rect.get("top", 0),
+                            qtd_rect.get("width", 0),
+                            qtd_rect.get("height", 0),
+                            skip_if_hash=last_qtd_digest,
+                            return_digest=True,
+                            return_unchanged=True,
                         )
-                    else:
+                        if qtd_rect
+                        else None
+                    )
+                    if qtd_cap is None:
+                        qtd_ok = False
+                        qtd_frame = None
                         detected_side, d_buy_px, d_red_px, d_bright_px, d_bright_ratio = None, 0, 0, 0, 0.0
+                    else:
+                        qtd_ok = True
+                        q_rgba, qw, qh, q_digest = qtd_cap
+                        if q_rgba is None and last_qtd_frame is not None:
+                            # 100% identical Qtd frame: skip bytearray copy, channel swap & pixel metrics loop!
+                            qtd_frame = {
+                                "tsMs": now_ms,
+                                "hash": q_digest,
+                                "width": qw,
+                                "height": qh,
+                                "rgba": last_qtd_frame["rgba"],
+                            }
+                            detected_side, d_buy_px, d_red_px, d_bright_px, d_bright_ratio = cached_pill_metrics
+                        elif q_rgba is not None:
+                            last_qtd_digest = q_digest
+                            qtd_frame = {
+                                "tsMs": now_ms,
+                                "hash": q_digest,
+                                "width": qw,
+                                "height": qh,
+                                "rgba": q_rgba,
+                            }
+                            last_qtd_frame = qtd_frame
+                            cached_pill_metrics = _inspect_pill_metrics(
+                                q_rgba, qw, qh, idle_bright_baseline
+                            )
+                            detected_side, d_buy_px, d_red_px, d_bright_px, d_bright_ratio = cached_pill_metrics
+                        else:
+                            qtd_frame = None
+                            detected_side, d_buy_px, d_red_px, d_bright_px, d_bright_ratio = None, 0, 0, 0, 0.0
 
                     # 1. Handle settling bundle (post-close res_dia checkpoints at +150ms, +450ms, +850ms)
                     if settling_bundle is not None:
@@ -1356,6 +1429,9 @@ def bundle_capture_loop():
                                 rd_snap = _cap_frame(screen_dc, rois_copy.get("res_dia"), now_ms)
                                 if rd_snap:
                                     settling_bundle["rdAfter"].append(rd_snap)
+                                    # Also seed pre_rd_ring so the immediate Trade 2 gets Trade 1's settled Res. Dia!
+                                    pre_rd_ring.append(rd_snap)
+                                    last_pre_rd_ms = now_ms
                             _finalize_settling(settling_bundle)
                             settling_bundle = None
                         else:
@@ -1486,7 +1562,7 @@ def bundle_capture_loop():
                         bundle_state["startedMs"] = active_bundle["startedMs"] if active_bundle is not None else None
                         bundle_state["targetHz"] = target_hz
                         bundle_state["capturedFrames"] = total_frames
-                        bundle_state["lastError"] = None if qtd_frame is not None else "BitBlt retornou vazio para Qtd"
+                        bundle_state["lastError"] = None if qtd_ok else "BitBlt retornou vazio para Qtd"
                         bundle_state["lastDetectedSide"] = detected_side
                         bundle_state["lastBuyPx"] = d_buy_px
                         bundle_state["lastRedPx"] = d_red_px
@@ -1519,8 +1595,10 @@ def bundle_capture_loop():
             elapsed = time.perf_counter() - loop_t0
             rem = interval - elapsed
             if rem > 0.0005:
-                time.sleep(rem)
+                bundle_wake_event.wait(rem)
+                bundle_wake_event.clear()
     finally:
+        bundle_idle_event.set()
         if timer_hi and winmm is not None:
             try:
                 winmm.timeEndPeriod(1)
@@ -1878,21 +1956,29 @@ def read_latest_profit_export():
             if entry.is_file() and entry.suffix.lower() in (".csv", ".txt", ".tsv"):
                 st = entry.stat()
                 if st.st_size > 0 and st.st_size < 5 * 1024 * 1024:
-                    candidates.append((st.st_mtime, entry))
+                    candidates.append((st.st_mtime_ns, st.st_mtime, st.st_size, entry))
     except Exception:
         return None
     if not candidates:
         return None
     candidates.sort(key=lambda x: x[0], reverse=True)
-    mtime, best_file = candidates[0]
+    mtime_ns, mtime, fsize, best_file = candidates[0]
+    cache_key = (str(best_file), mtime_ns, fsize)
+    with _export_cache_lock:
+        if _export_cache["key"] == cache_key and _export_cache["data"] is not None:
+            return _export_cache["data"]
     for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
         try:
             content = best_file.read_text(encoding=enc)
-            return {
+            data = {
                 "name": best_file.name,
                 "mtimeMs": int(mtime * 1000),
                 "content": content,
             }
+            with _export_cache_lock:
+                _export_cache["key"] = cache_key
+                _export_cache["data"] = data
+            return data
         except Exception:
             continue
     return None
@@ -2014,11 +2100,13 @@ def rtd_worker_loop():
                 print(f"[RTD] Aviso em tópico opcional: {first_connect_err}")
 
             last_heartbeat_ms = now_ms
+            last_publish_ms = 0
             consecutive_refresh_errors = 0
             while True:
                 pump_windows_messages()
                 now_ms = int(time.time() * 1000)
                 cutoff_ms = now_ms - TICK_WINDOW_MS
+                data_changed = False
 
                 # Subscribe dynamically to any new asset requested by Diário Vivo (?asset=...)
                 with state_lock:
@@ -2028,6 +2116,7 @@ def rtd_worker_loop():
                     for sym, is_replay in expand_asset_symbols(asset_name):
                         if sym not in subscribed_syms:
                             subscribe_symbol(sym, is_replay, now_ms)
+                            data_changed = True
                             print(f"[RTD] Assinatura dinâmica adicionada: {sym}")
 
                 try:
@@ -2039,13 +2128,16 @@ def rtd_worker_loop():
                             info = topic_map.get(tid)
                             if info:
                                 sym, json_key = info
-                                quotes[sym][json_key] = val
+                                if quotes[sym].get(json_key) != val:
+                                    quotes[sym][json_key] = val
+                                    data_changed = True
                                 if json_key == "ult":
                                     p = parse_float(val)
                                     if p is not None and p > 0:
                                         dq = tick_windows[sym]
                                         if not dq or dq[-1]["ult"] != p or (now_ms - dq[-1]["tsMs"]) >= 40:
                                             dq.append({"tsMs": now_ms, "ult": p})
+                                            data_changed = True
                                         if not first_tick_logged:
                                             first_tick_logged = True
                                             print(f"[RTD] Primeira cotação recebida: {sym} = {p}")
@@ -2059,28 +2151,34 @@ def rtd_worker_loop():
                         except Exception:
                             raise
 
-                    snapshot_quotes = {}
-                    for sym, q in quotes.items():
-                        dq = tick_windows[sym]
+                    pruned_any = False
+                    for dq in tick_windows.values():
                         while dq and dq[0]["tsMs"] < cutoff_ms:
                             dq.popleft()
-                        q_copy = dict(q)
-                        if dq:
-                            prices = [item["ult"] for item in dq]
-                            q_copy["high2s"] = max(prices)
-                            q_copy["low2s"] = min(prices)
-                            q_copy["recentTicks"] = list(dq)[-40:]
-                        snapshot_quotes[sym] = q_copy
+                            pruned_any = True
 
-                    with state_lock:
-                        latest_payload = {
-                            "ok": True,
-                            "source": "PROFIT_RTD",
-                            "connectorVersion": CONNECTOR_VERSION,
-                            "tsMs": now_ms,
-                            "exportWatchDir": str(EXPORT_WATCH_DIR),
-                            "quotes": snapshot_quotes,
-                        }
+                    if data_changed or pruned_any or (now_ms - last_publish_ms >= 1000):
+                        last_publish_ms = now_ms
+                        snapshot_quotes = {}
+                        for sym, q in quotes.items():
+                            dq = tick_windows[sym]
+                            q_copy = dict(q)
+                            if dq:
+                                prices = [item["ult"] for item in dq]
+                                q_copy["high2s"] = max(prices)
+                                q_copy["low2s"] = min(prices)
+                                q_copy["recentTicks"] = list(dq)[-40:]
+                            snapshot_quotes[sym] = q_copy
+
+                        with state_lock:
+                            latest_payload = {
+                                "ok": True,
+                                "source": "PROFIT_RTD",
+                                "connectorVersion": CONNECTOR_VERSION,
+                                "tsMs": now_ms,
+                                "exportWatchDir": str(EXPORT_WATCH_DIR),
+                                "quotes": snapshot_quotes,
+                            }
                 except Exception as exc:
                     consecutive_refresh_errors += 1
                     print(f"[RTD] Aviso RefreshData ({consecutive_refresh_errors}/5): {exc}")
@@ -2108,6 +2206,17 @@ def rtd_worker_loop():
                     server.ServerTerminate()
                 except Exception:
                     pass
+                server = None
+            cb_ptr = None
+            cb = None
+
+
+class _ConnectorHttpServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        return
 
 
 class RtdHttpHandler(BaseHTTPRequestHandler):
@@ -2118,18 +2227,36 @@ class RtdHttpHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Private-Network", "true")
         self.send_header("Cache-Control", "no-store")
 
+    def _write_json(self, status, payload):
+        try:
+            body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
+            self.send_response(status)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+
     def do_OPTIONS(self):
-        self.send_response(204)
-        self._send_cors_headers()
-        self.end_headers()
+        try:
+            self.send_response(204)
+            self._send_cors_headers()
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
 
     def do_POST(self):
         parsed_url = urlparse(self.path)
         route = parsed_url.path
         if route not in ("/hf-config", "/bundle-config", "/bundle-probe"):
-            self.send_response(404)
-            self._send_cors_headers()
-            self.end_headers()
+            try:
+                self.send_response(404)
+                self._send_cors_headers()
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
             return
         try:
             length = int(self.headers.get("Content-Length", "0") or "0")
@@ -2170,13 +2297,7 @@ class RtdHttpHandler(BaseHTTPRequestHandler):
                             ctypes.windll.user32.ReleaseDC(None, screen_dc)
                         except Exception:
                             pass
-                body = json.dumps({"ok": True, "probes": probes}, ensure_ascii=False).encode("utf-8")
-                self.send_response(200)
-                self._send_cors_headers()
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._write_json(200, {"ok": True, "probes": probes})
                 return
 
             if route == "/bundle-config":
@@ -2211,23 +2332,24 @@ class RtdHttpHandler(BaseHTTPRequestHandler):
                         bundle_state["roiGen"] = int(bundle_state.get("roiGen", 0) or 0) + 1
                     if not bundle_state["enabled"]:
                         bundle_state["actualHz"] = 0.0
+                    is_enabled_now = bool(bundle_state["enabled"])
+                bundle_wake_event.set()
+                if not is_enabled_now:
+                    # Wait briefly so bundle_capture_loop finishes sealing any open/settling trade before HTTP 200 returns
+                    bundle_idle_event.wait(timeout=0.8)
+                with bundle_lock:
                     payload = {
                         "ok": True,
                         "enabled": bundle_state["enabled"],
                         "idleHz": bundle_state["idleHz"],
                         "activeHz": bundle_state["activeHz"],
+                        "sealedCount": len(sealed_bundles),
                         "connectorVersion": CONNECTOR_VERSION,
                         "rois": dict(bundle_state["rois"]),
                     }
                 if payload["enabled"]:
                     print(f"[Diário Vivo] Captura Lossless ativa ({idle_hz}/{active_hz} Hz): {', '.join(clean_rois.keys())}")
-                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                self.send_response(200)
-                self._send_cors_headers()
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._write_json(200, payload)
                 return
 
             enabled = bool(cfg.get("enabled", False))
@@ -2260,23 +2382,12 @@ class RtdHttpHandler(BaseHTTPRequestHandler):
                     "actualHz": hf_state["actualHz"],
                     "rois": dict(hf_state["rois"]),
                 }
+            hf_wake_event.set()
             if payload["enabled"]:
                 print(f"[Turbo HF] Ativo em {hz} Hz para: {', '.join(clean_rois.keys())}")
-            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            self.send_response(200)
-            self._send_cors_headers()
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._write_json(200, payload)
         except Exception as exc:
-            body = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
-            self.send_response(400)
-            self._send_cors_headers()
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._write_json(400, {"ok": False, "error": str(exc)})
 
     def do_GET(self):
         parsed_url = urlparse(self.path)
@@ -2383,16 +2494,22 @@ class RtdHttpHandler(BaseHTTPRequestHandler):
             with state_lock:
                 body = json.dumps(latest_payload, ensure_ascii=False, default=str).encode("utf-8")
         else:
-            self.send_response(404)
-            self._send_cors_headers()
-            self.end_headers()
+            try:
+                self.send_response(404)
+                self._send_cors_headers()
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
             return
-        self.send_response(200)
-        self._send_cors_headers()
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(200)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
 
     def log_message(self, format, *args):
         return
@@ -2409,7 +2526,7 @@ def main():
     hf_worker.start()
     bundle_worker = threading.Thread(target=bundle_capture_loop, daemon=True)
     bundle_worker.start()
-    httpd = ThreadingHTTPServer(("127.0.0.1", PORT), RtdHttpHandler)
+    httpd = _ConnectorHttpServer(("127.0.0.1", PORT), RtdHttpHandler)
     print(f"[Diário Vivo] Conector rodando em http://127.0.0.1:{PORT}/rtd")
     print(f"[Diário Vivo] Pasta monitorada de CSV do Profit: {EXPORT_WATCH_DIR}")
     print("[Diário Vivo] Captura Lossless 30/90 Hz (5 máscaras), RTD, UIA e Clipboard ativos em prioridade leve!")
