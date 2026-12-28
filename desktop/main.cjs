@@ -600,6 +600,35 @@ function createMainWindow() {
     return { action: 'deny' };
   });
 
+  mainWindow.webContents.on('before-input-event', (_event, input) => {
+    if (
+      input.type === 'keyDown' &&
+      (input.key === 'F12' || (input.control && input.shift && input.key.toLowerCase() === 'i'))
+    ) {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.toggleDevTools();
+      }
+    }
+  });
+
+  mainWindow.webContents.on('did-navigate', (_event, url, httpResponseCode, httpStatusText) => {
+    if (!url || url.startsWith('data:')) return;
+    if (typeof httpResponseCode === 'number' && httpResponseCode >= 400) {
+      const msg =
+        httpResponseCode === 404
+          ? `A URL configurada (${url}) respondeu HTTP 404 (app ainda não publicado ou endereço alterado). Clique em "Publicar" no AI Studio e tente novamente.`
+          : `Servidor respondeu HTTP ${httpResponseCode} ${httpStatusText || ''}`.trim();
+      void mainWindow.loadURL(buildOfflineHtml(CONFIG.appUrl, msg));
+    }
+  });
+
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    void mainWindow.loadURL(
+      buildOfflineHtml(CONFIG.appUrl, `Processo gráfico encerrado (${details?.reason || 'desconhecido'}).`)
+    );
+  });
+
   mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDesc, validatedUrl, isMainFrame) => {
     if (!isMainFrame || errorCode === -3) return;
     if (validatedUrl && !validatedUrl.startsWith('data:')) {
