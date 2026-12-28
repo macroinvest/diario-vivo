@@ -1653,6 +1653,91 @@ describe('liveSessionTracker', () => {
     assert.equal(closeRes.closedDraft.ficha?.mep, 4.5);
     assert.equal(closeRes.closedDraft.ficha?.men, -3);
   });
+
+  it('ignores a single-frame non-direct post-partial Médio spike (-18 pts) and preserves true MEN (-0.5) & MEP (+11)', () => {
+    const t0 = Date.parse('2026-12-28T12:34:00.000Z');
+    const wsAuto: Partial<Workspace> = {
+      id: 'ws_replay',
+      modo_custo: 'auto',
+      ativos: [{ ticker: 'WDO', nome: 'Mini Dólar', tick: 0.5, valor_ponto: 10, custo_contrato: 2.5 }],
+    };
+
+    let s = emptyTrackedTrade();
+    // 1. Open 4V at 5048.50, brief adverse tick to 5049.00 (MEN = -0.5)
+    s = applyScreenSnapshot(
+      s,
+      makeSnap({
+        em_posicao: true,
+        source: 'OCR_LOCAL',
+        lado: 'VENDA',
+        contratos: 4,
+        preco_medio: 5048.5,
+        preco_atual: 5049.0,
+        preco_atual_direto: true,
+        resultado_aberto: -20,
+        res_dia_antes: 0,
+      }),
+      { nowMs: t0, nowIso: '2026-12-28T12:34:00', workspace: wsAuto, mode: 'TREINO', activeOpKey: 'GIRO' }
+    ).nextState;
+
+    // 2. Price drops to 5037.50 (+11.0 pts MEP)
+    s = applyScreenSnapshot(
+      s,
+      makeSnap({
+        em_posicao: true,
+        source: 'OCR_LOCAL',
+        lado: 'VENDA',
+        contratos: 4,
+        preco_medio: 5048.5,
+        preco_atual: 5037.5,
+        preco_atual_direto: true,
+        resultado_aberto: 440,
+      }),
+      { nowMs: t0 + 1_200, nowIso: '2026-12-28T12:34:01', workspace: wsAuto, mode: 'TREINO', activeOpKey: 'GIRO' }
+    ).nextState;
+
+    // 3. Partial 4V -> 2V: Profit shifts Médio to 5066.50 and boleta-inferred price temporarily glitches to 5066.50 (non-direct!)
+    s = applyScreenSnapshot(
+      s,
+      makeSnap({
+        em_posicao: true,
+        source: 'OCR_LOCAL',
+        lado: 'VENDA',
+        contratos: 2,
+        preco_medio: 5066.5,
+        preco_atual: 5066.5,
+        preco_atual_direto: false,
+        resultado_aberto: 440,
+      }),
+      { nowMs: t0 + 2_000, nowIso: '2026-12-28T12:34:02', workspace: wsAuto, mode: 'TREINO', activeOpKey: 'GIRO' }
+    ).nextState;
+
+    assert.equal(s.men, -0.5);
+    assert.equal(s.mep, 11);
+
+    // 4. Instant 1-read flat close on fast replay zeragem
+    const closed = applyScreenSnapshot(
+      s,
+      makeSnap({
+        em_posicao: false,
+        source: 'OCR_LOCAL',
+        res_dia_depois: 421.82,
+      }),
+      {
+        nowMs: t0 + 2_500,
+        nowIso: '2026-12-28T12:34:02',
+        workspace: wsAuto,
+        mode: 'TREINO',
+        activeOpKey: 'GIRO',
+        closeDebounceNeeded: 1,
+      }
+    );
+
+    assert.ok(closed.closedDraft);
+    assert.equal(closed.nextState.inPosition, false);
+    assert.equal(closed.closedDraft.ficha?.men, -0.5);
+    assert.equal(closed.closedDraft.ficha?.mep, 11);
+  });
 });
 
 

@@ -29,7 +29,7 @@ contextBridge.exposeInMainWorld('diarioDesktop', {
   restartConnector: () => ipcRenderer.invoke('desktop:restart-connector'),
 
   getWindowDisplay: () => ipcRenderer.invoke('desktop:get-window-display'),
-  minimizeWindow: () => ipcRenderer.invoke('desktop:minimize-window'),
+  minimizeWindow: (avoidDisplayId) => ipcRenderer.invoke('desktop:minimize-window', avoidDisplayId),
 
   onUpdateStatus: (callback) => {
     if (typeof callback !== 'function') return () => {};

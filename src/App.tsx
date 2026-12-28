@@ -162,8 +162,28 @@ function DiarioVivoShell() {
     }
   };
 
+  const [loadingStalled, setLoadingStalled] = useState(false);
+
   const loadWorkspaceData = useCallback(async (uid: string, wsId: string) => {
-    const [ops, chks] = await Promise.all([listOperations(uid, wsId), listCheckins(uid, wsId)]);
+    const withTimeout = <T,>(p: Promise<T>, ms: number, label: string): Promise<T> =>
+      new Promise<T>((resolve, reject) => {
+        const t = window.setTimeout(() => reject(new Error(`Tempo esgotado ao carregar ${label}. Verifique sua internet e tente novamente.`)), ms);
+        p.then(
+          (val) => {
+            window.clearTimeout(t);
+            resolve(val);
+          },
+          (err) => {
+            window.clearTimeout(t);
+            reject(err);
+          }
+        );
+      });
+    const [ops, chks] = await withTimeout(
+      Promise.all([listOperations(uid, wsId), listCheckins(uid, wsId)]),
+      14_000,
+      'operações do workspace'
+    );
     setOperations(ops);
     setCheckins(chks);
     setSelectedReplayId((prev) => (prev && ops.some((o) => o.id === prev) ? prev : ops[0]?.id ?? null));
@@ -188,30 +208,55 @@ function DiarioVivoShell() {
       setCheckins([]);
       setWorkspaceReady(false);
       setConnectionError(null);
+      setLoadingStalled(false);
       return;
     }
 
     let cancelled = false;
+    const stallTimer = window.setTimeout(() => {
+      if (!cancelled) setLoadingStalled(true);
+    }, 6000);
+
+    const withTimeout = <T,>(p: Promise<T>, ms: number, label: string): Promise<T> =>
+      new Promise<T>((resolve, reject) => {
+        const t = window.setTimeout(
+          () => reject(new Error(`Tempo esgotado ao carregar ${label}. Clique em "Tentar novamente".`)),
+          ms
+        );
+        p.then(
+          (val) => {
+            window.clearTimeout(t);
+            resolve(val);
+          },
+          (err) => {
+            window.clearTimeout(t);
+            reject(err);
+          }
+        );
+      });
+
     const bootstrap = async () => {
       setLoadingData(true);
       setWorkspaceReady(false);
       setConnectionError(null);
+      setLoadingStalled(false);
       try {
-        await ensureFirestoreOnline();
-        let wsList = await listWorkspaces(user.uid);
+        await withTimeout(ensureFirestoreOnline(), 6000, 'conexão com a nuvem').catch(() => undefined);
+        let wsList = await withTimeout(listWorkspaces(user.uid), 12_000, 'workspaces');
         if (wsList.length === 0) {
           const defaultWs = buildWorkspaceFromTemplate(user.uid, 'B3 Futuros (WDO/WIN)', 'b3_futuros', 'ws_b3_principal');
-          const saved = await saveNewWorkspace(user.uid, defaultWs);
+          const saved = await withTimeout(saveNewWorkspace(user.uid, defaultWs), 12_000, 'workspace padrão');
           wsList = [saved];
           await setActiveWorkspacePref(user.uid, saved.id).catch(() => undefined);
         }
         if (cancelled) return;
         const savedWsPref = localStorage.getItem(`diariovivo:ws:${user.uid}`);
         const initialWs = wsList.find((w) => w.id === savedWsPref)?.id ?? wsList[0].id;
-        const [ops, chks] = await Promise.all([
-          listOperations(user.uid, initialWs),
-          listCheckins(user.uid, initialWs),
-        ]);
+        const [ops, chks] = await withTimeout(
+          Promise.all([listOperations(user.uid, initialWs), listCheckins(user.uid, initialWs)]),
+          14_000,
+          'operações'
+        );
         if (cancelled) return;
         setWorkspaces(wsList);
         setActiveWsId(initialWs);
@@ -219,19 +264,25 @@ function DiarioVivoShell() {
         setCheckins(chks);
         setSelectedReplayId(ops[0]?.id ?? null);
         setWorkspaceReady(true);
+        setLoadingStalled(false);
       } catch (err) {
         if (!cancelled) {
-          const msg = formatFirestoreErrorForUser(err);
+          const msg =
+            err instanceof Error && err.message.startsWith('Tempo esgotado')
+              ? err.message
+              : formatFirestoreErrorForUser(err);
           setConnectionError(msg);
           notify(msg, 'err');
         }
       } finally {
+        window.clearTimeout(stallTimer);
         if (!cancelled) setLoadingData(false);
       }
     };
     void bootstrap();
     return () => {
       cancelled = true;
+      window.clearTimeout(stallTimer);
     };
   }, [authReady, user, notify, retryNonce]);
 
@@ -243,10 +294,19 @@ function DiarioVivoShell() {
     localStorage.setItem(`diariovivo:ws:${user.uid}`, wsId);
     setLoadingData(true);
     setWorkspaceReady(false);
+    setConnectionError(null);
+    setLoadingStalled(false);
     try {
       await loadWorkspaceData(user.uid, wsId);
       await setActiveWorkspacePref(user.uid, wsId).catch(() => undefined);
       setWorkspaceReady(true);
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message.startsWith('Tempo esgotado')
+          ? err.message
+          : formatFirestoreErrorForUser(err);
+      setConnectionError(msg);
+      notify(msg, 'err');
     } finally {
       setLoadingData(false);
     }
@@ -777,8 +837,25 @@ function DiarioVivoShell() {
       {/* Main Content */}
       <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 sm:px-6 py-5">
         {!connectionError && (loadingData || !workspaceReady) ? (
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11161E] p-10 text-center text-sm text-slate-500">
-            Carregando seu workspace e operações...
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11161E] p-10 text-center text-sm text-slate-500 space-y-3">
+            <div>Carregando seu workspace e operações...</div>
+            {loadingStalled && (
+              <div className="space-y-2 pt-1">
+                <p className="text-xs text-slate-400">
+                  A conexão inicial está demorando mais que o normal.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLoadingStalled(false);
+                    void ensureFirestoreOnline().then(() => setRetryNonce((n) => n + 1));
+                  }}
+                  className="inline-flex items-center justify-center rounded-lg bg-emerald-500 text-slate-950 px-4 py-1.5 text-xs font-bold hover:opacity-90"
+                >
+                  Tentar novamente
+                </button>
+              </div>
+            )}
           </div>
         ) : !activeWorkspace && connectionError ? (
           <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 dark:bg-amber-500/5 p-8 text-center space-y-3 max-w-lg mx-auto my-8">

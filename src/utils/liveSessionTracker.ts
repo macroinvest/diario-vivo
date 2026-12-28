@@ -294,7 +294,12 @@ function updatePriceBounds(
   prevMin: number | null,
   prevMax: number | null,
   refEntryPrice: number | null | undefined,
-  candidatePrice: number | null | undefined
+  candidatePrice: number | null | undefined,
+  options?: {
+    prevLastPrice?: number | null;
+    maxStepJump?: number | null;
+    isDirect?: boolean;
+  }
 ): { minPriceSeen: number | null; maxPriceSeen: number | null } {
   if (candidatePrice == null || !Number.isFinite(candidatePrice) || candidatePrice <= 0) {
     return { minPriceSeen: prevMin, maxPriceSeen: prevMax };
@@ -302,6 +307,19 @@ function updatePriceBounds(
   if (refEntryPrice != null && Number.isFinite(refEntryPrice) && refEntryPrice > 0) {
     const maxReasonable = Math.max(25, Math.abs(refEntryPrice) * 0.025);
     if (Math.abs(candidatePrice - refEntryPrice) > maxReasonable) {
+      return { minPriceSeen: prevMin, maxPriceSeen: prevMax };
+    }
+  }
+  // Reject isolated non-direct single-frame OCR/boleta-desync spikes (e.g. post-partial break-even Médio shift)
+  if (
+    !options?.isDirect &&
+    options?.prevLastPrice != null &&
+    Number.isFinite(options.prevLastPrice) &&
+    options.prevLastPrice > 0 &&
+    options?.maxStepJump != null &&
+    options.maxStepJump > 0
+  ) {
+    if (Math.abs(candidatePrice - options.prevLastPrice) > options.maxStepJump) {
       return { minPriceSeen: prevMin, maxPriceSeen: prevMax };
     }
   }
@@ -1202,22 +1220,43 @@ export function applyScreenSnapshot(
       : null;
     // Avoid letting synthetic Bid/Ask book spread (Ask on VENDA / Bid on COMPRA) inflate MEN/MEP
     // by +0.50 pt when no real trade print was observed on this frame.
+    // Also reject isolated non-direct single-frame price spikes (e.g. post-partial break-even Médio shift
+    // misread as market price) before updating either min/max bounds OR lastPrecoAtual.
+    const maxSingleFrameJump = tickSizeEarly && tickSizeEarly > 0 ? Math.max(tickSizeEarly * 24, 12) : 12;
+    const isSuspiciousNonDirectJump =
+      !snap.preco_atual_direto &&
+      snap.preco_atual != null &&
+      Number.isFinite(snap.preco_atual) &&
+      prev.lastPrecoAtual != null &&
+      Number.isFinite(prev.lastPrecoAtual) &&
+      Math.abs(snap.preco_atual - prev.lastPrecoAtual) > maxSingleFrameJump;
+    const safeSnapPrecoAtual = isSuspiciousNonDirectJump ? null : snap.preco_atual;
     const updatePriceForBounds =
       snap.preco_atual_book_fallback && (prev.minPriceSeen != null || prev.maxPriceSeen != null)
         ? null
-        : snap.preco_atual;
+        : safeSnapPrecoAtual;
     let nextBounds = updatePriceBounds(
       prev.minPriceSeen,
       prev.maxPriceSeen,
       nextEntryPriceRaw,
-      updatePriceForBounds
+      updatePriceForBounds,
+      {
+        prevLastPrice: prev.lastPrecoAtual,
+        maxStepJump: maxSingleFrameJump,
+        isDirect: Boolean(snap.preco_atual_direto),
+      }
     );
     if (snap.preco_min_janela != null && Number.isFinite(snap.preco_min_janela)) {
       nextBounds = updatePriceBounds(
         nextBounds.minPriceSeen,
         nextBounds.maxPriceSeen,
         nextEntryPriceRaw,
-        snap.preco_min_janela
+        snap.preco_min_janela,
+        {
+          prevLastPrice: prev.lastPrecoAtual,
+          maxStepJump: maxSingleFrameJump * 2,
+          isDirect: true,
+        }
       );
     }
     if (snap.preco_max_janela != null && Number.isFinite(snap.preco_max_janela)) {
@@ -1225,7 +1264,12 @@ export function applyScreenSnapshot(
         nextBounds.minPriceSeen,
         nextBounds.maxPriceSeen,
         nextEntryPriceRaw,
-        snap.preco_max_janela
+        snap.preco_max_janela,
+        {
+          prevLastPrice: prev.lastPrecoAtual,
+          maxStepJump: maxSingleFrameJump * 2,
+          isDirect: true,
+        }
       );
     }
     if (inferredAddPrice != null) {
@@ -1278,7 +1322,7 @@ export function applyScreenSnapshot(
         totalEntryQty,
         totalEntryWeightedSum,
         boletaMedioHist,
-        lastPrecoAtual: snap.preco_atual ?? prev.lastPrecoAtual,
+        lastPrecoAtual: safeSnapPrecoAtual ?? prev.lastPrecoAtual,
         lastPontos: pts,
         lastResultadoAberto: rs,
         mep: nextMep,

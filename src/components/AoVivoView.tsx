@@ -350,23 +350,24 @@ function ScreenSlotCard({
     const el = localRef.current;
     if (!screen) return;
     onVideoRef(screen.id, el);
-    if (el && el.srcObject !== screen.stream) {
-      el.srcObject = screen.stream;
-      if (!pausePreview) {
-        void el.play().catch(() => undefined);
+    if (el) {
+      if (el.srcObject !== screen.stream) {
+        el.srcObject = screen.stream;
       }
+      void el.play().catch(() => undefined);
     }
     return () => {
       onVideoRef(screen.id, null);
     };
-  }, [screen, onVideoRef, pausePreview]);
+  }, [screen, onVideoRef]);
 
+  // Never call el.pause() on live desktop capture <video> elements: in Electron/Windows,
+  // pausing a capture <video> prevents initial frame decode (black tiles on Telas 3/4)
+  // and can stall Chromium's compositor/MediaRecorder pipeline.
   useEffect(() => {
     const el = localRef.current;
     if (!el || !screen) return;
-    if (pausePreview) {
-      if (!el.paused) el.pause();
-    } else if (el.paused) {
+    if (!pausePreview && el.paused) {
       void el.play().catch(() => undefined);
     }
   }, [pausePreview, screen]);
@@ -1382,6 +1383,7 @@ export function AoVivoView({
         }
         peakRecordedScreensRef.current = Math.max(peakRecordedScreensRef.current, multiRecordersRef.current.size);
         setRecordingNow(true);
+        startLocalTradeVoiceCapture();
         return { started: true, preRollSec };
       }
     }
@@ -1421,7 +1423,12 @@ export function AoVivoView({
       entries.map(
         (entry) =>
           new Promise<RecordedSlotTrack | null>((resolve) => {
+            let settled = false;
+            let safetyTimer: number | null = null;
             const finish = () => {
+              if (settled) return;
+              settled = true;
+              if (safetyTimer != null) window.clearTimeout(safetyTimer);
               const mime = entry.recorder.mimeType || 'video/webm';
               const blob = entry.chunks.length > 0 ? new Blob(entry.chunks, { type: mime }) : null;
               entry.chunks = [];
@@ -1443,8 +1450,17 @@ export function AoVivoView({
               finish();
               return;
             }
+            safetyTimer = window.setTimeout(finish, 3000);
             entry.recorder.onstop = finish;
             try {
+              // Flush any buffered frames immediately (essential for fast <2s scalps/replays)
+              if (entry.recorder.state === 'recording') {
+                try {
+                  entry.recorder.requestData();
+                } catch {
+                  // ignore if not supported
+                }
+              }
               entry.recorder.stop();
             } catch {
               finish();
@@ -2336,16 +2352,53 @@ export function AoVivoView({
         if (plan.length === 0) return;
 
         let okCount = 0;
-        for (const item of plan) {
+        const failedItems: typeof plan = [];
+        for (let i = 0; i < plan.length; i++) {
+          const item = plan[i];
           if (cancelled) break;
           if (screensRef.current.some((s) => s.slot === item.slot.slot)) continue;
+          if (i > 0) {
+            // Brief stagger avoids Windows WGC/DXGI dropping a monitor when 4 streams start simultaneously
+            await new Promise((resolve) => window.setTimeout(resolve, 90));
+          }
+          if (cancelled) break;
           const ok = await connectDesktopSlot(item.slot.slot, item.display, {
             persistBinding: false,
             silent: true,
           });
           if (ok) okCount += 1;
+          else failedItems.push(item);
         }
-        if (!cancelled && okCount > 0) {
+
+        // Retry any failed slot once after 700ms (with fresh display list in case sourceId refreshed)
+        const stillFailed: number[] = [];
+        if (!cancelled && failedItems.length > 0) {
+          await new Promise((resolve) => window.setTimeout(resolve, 700));
+          if (!cancelled) {
+            const freshDisplays = await desktopApi.listDisplays().catch(() => displays);
+            if (!cancelled && freshDisplays.length > 0) {
+              setDesktopDisplays(freshDisplays);
+            }
+            for (const item of failedItems) {
+              if (cancelled) break;
+              if (screensRef.current.some((s) => s.slot === item.slot.slot)) continue;
+              const freshDisp =
+                freshDisplays.find((d) => d.displayId === item.display.displayId) ?? item.display;
+              const ok = await connectDesktopSlot(item.slot.slot, freshDisp, {
+                persistBinding: false,
+                silent: true,
+              });
+              if (ok) okCount += 1;
+              else stillFailed.push(item.slot.slot);
+            }
+          }
+        }
+
+        if (!cancelled && stillFailed.length > 0) {
+          const slotsLabel = stillFailed.map((s) => `Tela ${s}`).join(', ');
+          pushFeed('sistema', `Não foi possível reconectar automaticamente: ${slotsLabel}. Selecione o monitor no card.`);
+          notify(`Falha ao reconectar ${slotsLabel} — selecione o monitor no slot.`, 'warn');
+        } else if (!cancelled && okCount > 0) {
           pushFeed('sistema', `${okCount} tela(s) do workspace conectadas automaticamente pelo App Desktop.`);
           notify(`${okCount} tela(s) conectadas automaticamente!`, 'ok');
         }
@@ -2633,6 +2686,9 @@ export function AoVivoView({
     }
     const qtdVideo = getVideoForBoletaSlot(qtdTarget.slot.slot);
     if (!qtdVideo) return;
+    if (qtdVideo.paused) {
+      void qtdVideo.play().catch(() => undefined);
+    }
 
     readingInFlightRef.current = true;
     setAiReading(true);
@@ -2720,9 +2776,14 @@ export function AoVivoView({
           setAiError(null);
           return;
         }
-        // While in position, don't stall forever on transient OCCLUDED — check Res. Aberto before holding
+        // While in position, don't stall forever on transient OCCLUDED — check Res. Aberto AND Médio.
+        // When the trader zeroes out, Profit clears Res. Aberto ("—", null) and Médio ("—", null),
+        // so both blank (or Res. Aberto == 0) confirms the position is actually flat!
         const fallbackRa = preRaOut ?? (raTarget && raSource ? await worker.readMoney(raSource, raTarget.roi) : null);
-        if (fallbackRa?.value == null || Math.abs(fallbackRa.value) >= 0.05) {
+        const fallbackMedBlank = Boolean(medTarget && medSource) && preMedOut?.value == null;
+        const raZero = fallbackRa?.value != null && Math.abs(fallbackRa.value) < 0.05;
+        const bothBlank = Boolean(raTarget && raSource) && fallbackRa?.value == null && fallbackMedBlank;
+        if (!raZero && !bothBlank) {
           setOcrOccluded(true);
           setAiError(null);
           return;
@@ -2820,65 +2881,108 @@ export function AoVivoView({
           return;
         }
 
-        const sideForCalc = qtdRes.state === 'COMPRA' || qtdRes.state === 'VENDA' ? qtdRes.state : cur.lado;
-        const medioForCalc = precoMedio ?? cur.precoEntrada;
-        const rtdDirectLast =
-          rtdSel?.quote.ult != null &&
-          isPlausiblePrice(rtdSel.quote.ult, activeAsset, medioForCalc ?? cur.lastPrecoAtual)
-            ? rtdSel.quote.ult
-            : null;
-        const ocrDirectLast =
-          ultimoOut.value != null &&
-          isPlausiblePrice(ultimoOut.value, activeAsset, medioForCalc ?? cur.lastPrecoAtual)
-            ? ultimoOut.value
-            : null;
-        const directLast = rtdDirectLast ?? ocrDirectLast;
-        const directTrusted = rtdDirectLast != null;
-        const effBid = baOut.bid ?? (rtdSel?.quote.ocp != null ? rtdSel.quote.ocp : null);
-        const effAsk = baOut.ask ?? (rtdSel?.quote.ovd != null ? rtdSel.quote.ovd : null);
+        // Cross-ROI flat override while already in position:
+        // If the colored position pill is GONE AND both Médio and Res. Aberto are empty/zero,
+        // the boleta is actually ZERADO (OCR misread the '-' dash as a digit) — close cleanly instead of sticking open!
+        const allOpenSignalsGone =
+          cur.inPosition &&
+          qtdRes.pillSide === null &&
+          Boolean(medTarget && medSource) &&
+          medOut.value == null &&
+          Boolean(raTarget && raSource) &&
+          (raOut.value == null || Math.abs(raOut.value) < 0.05);
 
-        if (rtdDirectLast != null) {
-          const boundsSinceMs = !cur.inPosition
-            ? nowMs - 1800
-            : Math.max(cur.startedMs ?? nowMs - 1800, (lastOcrPollMsRef.current || nowMs - 600) - 150);
-          const winBounds = getRtdPriceBoundsInWindow({
-            history: rtdTickHistoryRef.current,
-            sinceMs: boundsSinceMs,
-            quote: rtdSel?.quote,
-            refPrice: medioForCalc ?? cur.lastPrecoAtual ?? rtdDirectLast,
-            maxDelta: activeAsset === 'WIN' || activeAsset === 'IND' ? 1200 : 45,
-          });
-          if (winBounds) {
-            tickWindowBounds = { min: winBounds.min, max: winBounds.max };
+        if (allOpenSignalsGone) {
+          emPosicao = false;
+          closeDebounceNeeded = 2;
+          const rdClose =
+            rdTarget && rdSource
+              ? await worker.readMoney(rdSource, rdTarget.roi)
+              : { value: null, raw: '' };
+          if (rdClose.value != null) {
+            resDiaDepois = rdClose.value;
+            setLiveResDia(rdClose.value);
+            flatRdHistRef.current = [...flatRdHistRef.current.slice(-29), { ms: nowMs, value: rdClose.value }];
           }
-        }
+        } else {
+          const sideForCalc = qtdRes.state === 'COMPRA' || qtdRes.state === 'VENDA' ? qtdRes.state : cur.lado;
+          const medioForCalc = precoMedio ?? cur.precoEntrada;
+          const rtdDirectLast =
+            rtdSel?.quote.ult != null &&
+            isPlausiblePrice(rtdSel.quote.ult, activeAsset, medioForCalc ?? cur.lastPrecoAtual)
+              ? rtdSel.quote.ult
+              : null;
+          const ocrDirectLast =
+            ultimoOut.value != null &&
+            isPlausiblePrice(ultimoOut.value, activeAsset, medioForCalc ?? cur.lastPrecoAtual)
+              ? ultimoOut.value
+              : null;
+          const directLast = rtdDirectLast ?? ocrDirectLast;
+          const directTrusted = rtdDirectLast != null;
+          const effBid = baOut.bid ?? (rtdSel?.quote.ocp != null ? rtdSel.quote.ocp : null);
+          const effAsk = baOut.ask ?? (rtdSel?.quote.ovd != null ? rtdSel.quote.ovd : null);
 
-        const pLast = inferLastPriceFromBoleta({
-          curMedio: medioForCalc,
-          resAberto: raRes.value,
-          qty: qtdRes.qty,
-          side: sideForCalc,
-          bid: effBid,
-          ask: effAsk,
-          ativo: activeAsset,
-          ws,
-          feeCtHint: priorFeeCtRef.current,
-          openFeeSamples: cur.openFeeSamples,
-        });
-        const resolvedLast = resolveLiveLastPrice({
-          directLast,
-          directTrusted,
-          boletaLast: pLast,
-          bid: effBid,
-          ask: effAsk,
-          side: sideForCalc,
-          refPrice: medioForCalc ?? cur.precoEntrada,
-          lastValidPrice: cur.lastPrecoAtual,
-          ativo: activeAsset,
-          ws,
-        });
-        precoAtual = resolvedLast.price;
-        lastPriceSource = resolvedLast.source;
+          if (rtdDirectLast != null) {
+            const boundsSinceMs = !cur.inPosition
+              ? nowMs - 1800
+              : Math.max(cur.startedMs ?? nowMs - 1800, (lastOcrPollMsRef.current || nowMs - 600) - 150);
+            const winBounds = getRtdPriceBoundsInWindow({
+              history: rtdTickHistoryRef.current,
+              sinceMs: boundsSinceMs,
+              quote: rtdSel?.quote,
+              refPrice: medioForCalc ?? cur.lastPrecoAtual ?? rtdDirectLast,
+              maxDelta: activeAsset === 'WIN' || activeAsset === 'IND' ? 1200 : 45,
+            });
+            if (winBounds) {
+              tickWindowBounds = { min: winBounds.min, max: winBounds.max };
+            }
+          }
+
+          // On the exact frame Qtd changes (partial exit or scale-in), Profit Pro repaints Qtd, Médio
+          // (break-even shift), and Res. Aberto asynchronously. Skip inferLastPriceFromBoleta on that
+          // transition frame so a shifted break-even Médio never creates a fake MEN/MEP spike!
+          const qtyChangedOnFrame =
+            cur.inPosition &&
+            cur.currentContratos != null &&
+            qtdRes.qty != null &&
+            qtdRes.qty !== cur.currentContratos;
+          const rawPLast = qtyChangedOnFrame
+            ? null
+            : inferLastPriceFromBoleta({
+                curMedio: medioForCalc,
+                resAberto: raRes.value,
+                qty: qtdRes.qty,
+                side: sideForCalc,
+                bid: effBid,
+                ask: effAsk,
+                ativo: activeAsset,
+                ws,
+                feeCtHint: priorFeeCtRef.current,
+                openFeeSamples: cur.openFeeSamples,
+              });
+          const tickForGuard = getTickSize(ws, activeAsset) ?? 0.5;
+          const maxBoletaStep = activeAsset === 'WIN' || activeAsset === 'IND' ? 250 : Math.max(tickForGuard * 20, 10);
+          const pLast =
+            rawPLast != null &&
+            Number.isFinite(rawPLast) &&
+            (directLast == null || Math.abs(rawPLast - directLast) <= Math.max(tickForGuard * 4, 2)) &&
+            (cur.lastPrecoAtual == null || Math.abs(rawPLast - cur.lastPrecoAtual) <= maxBoletaStep)
+              ? rawPLast
+              : null;
+          const resolvedLast = resolveLiveLastPrice({
+            directLast,
+            directTrusted,
+            boletaLast: pLast,
+            bid: effBid,
+            ask: effAsk,
+            side: sideForCalc,
+            refPrice: medioForCalc ?? cur.precoEntrada,
+            lastValidPrice: cur.lastPrecoAtual,
+            ativo: activeAsset,
+            ws,
+          });
+          precoAtual = resolvedLast.price;
+          lastPriceSource = resolvedLast.source;
 
         // Dual-source wick fusion (merges pre-LAST boleta math + RTD/LAST feed + 60–200 Hz zero-drop samples):
         // When both boleta-inferred P_Last (from Res. Aberto + Médio) and directLast agree within 2 ticks,
@@ -2944,11 +3048,12 @@ export function AoVivoView({
           });
         }
 
-        if (!cur.inPosition || cur.resDiaAntes == null) {
-          const pre = pickPreEntryResDia(flatRdHistRef.current, nowMs, lastClosedTradeMsRef.current);
-          if (pre.value != null) {
-            resDiaAntes = pre.value;
-            rdAntesFonte = pre.source;
+          if (!cur.inPosition || cur.resDiaAntes == null) {
+            const pre = pickPreEntryResDia(flatRdHistRef.current, nowMs, lastClosedTradeMsRef.current);
+            if (pre.value != null) {
+              resDiaAntes = pre.value;
+              rdAntesFonte = pre.source;
+            }
           }
         }
       } else if (!isOpenQtd && cur.inPosition) {
@@ -2959,6 +3064,7 @@ export function AoVivoView({
             : { value: null, raw: '' });
         raRes = raCheck;
         const medBlank = !medTarget || !medSource || preMedOut?.value == null;
+        const raFlat = raRes.value == null || Math.abs(raRes.value) < 0.05;
         const unknownLooksFlat =
           qtdRes.state === 'UNKNOWN' &&
           qtdRes.pillSide === null &&
@@ -2974,7 +3080,10 @@ export function AoVivoView({
             rdTarget && rdSource
               ? await worker.readMoney(rdSource, rdTarget.roi)
               : { value: null, raw: '' };
-          if (raRes.value != null) {
+          if (qtdRes.state === 'ZERADO' && raFlat && medBlank) {
+            // Triple confirmation (Qtd ZERADO + Res. Aberto blank/zero + Médio blank): instant 1-read close for fast scalps/replays!
+            closeDebounceNeeded = 1;
+          } else if (raRes.value != null) {
             closeDebounceNeeded = Math.abs(raRes.value) < 0.05 ? 2 : 3;
           } else {
             closeDebounceNeeded = 2;
@@ -3319,7 +3428,7 @@ export function AoVivoView({
         await readLocalOcrOnce();
       }
       if (!cancelled) {
-        const nextDelay = trackedRef.current.inPosition ? 320 : 450;
+        const nextDelay = trackedRef.current.inPosition ? 220 : 420;
         timerId = window.setTimeout(() => void tick(), nextDelay);
       }
     };
@@ -3869,13 +3978,15 @@ export function AoVivoView({
       if (micOk && sessionActiveRef.current && !micMutedRef.current) {
         startVoiceRecognition(false);
       }
-      // Option A: in Desktop mode, minimize Diário Vivo automatically on session start so the boleta is never covered
-      if (desktopMode && autoMinimizeOnStart && findBoletaRoi(sensorSlotsRef.current, 'qtd')) {
+      // In Desktop mode, move focus away or minimize Diário Vivo ONLY if it's on the same monitor as the boleta
+      const qtdRoiForMin = findBoletaRoi(sensorSlotsRef.current, 'qtd');
+      if (desktopMode && autoMinimizeOnStart && qtdRoiForMin) {
         const dApi = getDesktopApi();
         if (dApi?.minimizeWindow) {
+          const boletaDisplayId = qtdRoiForMin.slot.desktopDisplayId || undefined;
           window.setTimeout(() => {
             if (sessionActiveRef.current) {
-              void dApi.minimizeWindow?.();
+              void dApi.minimizeWindow?.(boletaDisplayId);
             }
           }, 350);
         }
@@ -4915,9 +5026,6 @@ export function AoVivoView({
                   <div className={`grid grid-cols-1 ${visibleSlots.length >= 2 ? 'sm:grid-cols-2' : ''} gap-2.5`}>
                     {visibleSlots.map((slotCfg) => {
                       const liveScreen = screens.find((sc) => sc.slot === slotCfg.slot) ?? null;
-                      const hasBoletaRois = slotCfg.rois.some((r) => r.kind !== 'privacidade');
-                      const hasPrivacy = slotCfg.rois.some((r) => r.kind === 'privacidade');
-                      const shouldPausePreview = previewHidden && !hasBoletaRois && (!recordingNow || !hasPrivacy);
                       return (
                         <ScreenSlotCard
                           key={slotCfg.slot}
@@ -4926,7 +5034,7 @@ export function AoVivoView({
                           showRoiOverlay={showRoiOverlay}
                           isGuidedTarget={guidedSlot === slotCfg.slot}
                           canSwap={screens.length >= 2}
-                          pausePreview={shouldPausePreview}
+                          pausePreview={false}
                           isDesktopMode={desktopMode}
                           desktopDisplays={desktopDisplays}
                           onVideoRef={registerVideoRef}

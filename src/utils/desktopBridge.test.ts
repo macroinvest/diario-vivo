@@ -136,4 +136,25 @@ describe('desktopBridge', () => {
     assert.equal(parseDesktopAuthHandoffParams('?desktop_auth_port=abc&desktop_auth_state=' + validState), null);
     assert.equal(parseDesktopAuthHandoffParams(''), null);
   });
+
+  it('matches primary monitor fallback and relaxed bounds when Windows shifts displayId or DPI', () => {
+    const byRelaxed = matchDesktopDisplayForSlot(
+      {
+        desktopDisplayId: 'old-id',
+        desktopBounds: { x: -1905, y: 12, width: 1920, height: 1080 },
+      },
+      DISPLAYS
+    );
+    assert.equal(byRelaxed?.displayId, '2779098405');
+
+    const byPrimary = matchDesktopDisplayForSlot(
+      {
+        desktopDisplayId: 'expired-id',
+        desktopDisplayName: 'Monitor 1 (Principal)',
+        desktopBounds: { x: 0, y: 0, width: 1536, height: 864 },
+      },
+      DISPLAYS
+    );
+    assert.equal(byPrimary?.displayId, '2528732444');
+  });
 });

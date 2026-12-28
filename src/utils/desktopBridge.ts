@@ -117,7 +117,7 @@ export interface DiarioDesktopAPI {
   getConnectorStatus?: () => Promise<DesktopConnectorStatus>;
   restartConnector?: () => Promise<DesktopConnectorStatus>;
   getWindowDisplay?: () => Promise<DesktopWindowDisplayInfo | null>;
-  minimizeWindow?: () => Promise<boolean>;
+  minimizeWindow?: (avoidDisplayId?: string) => Promise<boolean>;
   onUpdateStatus: (cb: (state: DesktopUpdateState) => void) => () => void;
 }
 
@@ -153,8 +153,9 @@ export function formatDesktopDisplayLabel(d: DesktopDisplaySource, index = 0): s
  * Matches a persisted SensorSlotConfig against the live list of Windows monitors.
  * Priority:
  * 1. Exact Electron displayId match
- * 2. Exact physical bounds match (x, y, width, height) — resilient across driver updates
+ * 2. Physical bounds match (x, y, width, height) — resilient across driver/DPI updates
  * 3. Saved displayName match (when unique or unused)
+ * 4. Primary monitor fallback when the saved binding clearly referenced the primary display
  */
 export function matchDesktopDisplayForSlot(
   slot: Pick<SensorSlotConfig, 'desktopDisplayId' | 'desktopDisplayName' | 'desktopBounds'>,
@@ -175,20 +176,38 @@ export function matchDesktopDisplayForSlot(
 
   const b = slot.desktopBounds;
   if (b && Number.isFinite(b.width) && Number.isFinite(b.height) && b.width > 0 && b.height > 0) {
-    const byBounds = available.find(
+    const byTightBounds = available.find(
       (d) =>
         Math.abs(d.x - b.x) <= 8 &&
         Math.abs(d.y - b.y) <= 8 &&
         Math.abs(d.width - b.width) <= 8 &&
         Math.abs(d.height - b.height) <= 8
     );
-    if (byBounds) return byBounds;
+    if (byTightBounds) return byTightBounds;
+
+    const byRelaxedBounds = available.find(
+      (d) =>
+        Math.abs(d.x - b.x) <= 32 &&
+        Math.abs(d.y - b.y) <= 32 &&
+        Math.abs(d.width - b.width) <= 32 &&
+        Math.abs(d.height - b.height) <= 32
+    );
+    if (byRelaxedBounds) return byRelaxedBounds;
   }
 
   const savedName = (slot.desktopDisplayName || '').trim().toLowerCase();
   if (savedName) {
     const byName = available.find((d) => d.name.trim().toLowerCase() === savedName);
     if (byName) return byName;
+  }
+
+  // Fallback for primary monitor if Windows reassigned displayId/DPI after reboot/driver update
+  const looksPrimary =
+    (savedName && savedName.includes('principal')) ||
+    (b != null && b.x === 0 && b.y === 0);
+  if (looksPrimary) {
+    const primaryAvail = available.find((d) => d.isPrimary);
+    if (primaryAvail) return primaryAvail;
   }
 
   return null;
@@ -223,7 +242,8 @@ export function resolveWorkspaceDesktopAssignments(
 
 /**
  * Captures a Windows monitor directly inside Electron using chromeMediaSource='desktop'
- * with ZERO system popup dialog and up to 60 FPS for primary trading/OCR slots.
+ * with ZERO system popup dialog (16 FPS primary / 8 FPS auxiliary in Full HD).
+ * Automatically retries once with minimal constraints if Chromium rejects explicit resolution/FPS bounds.
  */
 export async function captureDesktopDisplayStream(
   display: DesktopDisplaySource,
@@ -238,22 +258,35 @@ export async function captureDesktopDisplayStream(
   const maxHeight = Math.max(1080, display.height || 1080);
 
   // Electron desktopCapturer requires legacy Chromium mandatory constraints for silent monitor streams
-  const constraints = {
+  const preferredConstraints = {
     audio: false,
     video: {
       mandatory: {
         chromeMediaSource: 'desktop',
         chromeMediaSourceId: display.sourceId,
-        minWidth: 640,
         maxWidth,
-        minHeight: 360,
         maxHeight,
         maxFrameRate,
       },
     },
   } as unknown as MediaStreamConstraints;
 
-  return navigator.mediaDevices.getUserMedia(constraints);
+  try {
+    return await navigator.mediaDevices.getUserMedia(preferredConstraints);
+  } catch {
+    // Brief pause then retry with minimal desktop source constraints (resilient across Windows WGC/DPI quirks)
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    const fallbackConstraints = {
+      audio: false,
+      video: {
+        mandatory: {
+          chromeMediaSource: 'desktop',
+          chromeMediaSourceId: display.sourceId,
+        },
+      },
+    } as unknown as MediaStreamConstraints;
+    return navigator.mediaDevices.getUserMedia(fallbackConstraints);
+  }
 }
 
 /**

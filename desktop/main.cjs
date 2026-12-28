@@ -30,6 +30,12 @@ const REPLAY_SCHEME = 'diario-replay';
 const VIDEO_EXT_RE = /\.(webm|mp4|mkv|mov)$/i;
 const SAFE_WS_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 
+// Prevent Windows DWM occlusion / backgrounding from freezing desktopCapturer <video> frames & OCR timers
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
+app.commandLine.appendSwitch('disable-background-timer-throttling');
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
+
 // Must be registered before app.whenReady()
 protocol.registerSchemesAsPrivileged([
   {
@@ -826,13 +832,26 @@ function registerIpcHandlers() {
     }
   });
 
-  ipcMain.handle('desktop:minimize-window', (event) => {
+  ipcMain.handle('desktop:minimize-window', (event, avoidDisplayId) => {
     assertTrustedIpc(event);
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.minimize();
-      return true;
+    if (!mainWindow || mainWindow.isDestroyed()) return false;
+    try {
+      const targetAvoid = typeof avoidDisplayId === 'string' ? avoidDisplayId.trim() : '';
+      if (targetAvoid) {
+        const bounds = mainWindow.getBounds();
+        const curDisp = screen.getDisplayMatching(bounds);
+        // If Diário Vivo is already on another monitor (not covering the boleta), just blur focus
+        // instead of OS-minimizing so Windows DWM never suspends live video decoding.
+        if (curDisp && String(curDisp.id) !== targetAvoid) {
+          mainWindow.blur();
+          return true;
+        }
+      }
+    } catch {
+      // Fall through to standard minimize
     }
-    return false;
+    mainWindow.minimize();
+    return true;
   });
 }
 
