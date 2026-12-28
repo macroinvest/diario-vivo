@@ -300,6 +300,31 @@ export function isBoletaRowOccludedBuffer(
 }
 
 /**
+ * Returns true when a captured Qtd ROI frame looks like a bright white/light-gray window
+ * (e.g. Diário Vivo header or OS dialog) covering a dark Profit Pro boleta, so it must NEVER
+ * be saved as the ZERADO baseline.
+ */
+export function isLikelyWhiteOccludedFrame(buf: RgbaBuffer | null): boolean {
+  if (!buf || !buf.data || buf.width <= 0 || buf.height <= 0) return true;
+  const { width, height, data } = buf;
+  const totalPx = Math.max(1, width * height);
+  let brightNeutralPx = 0;
+  let lumaSum = 0;
+  for (let i = 0; i < data.length; i += 4) {
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
+    const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+    lumaSum += luma;
+    const sat = Math.max(r, g, b) - Math.min(r, g, b);
+    if (luma >= 180 && sat <= 35) brightNeutralPx++;
+  }
+  const meanLuma = lumaSum / totalPx;
+  const brightRatio = brightNeutralPx / totalPx;
+  return meanLuma >= 155 || brightRatio >= 0.45;
+}
+
+/**
  * Cross-ROI confirmation guard when transitioning from ZERADO -> OPEN.
  * Prevents phantom trades (e.g. when a browser window grazes the edge of Qtd while Profit Pro
  * is actually flat with Médio = R$ 0,00 and Res. Aberto = R$ 0,00, or when sibling ROIs are covered).

@@ -86,6 +86,7 @@ export interface DesktopConnectorStatus {
   external: boolean;
   port: number;
   pid: number | null;
+  connectorVersion?: string | null;
   error: string | null;
 }
 

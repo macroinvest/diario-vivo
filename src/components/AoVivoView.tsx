@@ -73,6 +73,7 @@ import {
   computeRgbaSimilarityMae,
   detectQtdOpenSignal,
   extractVideoRoiImageData,
+  isLikelyWhiteOccludedFrame,
   isPlausiblePrice,
   shouldRejectUnconfirmedOcrOpen,
   type OcrFrameSource,
@@ -153,6 +154,7 @@ import {
   parseRtdBridgePayload,
   pushRtdTick,
   selectRtdQuoteForAsset,
+  shouldMarkBridgeUnreachable,
   TURBO_IDLE_HZ,
   TURBO_IN_POSITION_HZ,
   type ProfitAuditBridgePayload,
@@ -752,11 +754,23 @@ export function AoVivoView({
   const rtdEnabledRef = useRef(rtdEnabled);
   const rtdLatestPayloadRef = useRef<RtdBridgePayload | null>(null);
   const rtdLastOkMsRef = useRef<number>(0);
+  const rtdConsecFailsRef = useRef<number>(0);
   const rtdTickHistoryRef = useRef<RtdTickSample[]>([]);
   const lastOcrPollMsRef = useRef<number>(0);
   const tradeEntryRtdPayloadRef = useRef<RtdBridgePayload | null>(null);
+  const desktopDisplaysRef = useRef<DesktopDisplaySource[]>([]);
+  const sessionUnoccludedAtMsRef = useRef<number>(0);
   // Desktop Capture-Only Lossless Bundle Engine + Idle Precision Queue + Idle-Only Whisper Queue
   const [bundleModeActive, setBundleModeActive] = useState(false);
+  const [bundleEngineError, setBundleEngineError] = useState<string | null>(null);
+  const [bundleDiag, setBundleDiag] = useState<{
+    connectorVersion?: string;
+    phase?: string;
+    lastError?: string | null;
+    lastBuyPx?: number;
+    lastRedPx?: number;
+    lastBrightPx?: number;
+  } | null>(null);
   const [pendingBundlesCount, setPendingBundlesCount] = useState(0);
   const [processingBundleNow, setProcessingBundleNow] = useState(false);
   const [pendingAudioCount, setPendingAudioCount] = useState(0);
@@ -788,6 +802,7 @@ export function AoVivoView({
   hfTurboEnabledRef.current = hfTurboEnabled;
   hfActualHzRef.current = hfActualHz;
   selectedMicIdRef.current = selectedMicId;
+  desktopDisplaysRef.current = desktopDisplays;
 
   screensRef.current = screens;
   sensorSlotsRef.current = sensorSlots;
@@ -866,7 +881,7 @@ export function AoVivoView({
     const pollRtd = async () => {
       if (cancelled) return;
       const ctrl = new AbortController();
-      const abortId = window.setTimeout(() => ctrl.abort(), 450);
+      const abortId = window.setTimeout(() => ctrl.abort(), 1200);
       try {
         const activeRtdAsset = (ocrAssetRef.current || workspaceRef.current.ativos?.[0]?.ticker || 'WDO').trim();
         const rtdUrl = `${DEFAULT_RTD_BRIDGE_URL}?asset=${encodeURIComponent(activeRtdAsset)}`;
@@ -878,6 +893,7 @@ export function AoVivoView({
         window.clearTimeout(abortId);
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         // Even if Profit Pro RTD isn't streaming yet (e.g. Profit One), the local Connector HTTP server IS alive!
+        rtdConsecFailsRef.current = 0;
         setBridgeReachable(true);
         const json = await resp.json();
         const parsed = parseRtdBridgePayload(json);
@@ -908,16 +924,19 @@ export function AoVivoView({
       } catch {
         window.clearTimeout(abortId);
         if (!cancelled) {
-          setBridgeReachable(false);
-          setRtdStatus('offline');
-          if (Date.now() - rtdLastOkMsRef.current > 2500) {
+          rtdConsecFailsRef.current += 1;
+          if (shouldMarkBridgeUnreachable(rtdConsecFailsRef.current, 3)) {
+            setBridgeReachable(false);
+            setRtdStatus('offline');
+          }
+          if (Date.now() - rtdLastOkMsRef.current > 3500) {
             setRtdActiveSymbol(null);
             setRtdLastPrice(null);
           }
         }
       }
       if (!cancelled) {
-        const delayMs = sessionActiveRef.current ? 80 : 750;
+        const delayMs = sessionActiveRef.current ? 150 : 750;
         timerId = window.setTimeout(() => void pollRtd(), delayMs);
       }
     };
@@ -1943,6 +1962,11 @@ export function AoVivoView({
         setMicMuted(false);
         micMutedRef.current = false;
         setMicError(null);
+        try {
+          window.localStorage.setItem('dv_mic_auto_enabled', '1');
+        } catch {
+          // ignore
+        }
         stream.getAudioTracks().forEach((t) => {
           t.enabled = true;
           t.addEventListener('ended', () => {
@@ -2543,6 +2567,24 @@ export function AoVivoView({
     }
   }, [autoMinimizeOnStart]);
 
+  // Auto-keep microphone live on Desktop when previously enabled by the user
+  useEffect(() => {
+    if (!desktopMode) return;
+    let shouldAuto = true;
+    try {
+      shouldAuto = window.localStorage.getItem('dv_mic_auto_enabled') !== '0';
+    } catch {
+      shouldAuto = true;
+    }
+    if (!shouldAuto || micStreamRef.current) return;
+    const t = window.setTimeout(() => {
+      if (!micStreamRef.current) {
+        void ensureMicStream();
+      }
+    }, 900);
+    return () => window.clearTimeout(t);
+  }, [desktopMode, ensureMicStream]);
+
   const handleSaveSlotConfig = useCallback(
     async (updated: SensorSlotConfig) => {
       const nextSlots = sensorSlotsRef.current.map((s) => (s.slot === updated.slot ? updated : s));
@@ -2773,6 +2815,10 @@ export function AoVivoView({
       notify('Não foi possível capturar o frame da linha Qtd.', 'err');
       return false;
     }
+    if (isLikelyWhiteOccludedFrame(cap.imageData)) {
+      notify('A boleta está coberta por uma janela clara. Deixe a boleta visível e tente novamente.', 'warn');
+      return false;
+    }
     qtdBaselineRef.current = {
       width: cap.width,
       height: cap.height,
@@ -2910,10 +2956,15 @@ export function AoVivoView({
         setOcrOccluded(false);
       }
 
-      // Auto-learn ZERADO baseline from the same frozen frame on first confirmed flat read
-      if (!qtdBaselineRef.current && !cur.inPosition && qtdRes.state === 'ZERADO') {
+      // Auto-learn ZERADO baseline only after any auto-minimize finished and never from a bright white window
+      if (
+        !qtdBaselineRef.current &&
+        !cur.inPosition &&
+        qtdRes.state === 'ZERADO' &&
+        Date.now() >= sessionUnoccludedAtMsRef.current
+      ) {
         const cap = extractVideoRoiImageData(qtdSource, qtdTarget.roi);
-        if (cap) {
+        if (cap && !isLikelyWhiteOccludedFrame(cap.imageData)) {
           qtdBaselineRef.current = {
             width: cap.width,
             height: cap.height,
@@ -4031,6 +4082,7 @@ export function AoVivoView({
 
     if (!canUseBundleMode) {
       setBundleModeActive(false);
+      setBundleEngineError(null);
       bundleModeActiveRef.current = false;
       bundleInPositionRef.current = false;
       bundleActiveIdRef.current = null;
@@ -4046,6 +4098,8 @@ export function AoVivoView({
 
     let cancelled = false;
     let pollTimer: number | null = null;
+    let retryTimer: number | null = null;
+    let startAttempts = 0;
 
     const pickMonitorForSlot = (
       monitors: WindowsHfMonitor[],
@@ -4054,8 +4108,9 @@ export function AoVivoView({
       vh: number
     ): WindowsHfMonitor | null => {
       const slotCfg = sensorSlotsRef.current.find((s) => s.slot === slotNum);
+      const dispList = desktopDisplaysRef.current;
       const matchedDisp = slotCfg?.desktopDisplayId
-        ? desktopDisplays.find((d) => d.displayId === slotCfg.desktopDisplayId)
+        ? dispList.find((d) => d.displayId === slotCfg.desktopDisplayId)
         : null;
       if (matchedDisp && monitors.length > 0) {
         const sf = matchedDisp.scaleFactor || 1;
@@ -4077,12 +4132,38 @@ export function AoVivoView({
       return pickMatchingWindowsMonitor(monitors, vw, vh, hfMonitorMap[slotNum]);
     };
 
+    const scheduleRetry = (reason: string) => {
+      if (cancelled) return;
+      setBundleModeActive(false);
+      bundleModeActiveRef.current = false;
+      setBundleEngineError(reason);
+      if (startAttempts < 4) {
+        retryTimer = window.setTimeout(() => {
+          if (!cancelled) void startBundleEngine();
+        }, 1500);
+      }
+    };
+
     const startBundleEngine = async () => {
+      startAttempts += 1;
       try {
+        // Wait for Diário Vivo auto-minimize to clear Monitor 1 before probing pixels!
+        const waitMs = sessionUnoccludedAtMsRef.current - Date.now();
+        if (waitMs > 0) {
+          await new Promise((r) => window.setTimeout(r, Math.min(waitMs, 900)));
+          if (cancelled) return;
+        }
+
         const monResp = await fetch(DEFAULT_HF_MONITORS_URL, { method: 'GET', cache: 'no-store' });
-        if (!monResp.ok || cancelled) return;
+        if (!monResp.ok || cancelled) {
+          scheduleRetry(`Monitores HTTP ${monResp.status}`);
+          return;
+        }
         const monData = (await monResp.json()) as WindowsHfMonitorsPayload;
-        if (!monData.ok || !Array.isArray(monData.monitors) || monData.monitors.length === 0) return;
+        if (!monData.ok || !Array.isArray(monData.monitors) || monData.monitors.length === 0) {
+          scheduleRetry('Nenhum monitor Windows retornado pelo conector');
+          return;
+        }
         setHfWindowsMonitors(monData.monitors);
 
         // Pixel-verified monitor match via /bundle-probe: compares live <video> Qtd crop against
@@ -4092,7 +4173,7 @@ export function AoVivoView({
         if (qtdTarget) {
           const qtdVid = getVideoForBoletaSlot(qtdTarget.slot.slot);
           const videoCrop = qtdVid ? extractVideoRoiImageData(qtdVid, qtdTarget.roi) : null;
-          if (videoCrop) {
+          if (videoCrop && !isLikelyWhiteOccludedFrame(videoCrop.imageData)) {
             try {
               const probeResp = await fetch(DEFAULT_BUNDLE_PROBE_URL, {
                 method: 'POST',
@@ -4148,7 +4229,10 @@ export function AoVivoView({
             roisPayload[kind] = mapSlotRoiToWindowsRect(target.roi, mon);
           }
         }
-        if (!roisPayload.qtd || cancelled) return;
+        if (!roisPayload.qtd || cancelled) {
+          scheduleRetry('Falha ao mapear máscara Qtd para o monitor Windows');
+          return;
+        }
 
         const cfgResp = await fetch(DEFAULT_BUNDLE_CONFIG_URL, {
           method: 'POST',
@@ -4161,10 +4245,20 @@ export function AoVivoView({
             reset: false,
           }),
         });
-        if (!cfgResp.ok || cancelled) return;
-        const cfgJson = (await cfgResp.json()) as { ok?: boolean; enabled?: boolean };
-        if (!cfgJson.ok || !cfgJson.enabled || cancelled) return;
+        if (!cfgResp.ok || cancelled) {
+          scheduleRetry(`Conector desatualizado ou recusou /bundle-config (HTTP ${cfgResp.status})`);
+          return;
+        }
+        const cfgJson = (await cfgResp.json()) as { ok?: boolean; enabled?: boolean; connectorVersion?: string };
+        if (!cfgJson.ok || !cfgJson.enabled || cancelled) {
+          scheduleRetry('Conector não ativou a captura nativa');
+          return;
+        }
 
+        setBundleEngineError(null);
+        if (cfgJson.connectorVersion) {
+          setBundleDiag((prev) => ({ ...prev, connectorVersion: cfgJson.connectorVersion }));
+        }
         bundleModeActiveRef.current = true;
         setBundleModeActive(true);
         // Pre-warm only 1 single OCR worker quietly and read initial Res. Dia once while idle
@@ -4190,6 +4284,14 @@ export function AoVivoView({
               if (st.ok && st.enabled) {
                 setHfActualHz(Math.round(st.actualHz || 0));
                 setPendingBundlesCount(st.sealedCount || 0);
+                setBundleDiag({
+                  connectorVersion: st.connectorVersion,
+                  phase: st.phase,
+                  lastError: st.lastError,
+                  lastBuyPx: st.lastBuyPx,
+                  lastRedPx: st.lastRedPx,
+                  lastBrightPx: st.lastBrightPx,
+                });
 
                 const wasInPos = bundleInPositionRef.current;
                 const nowInPos = Boolean(st.inPosition);
@@ -4289,10 +4391,8 @@ export function AoVivoView({
         };
 
         void pollStatus();
-      } catch {
-        // Older connector without /bundle-config: falls back smoothly to standard mode
-        setBundleModeActive(false);
-        bundleModeActiveRef.current = false;
+      } catch (err) {
+        scheduleRetry(err instanceof Error ? err.message : 'Conector indisponível para captura nativa');
       }
     };
 
@@ -4301,6 +4401,7 @@ export function AoVivoView({
     return () => {
       cancelled = true;
       if (pollTimer != null) window.clearTimeout(pollTimer);
+      if (retryTimer != null) window.clearTimeout(retryTimer);
     };
   }, [
     desktopMode,
@@ -4310,7 +4411,6 @@ export function AoVivoView({
     aiEnabled,
     screens.length,
     sensorSlots,
-    desktopDisplays,
     hfMonitorMap,
     getVideoForBoletaSlot,
     getOrCreateOcrWorker,
@@ -4645,17 +4745,15 @@ export function AoVivoView({
       if (micOk && sessionActiveRef.current && !micMutedRef.current) {
         startVoiceRecognition(false);
       }
-      // In Desktop mode, move focus away or minimize Diário Vivo ONLY if it's on the same monitor as the boleta
+      // In Desktop mode, immediately move focus away or minimize Diário Vivo if on the boleta monitor,
+      // and hold baseline/probe capture briefly so it never snapshots Diário Vivo's own white window!
       const qtdRoiForMin = findBoletaRoi(sensorSlotsRef.current, 'qtd');
       if (desktopMode && autoMinimizeOnStart && qtdRoiForMin) {
         const dApi = getDesktopApi();
         if (dApi?.minimizeWindow) {
           const boletaDisplayId = qtdRoiForMin.slot.desktopDisplayId || undefined;
-          window.setTimeout(() => {
-            if (sessionActiveRef.current) {
-              void dApi.minimizeWindow?.(boletaDisplayId);
-            }
-          }, 350);
+          sessionUnoccludedAtMsRef.current = Date.now() + 650;
+          void dApi.minimizeWindow(boletaDisplayId);
         }
       }
     } else {
@@ -4773,6 +4871,11 @@ export function AoVivoView({
     });
     if (nextMuted) {
       manualMicWantRef.current = false;
+      try {
+        window.localStorage.setItem('dv_mic_auto_enabled', '0');
+      } catch {
+        // ignore
+      }
       if (recognitionRef.current) {
         try {
           recognitionRef.current.stop();
@@ -4785,6 +4888,11 @@ export function AoVivoView({
       notify('Microfone silenciado (gravação e ditado pausados).', 'warn');
     } else {
       manualMicWantRef.current = true;
+      try {
+        window.localStorage.setItem('dv_mic_auto_enabled', '1');
+      } catch {
+        // ignore
+      }
       startVoiceRecognition(true);
     }
   };
@@ -5101,12 +5209,12 @@ export function AoVivoView({
         </div>
       </div>
 
-      {/* TELA 1 — PREPARAÇÃO (kept mounted offscreen in Cockpit mode so Chromium keeps decoding all 4 video streams for OCR & recording) */}
+      {/* TELA 1 — PREPARAÇÃO (kept inside viewport bounds in Cockpit mode so Chromium/Electron never freezes live video frames) */}
       <div
         aria-hidden={aoVivoStage === 'cockpit'}
         className={
           aoVivoStage === 'cockpit'
-            ? 'fixed -left-[9999px] top-0 w-[160px] opacity-[0.01] pointer-events-none select-none overflow-hidden'
+            ? 'fixed right-0 bottom-0 w-[4px] h-[4px] opacity-[0.01] pointer-events-none select-none overflow-hidden'
             : 'grid lg:grid-cols-12 gap-4'
         }
       >
@@ -6052,6 +6160,27 @@ export function AoVivoView({
                 <span className="text-[11px] font-mono text-slate-500 shrink-0">
                   {screens.length}/4 telas
                 </span>
+                {sessionActive && aiEnabled && (
+                  <span
+                    data-testid="live-engine-badge"
+                    title={
+                      bundleModeActive
+                        ? `Conector nativo v${bundleDiag?.connectorVersion || '—'} · ${bundleDiag?.phase || 'IDLE'}${
+                            bundleDiag?.lastError ? ` · Aviso: ${bundleDiag.lastError}` : ''
+                          } · px(G:${bundleDiag?.lastBuyPx ?? 0} R:${bundleDiag?.lastRedPx ?? 0} B:${bundleDiag?.lastBrightPx ?? 0})`
+                        : bundleEngineError || 'Aguardando conector nativo Windows'
+                    }
+                    className={`text-[10px] font-bold px-1.5 py-0.5 rounded shrink-0 ${
+                      bundleModeActive
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                    }`}
+                  >
+                    {bundleModeActive
+                      ? `Nativo ${hfActualHz > 0 ? `${hfActualHz} Hz` : '30/90 Hz'}`
+                      : 'OCR Navegador'}
+                  </span>
+                )}
                 {recordingNow && (
                   <span className="text-[10px] font-bold uppercase tracking-wider text-rose-500 animate-pulse shrink-0">
                     ● {postTradeTailActive ? 'Pós-trade (+10s)' : 'Gravando'}
@@ -6465,6 +6594,17 @@ export function AoVivoView({
                   {micStreamActive && !micMuted ? `${micLevelPct}%` : 'OFF'}
                 </span>
               </div>
+              <button
+                type="button"
+                onClick={() => void toggleMic()}
+                className={`rounded-md border px-2 py-0.5 text-[10px] font-bold transition shrink-0 ${
+                  micStreamActive && !micMuted
+                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20'
+                    : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-[#11161E] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                {micStreamActive && !micMuted ? 'Silenciar' : 'Ligar mic'}
+              </button>
               <span className="text-[10px] text-slate-500 hidden sm:inline">
                 {localSttState?.status === 'loading_model'
                   ? `Whisper ${localSttState.progressPct ?? 0}%`

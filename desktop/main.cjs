@@ -103,6 +103,7 @@ let connectorState = {
   external: false,
   port: CONNECTOR_PORT,
   pid: null,
+  connectorVersion: null,
   error: null,
 };
 
@@ -125,15 +126,43 @@ function resolveConnectorBinaryPath() {
 function probeLocalConnectorPort(timeoutMs = 700) {
   return new Promise((resolve) => {
     const req = http.get(`http://127.0.0.1:${CONNECTOR_PORT}/rtd`, { timeout: timeoutMs }, (res) => {
-      res.resume();
-      resolve(res.statusCode >= 200 && res.statusCode < 500);
+      const alive = res.statusCode >= 200 && res.statusCode < 500;
+      let raw = '';
+      res.on('data', (chunk) => {
+        if (raw.length < 32768) raw += chunk.toString('utf8');
+      });
+      res.on('end', () => {
+        let connectorVersion = null;
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed.connectorVersion === 'string') {
+            connectorVersion = parsed.connectorVersion;
+          }
+        } catch {
+          connectorVersion = null;
+        }
+        resolve({ alive, connectorVersion });
+      });
     });
-    req.on('error', () => resolve(false));
+    req.on('error', () => resolve({ alive: false, connectorVersion: null }));
     req.on('timeout', () => {
       req.destroy();
-      resolve(false);
+      resolve({ alive: false, connectorVersion: null });
     });
   });
+}
+
+function killStaleConnectorExecutables() {
+  if (process.platform !== 'win32') return;
+  try {
+    execFileSync('taskkill', ['/IM', 'diario-vivo-connector.exe', '/T', '/F'], {
+      windowsHide: true,
+      stdio: 'ignore',
+      timeout: 3000,
+    });
+  } catch {
+    // None running or already exited
+  }
 }
 
 function stopNativeConnector() {
@@ -193,17 +222,25 @@ async function startNativeConnector(isManualRestart = false) {
     return connectorState;
   }
 
-  const alreadyUp = await probeLocalConnectorPort(600);
-  if (alreadyUp) {
-    connectorState = {
-      bundled: Boolean(binPath),
-      running: true,
-      external: true,
-      port: CONNECTOR_PORT,
-      pid: null,
-      error: null,
-    };
-    return connectorState;
+  const probe = await probeLocalConnectorPort(700);
+  const expectedVer = app.getVersion();
+  if (probe.alive) {
+    const isUpToDate = probe.connectorVersion === expectedVer;
+    if (isUpToDate || !binPath) {
+      connectorState = {
+        bundled: Boolean(binPath),
+        running: true,
+        external: true,
+        port: CONNECTOR_PORT,
+        pid: null,
+        connectorVersion: probe.connectorVersion || null,
+        error: null,
+      };
+      return connectorState;
+    }
+    // Stale connector from an earlier Desktop version is still hogging port 8765 — replace it cleanly!
+    killStaleConnectorExecutables();
+    await new Promise((r) => setTimeout(r, 350));
   }
 
   if (!binPath) {
@@ -213,6 +250,7 @@ async function startNativeConnector(isManualRestart = false) {
       external: false,
       port: CONNECTOR_PORT,
       pid: null,
+      connectorVersion: null,
       error: 'Binário do conector nativo não encontrado neste pacote.',
     };
     return connectorState;
@@ -237,6 +275,7 @@ async function startNativeConnector(isManualRestart = false) {
       external: false,
       port: CONNECTOR_PORT,
       pid: child.pid ?? null,
+      connectorVersion: expectedVer,
       error: null,
     };
 
@@ -797,17 +836,23 @@ function registerIpcHandlers() {
 
   ipcMain.handle('desktop:get-connector-status', async (event) => {
     assertTrustedIpc(event);
-    if (!connectorState.running) {
-      const alive = await probeLocalConnectorPort(400);
-      if (alive) {
-        connectorState = { ...connectorState, running: true, external: true, error: null };
-      }
+    const probe = await probeLocalConnectorPort(500);
+    if (probe.alive) {
+      connectorState = {
+        ...connectorState,
+        running: true,
+        connectorVersion: probe.connectorVersion || connectorState.connectorVersion || null,
+        error: null,
+      };
+    } else if (!connectorProc || connectorProc.killed) {
+      connectorState = { ...connectorState, running: false, external: false };
     }
     return { ...connectorState };
   });
 
   ipcMain.handle('desktop:restart-connector', async (event) => {
     assertTrustedIpc(event);
+    killStaleConnectorExecutables();
     return startNativeConnector(true);
   });
 

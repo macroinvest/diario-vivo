@@ -6,6 +6,7 @@ import {
   detectQtdOpenSignal,
   detectRedText,
   isBoletaRowOccludedBuffer,
+  isLikelyWhiteOccludedFrame,
   normPosRaw,
   parseBidAskText,
   parseMoneyOcr,
@@ -230,5 +231,13 @@ describe('profitOcr', () => {
     assert.equal(detectQtdOpenSignal(neutralOpen, darkFlat).inPosition, true);
     // White window occlusion (>= 30% bright) must NOT trigger fake open
     assert.equal(detectQtdOpenSignal(whiteMonitor, darkFlat).inPosition, false);
+  });
+
+  it('flags white/light-gray occluded frames and null buffers without false positives on dark boleta rows', () => {
+    const whiteOverlay = makeSolidBuffer(140, 22, 245, 245, 245);
+    const darkBoleta = makeSolidBuffer(140, 22, 30, 32, 36);
+    assert.equal(isLikelyWhiteOccludedFrame(null), true);
+    assert.equal(isLikelyWhiteOccludedFrame(whiteOverlay), true);
+    assert.equal(isLikelyWhiteOccludedFrame(darkBoleta), false);
   });
 });

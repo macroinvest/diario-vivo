@@ -16,6 +16,7 @@ import {
   getDesktopDownloadUrl,
   isDesktopApp,
   type DesktopAppInfo,
+  type DesktopConnectorStatus,
   type DesktopUpdateState,
 } from '../utils/desktopBridge.ts';
 
@@ -73,6 +74,8 @@ export function AjustesView({
   const restoreInputRef = useRef<HTMLInputElement>(null);
   const desktopMode = isDesktopApp();
   const [desktopInfo, setDesktopInfo] = useState<DesktopAppInfo | null>(null);
+  const [connectorStatus, setConnectorStatus] = useState<DesktopConnectorStatus | null>(null);
+  const [restartingConnector, setRestartingConnector] = useState(false);
   const [updateState, setUpdateState] = useState<DesktopUpdateState | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
 
@@ -86,6 +89,11 @@ export function AjustesView({
     void api.getUpdateStatus().then((st) => {
       if (active) setUpdateState(st);
     }).catch(() => undefined);
+    if (api.getConnectorStatus) {
+      void api.getConnectorStatus().then((st) => {
+        if (active) setConnectorStatus(st);
+      }).catch(() => undefined);
+    }
     const unsub = api.onUpdateStatus((st) => {
       if (active) setUpdateState(st);
     });
@@ -1147,6 +1155,43 @@ export function AjustesView({
                   >
                     <FolderOpen className="w-3.5 h-3.5 text-emerald-500" />
                     Abrir pasta no Windows
+                  </button>
+                </div>
+
+                <div className="sm:col-span-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 p-3.5 flex flex-wrap items-center justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="font-semibold text-slate-800 dark:text-slate-100">
+                      Conector Nativo (30/90 Hz)
+                    </div>
+                    <div className="text-slate-600 dark:text-slate-300">
+                      {connectorStatus?.running
+                        ? `Ativo na porta ${connectorStatus.port}${
+                            connectorStatus.connectorVersion
+                              ? ` · versão v${connectorStatus.connectorVersion}`
+                              : ' · versão anterior detectada (reinicie para atualizar)'
+                          }`
+                        : connectorStatus?.error || 'Offline — clique em reiniciar conector.'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={restartingConnector}
+                    onClick={async () => {
+                      const api = getDesktopApi();
+                      if (!api?.restartConnector) return;
+                      setRestartingConnector(true);
+                      try {
+                        const st = await api.restartConnector();
+                        setConnectorStatus(st);
+                        notify(st.running ? 'Conector nativo reiniciado!' : st.error || 'Falha ao iniciar conector.', st.running ? 'ok' : 'warn');
+                      } finally {
+                        setRestartingConnector(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${restartingConnector ? 'animate-spin' : ''}`} />
+                    {restartingConnector ? 'Reiniciando...' : 'Reiniciar Conector'}
                   </button>
                 </div>
               </div>

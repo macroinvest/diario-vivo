@@ -15,9 +15,18 @@ export const DEFAULT_BUNDLE_POP_URL = 'http://127.0.0.1:8765/bundle-pop';
 export const DEFAULT_BUNDLE_PROBE_URL = 'http://127.0.0.1:8765/bundle-probe';
 export const TURBO_IDLE_HZ = 30;
 export const TURBO_IN_POSITION_HZ = 90;
+export const CONNECTOR_VERSION = '1.0.8';
 
 export function computeTurboTargetHz(inPosition: boolean): number {
   return inPosition ? TURBO_IN_POSITION_HZ : TURBO_IDLE_HZ;
+}
+
+/**
+ * Requires multiple consecutive localhost poll failures before marking the local Windows connector
+ * unreachable, preventing a single GC/GIL pause from tearing down live 30/90 Hz capture.
+ */
+export function shouldMarkBridgeUnreachable(consecutiveFailures: number, threshold = 3): boolean {
+  return consecutiveFailures >= Math.max(1, threshold);
 }
 
 export interface RtdTickSample {
@@ -158,6 +167,14 @@ export interface WindowsBundleStatusPayload {
   targetHz: number;
   capturedFrames: number;
   roisCount: number;
+  connectorVersion?: string;
+  lastError?: string | null;
+  lastDetectedSide?: 'COMPRA' | 'VENDA' | null;
+  lastBuyPx?: number;
+  lastRedPx?: number;
+  lastBrightPx?: number;
+  idleBrightBaseline?: number | null;
+  lastQtdRect?: { left: number; top: number; width: number; height: number } | null;
 }
 
 export interface WindowsSealedBundlePayload {
@@ -562,6 +579,7 @@ except ImportError:
     sys.exit(1)
 
 PORT = ${port}
+CONNECTOR_VERSION = "${CONNECTOR_VERSION}"
 POLL_INTERVAL_SEC = 0.05
 TICK_WINDOW_MS = 3000
 
@@ -723,6 +741,7 @@ uia_status = {
 latest_payload = {
     "ok": False,
     "source": "PROFIT_RTD",
+    "connectorVersion": CONNECTOR_VERSION,
     "tsMs": int(time.time() * 1000),
     "exportWatchDir": str(EXPORT_WATCH_DIR),
     "quotes": {},
@@ -758,6 +777,14 @@ bundle_state = {
     "capturedFrames": 0,
     "nextBundleId": 1,
     "rois": {},
+    "roiGen": 0,
+    "lastError": None,
+    "lastDetectedSide": None,
+    "lastBuyPx": 0,
+    "lastRedPx": 0,
+    "lastBrightPx": 0,
+    "idleBrightBaseline": None,
+    "lastQtdRect": None,
 }
 sealed_bundles = collections.deque(maxlen=20)
 
@@ -1043,15 +1070,13 @@ def hf_capture_loop():
                 pass
 
 
-def _detect_pill_side(rgba_bytes, width, height, idle_bright_px=None):
+def _inspect_pill_metrics(rgba_bytes, width, height, idle_bright_px=None):
     """
     Sub-millisecond RGB + bright-glyph pill presence detector (<0.15ms, zero OCR CPU).
-    NOTE: In Profit Pro, Qtd pill color reflects P&L (green = in profit, red = drawdown) even on
-    SHORT ('2 V') trades! So any detected color (or neutral bright glyph over a dark idle baseline)
-    reliably signals IN_POSITION, while true COMPRA/VENDA side is decoded offline from Qtd text.
+    Returns (side, buy_px, red_px, bright_px, bright_ratio).
     """
     if not rgba_bytes or width <= 0 or height <= 0:
-        return None
+        return None, 0, 0, 0, 0.0
     wide = width >= 115 and width >= height * 4.2
     x_start = int(width * 0.56) if (wide and width - int(width * 0.56) >= 40) else 0
     red_px = 0
@@ -1059,7 +1084,6 @@ def _detect_pill_side(rgba_bytes, width, height, idle_bright_px=None):
     bright_px = 0
     sampled_px = 0
     row_stride = width * 4
-    # Sample every pixel (or stride 2 on very large boxes) for <0.15ms classification
     step = 8 if (width - x_start) * height > 4500 else 4
     for y in range(height):
         row_off = y * row_stride
@@ -1076,18 +1100,23 @@ def _detect_pill_side(rgba_bytes, width, height, idle_bright_px=None):
                 buy_px += 1
             if (r * 3 + g * 6 + b) >= 1450:
                 bright_px += 1
+    bright_ratio = bright_px / float(sampled_px) if sampled_px > 0 else 0.0
     threshold = 7 if step == 8 else 14
     if red_px >= threshold and red_px > buy_px * 1.35:
-        return "VENDA"
+        return "VENDA", buy_px, red_px, bright_px, bright_ratio
     if buy_px >= threshold and buy_px > red_px * 1.35:
-        return "COMPRA"
+        return "COMPRA", buy_px, red_px, bright_px, bright_ratio
     # Neutral/monochrome pill fallback when idle baseline was dark (guards against bright white window occlusion)
     if idle_bright_px is not None and sampled_px > 0:
-        bright_ratio = bright_px / float(sampled_px)
         min_delta = 5 if step == 8 else 10
         if (bright_px - idle_bright_px) >= min_delta and bright_ratio < 0.28:
-            return "COMPRA"
-    return None
+            return "COMPRA", buy_px, red_px, bright_px, bright_ratio
+    return None, buy_px, red_px, bright_px, bright_ratio
+
+
+def _detect_pill_side(rgba_bytes, width, height, idle_bright_px=None):
+    side, _, _, _, _ = _inspect_pill_metrics(rgba_bytes, width, height, idle_bright_px)
+    return side
 
 
 def _count_right_bright_px(rgba_bytes, width, height):
@@ -1158,6 +1187,7 @@ def bundle_capture_loop():
     flat_streak = 0
     flat_first_ms = 0
     active_last_hashes = {}
+    last_roi_gen = -1
     ticks_in_sec = 0
     sec_start = time.perf_counter()
 
@@ -1196,6 +1226,11 @@ def bundle_capture_loop():
                 idle_hz = max(15, min(60, int(bundle_state["idleHz"] or 30)))
                 active_hz = max(30, min(120, int(bundle_state["activeHz"] or 90)))
                 rois_copy = dict(bundle_state["rois"])
+                roi_gen = int(bundle_state.get("roiGen", 0) or 0)
+
+            if roi_gen != last_roi_gen:
+                idle_bright_baseline = None
+                last_roi_gen = roi_gen
 
             if not enabled or "qtd" not in rois_copy:
                 if active_bundle is not None:
@@ -1218,6 +1253,7 @@ def bundle_capture_loop():
                     bundle_state["activeBundleId"] = None
                     bundle_state["startedMs"] = None
                     bundle_state["capturedFrames"] = 0
+                    bundle_state["idleBrightBaseline"] = None
                 time.sleep(0.15)
                 sec_start = time.perf_counter()
                 ticks_in_sec = 0
@@ -1231,12 +1267,14 @@ def bundle_capture_loop():
                 screen_dc = ctypes.windll.user32.GetDC(None)
                 if screen_dc:
                     now_ms = int(time.time() * 1000)
-                    qtd_frame = _cap_frame(screen_dc, rois_copy.get("qtd"), now_ms)
-                    detected_side = (
-                        _detect_pill_side(qtd_frame["rgba"], qtd_frame["width"], qtd_frame["height"], idle_bright_baseline)
-                        if qtd_frame
-                        else None
-                    )
+                    qtd_rect = rois_copy.get("qtd")
+                    qtd_frame = _cap_frame(screen_dc, qtd_rect, now_ms)
+                    if qtd_frame:
+                        detected_side, d_buy_px, d_red_px, d_bright_px, d_bright_ratio = _inspect_pill_metrics(
+                            qtd_frame["rgba"], qtd_frame["width"], qtd_frame["height"], idle_bright_baseline
+                        )
+                    else:
+                        detected_side, d_buy_px, d_red_px, d_bright_px, d_bright_ratio = None, 0, 0, 0, 0.0
 
                     # 1. Handle settling bundle (post-close res_dia checkpoints at +150ms, +450ms, +850ms)
                     if settling_bundle is not None:
@@ -1268,10 +1306,9 @@ def bundle_capture_loop():
                         if detected_side is None:
                             open_streak = 0
                             open_candidate_side = None
-                            if qtd_frame and idle_bright_baseline is None:
-                                idle_bright_baseline = _count_right_bright_px(
-                                    qtd_frame["rgba"], qtd_frame["width"], qtd_frame["height"]
-                                )
+                            if qtd_frame and d_bright_ratio < 0.25:
+                                if idle_bright_baseline is None or d_bright_px < idle_bright_baseline:
+                                    idle_bright_baseline = d_bright_px
                             if "res_dia" in rois_copy and settling_bundle is None and (now_ms - last_pre_rd_ms >= 500):
                                 rd_snap = _cap_frame(screen_dc, rois_copy.get("res_dia"), now_ms)
                                 if rd_snap:
@@ -1377,8 +1414,19 @@ def bundle_capture_loop():
                         bundle_state["startedMs"] = active_bundle["startedMs"] if active_bundle is not None else None
                         bundle_state["targetHz"] = target_hz
                         bundle_state["capturedFrames"] = total_frames
-            except Exception:
-                pass
+                        bundle_state["lastError"] = None if qtd_frame is not None else "BitBlt retornou vazio para Qtd"
+                        bundle_state["lastDetectedSide"] = detected_side
+                        bundle_state["lastBuyPx"] = d_buy_px
+                        bundle_state["lastRedPx"] = d_red_px
+                        bundle_state["lastBrightPx"] = d_bright_px
+                        bundle_state["idleBrightBaseline"] = idle_bright_baseline
+                        bundle_state["lastQtdRect"] = dict(qtd_rect) if isinstance(qtd_rect, dict) else None
+                else:
+                    with bundle_lock:
+                        bundle_state["lastError"] = "GetDC(None) retornou nulo"
+            except Exception as exc:
+                with bundle_lock:
+                    bundle_state["lastError"] = str(exc)[:240]
             finally:
                 if screen_dc:
                     try:
@@ -1954,6 +2002,7 @@ def rtd_worker_loop():
                         latest_payload = {
                             "ok": True,
                             "source": "PROFIT_RTD",
+                            "connectorVersion": CONNECTOR_VERSION,
                             "tsMs": now_ms,
                             "exportWatchDir": str(EXPORT_WATCH_DIR),
                             "quotes": snapshot_quotes,
@@ -1970,6 +2019,7 @@ def rtd_worker_loop():
                 latest_payload = {
                     "ok": False,
                     "source": "PROFIT_RTD",
+                    "connectorVersion": CONNECTOR_VERSION,
                     "tsMs": int(time.time() * 1000),
                     "exportWatchDir": str(EXPORT_WATCH_DIR),
                     "quotes": {},
@@ -2077,10 +2127,13 @@ class RtdHttpHandler(BaseHTTPRequestHandler):
                 with bundle_lock:
                     if reset_flag:
                         sealed_bundles.clear()
+                    prev_qtd = bundle_state["rois"].get("qtd")
                     bundle_state["enabled"] = enabled and ("qtd" in clean_rois)
                     bundle_state["idleHz"] = idle_hz
                     bundle_state["activeHz"] = active_hz
                     bundle_state["rois"] = clean_rois
+                    if reset_flag or prev_qtd != clean_rois.get("qtd"):
+                        bundle_state["roiGen"] = int(bundle_state.get("roiGen", 0) or 0) + 1
                     if not bundle_state["enabled"]:
                         bundle_state["actualHz"] = 0.0
                     payload = {
@@ -2088,6 +2141,7 @@ class RtdHttpHandler(BaseHTTPRequestHandler):
                         "enabled": bundle_state["enabled"],
                         "idleHz": bundle_state["idleHz"],
                         "activeHz": bundle_state["activeHz"],
+                        "connectorVersion": CONNECTOR_VERSION,
                         "rois": dict(bundle_state["rois"]),
                     }
                 if payload["enabled"]:
@@ -2227,6 +2281,14 @@ class RtdHttpHandler(BaseHTTPRequestHandler):
                     "targetHz": bundle_state["targetHz"],
                     "capturedFrames": bundle_state["capturedFrames"],
                     "roisCount": len(bundle_state["rois"]),
+                    "connectorVersion": CONNECTOR_VERSION,
+                    "lastError": bundle_state["lastError"],
+                    "lastDetectedSide": bundle_state["lastDetectedSide"],
+                    "lastBuyPx": bundle_state["lastBuyPx"],
+                    "lastRedPx": bundle_state["lastRedPx"],
+                    "lastBrightPx": bundle_state["lastBrightPx"],
+                    "idleBrightBaseline": bundle_state["idleBrightBaseline"],
+                    "lastQtdRect": bundle_state["lastQtdRect"],
                 }
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         elif route == "/bundle-pop":
