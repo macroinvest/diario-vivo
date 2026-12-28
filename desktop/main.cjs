@@ -43,9 +43,9 @@ protocol.registerSchemesAsPrivileged([
 
 function loadDesktopConfig() {
   const defaults = {
-    appUrl: 'https://ais-pre-hrtgqiatwd4nhfsky7klle-826293217569.us-east1.run.app',
+    appUrl: 'https://diario-vivo.ai.studio',
     allowedOrigins: [
-      'https://ais-pre-hrtgqiatwd4nhfsky7klle-826293217569.us-east1.run.app',
+      'https://diario-vivo.ai.studio',
       'https://ais-dev-hrtgqiatwd4nhfsky7klle-826293217569.us-east1.run.app',
       'http://localhost:3000',
       'http://127.0.0.1:3000',
