@@ -1,0 +1,159 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user profile and active workspace preference for each tester.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "maxLength": 200 },
+        "activeWorkspaceId": { "type": "string", "maxLength": 128 },
+        "theme": { "type": "string", "enum": ["dark", "light"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "displayName", "theme", "createdAt", "updatedAt"]
+    },
+    "Workspace": {
+      "title": "Workspace",
+      "description": "Trading workspace configuration including assets, factors, regex rules, OCOs, risk parameters, and playbooks.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "market": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "platform": { "type": "string", "maxLength": 80 },
+        "currency": { "type": "string", "minLength": 1, "maxLength": 12 },
+        "currency_symbol": { "type": "string", "minLength": 1, "maxLength": 8 },
+        "timezone": { "type": "string", "maxLength": 64 },
+        "modo_custo": { "type": "string", "enum": ["auto", "workspace", "profit"] },
+        "default_mode": { "type": "string", "enum": ["TREINO", "GESTAO", "REGISTRO"] },
+        "sensor_mode": { "type": "string", "maxLength": 32 },
+        "risk_per_r": { "type": "number" },
+        "capital_ref": { "type": "number" },
+        "max_loss_day": { "type": "number" },
+        "goal_day": { "type": "number" },
+        "max_ops_day": { "type": "number" },
+        "stop_on_goal": { "type": "boolean" },
+        "min_sample": { "type": "number" },
+        "confluencia_min_pct": { "type": "number" },
+        "exigir_stop": { "type": "boolean" },
+        "nao_contra_vies": { "type": "boolean" },
+        "exigir_protocolo_verbal": { "type": "boolean" },
+        "profit_taxa_sim_ct": { "type": "number" },
+        "janelas_proibidas": { "type": "array" },
+        "ativos": { "type": "array" },
+        "fatores": { "type": "array" },
+        "symbol_rules": { "type": "array" },
+        "ocos": { "type": "array" },
+        "import_templates": { "type": "array" },
+        "matriz_op_fator": { "type": "object" },
+        "matriz_ativo_fator": { "type": "object" },
+        "operacionais": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "id", "name", "market", "currency", "currency_symbol", "modo_custo", "default_mode", "createdAt", "updatedAt"]
+    },
+    "Operation": {
+      "title": "Operation",
+      "description": "Single trading operation or behavioral event with broker figures, technical sheet, AI review, and transcript.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "kind": { "type": "string", "enum": ["EXECUTADA", "IMPULSO", "CORREU_ATRAS", "NA_PEDRA", "DESISTENCIA"] },
+        "mode": { "type": "string", "enum": ["TREINO", "GESTAO", "REGISTRO"] },
+        "operacional": { "type": "string", "maxLength": 64 },
+        "started_at": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "ended_at": { "type": "string", "maxLength": 40 },
+        "side_visual": { "type": "string", "maxLength": 24 },
+        "protocolo_verbal": { "type": "boolean" },
+        "lado_bateu": { "type": "boolean" },
+        "origem": { "type": "string", "maxLength": 32 },
+        "nota": { "type": "string", "maxLength": 4000 },
+        "library_tag": { "type": "string", "maxLength": 32 },
+        "video_url": { "type": "string", "maxLength": 1000, "pattern": "^https?://" },
+        "video_label": { "type": "string", "maxLength": 160 },
+        "corretora": { "type": "object" },
+        "ficha": { "type": "object" },
+        "analysis": { "type": "object" },
+        "live_transcript": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "id", "workspaceId", "kind", "mode", "started_at", "createdAt", "updatedAt"]
+    },
+    "Execution": {
+      "title": "Execution",
+      "description": "Imported brokerage execution line from Profit CSV/paste or screenshot OCR.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "exec_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ativo": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "ativo_base": { "type": "string", "maxLength": 16 },
+        "lado": { "type": "string", "maxLength": 16 },
+        "qtd": { "type": "number" },
+        "opened_at": { "type": "string", "maxLength": 40 },
+        "closed_at": { "type": "string", "maxLength": 40 },
+        "preco_entrada": { "type": "number" },
+        "preco_saida": { "type": "number" },
+        "res_pontos": { "type": "number" },
+        "mep": { "type": "number" },
+        "men": { "type": "number" },
+        "res_bruto": { "type": "number" },
+        "custos": { "type": "number" },
+        "res_liquido": { "type": "number" },
+        "origem": { "type": "string", "maxLength": 32 },
+        "matched_op_id": { "type": "string", "maxLength": 128 },
+        "match_diff_seg": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "exec_id", "workspaceId", "ativo", "origem", "createdAt"]
+    },
+    "Checkin": {
+      "title": "Checkin",
+      "description": "Pre-session emotional and readiness check-in record.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "date": { "type": "string", "minLength": 8, "maxLength": 20 },
+        "emocional": { "type": "string", "enum": ["BOM", "NEUTRO", "RUIM"] },
+        "dormiuBem": { "type": "boolean" },
+        "problemaRecente": { "type": "boolean" },
+        "nota": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "id", "workspaceId", "date", "emocional", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile and preferences scoped strictly to the authenticated owner."
+    },
+    "/users/{userId}/workspaces/{workspaceId}": {
+      "schema": { "$ref": "#/entities/Workspace" },
+      "description": "User-owned trading workspaces and operational playbooks."
+    },
+    "/users/{userId}/operations/{operationId}": {
+      "schema": { "$ref": "#/entities/Operation" },
+      "description": "User-owned trading operations, technical sheets, AI audits, and notes."
+    },
+    "/users/{userId}/executions/{executionId}": {
+      "schema": { "$ref": "#/entities/Execution" },
+      "description": "User-owned imported brokerage executions reconciled against operations."
+    },
+    "/users/{userId}/checkins/{checkinId}": {
+      "schema": { "$ref": "#/entities/Checkin" },
+      "description": "User-owned pre-session readiness check-ins."
+    }
+  }
+}

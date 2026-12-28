@@ -1,0 +1,21 @@
+{
+  "name": "diario-vivo-desktop",
+  "version": "1.0.0",
+  "description": "Diário Vivo Desktop para Windows — captura automática multi-tela, replays locais automáticos e auto-update.",
+  "main": "main.cjs",
+  "private": true,
+  "author": "Diário Vivo",
+  "scripts": {
+    "start": "electron .",
+    "start:dev": "DIARIO_VIVO_APP_URL=http://localhost:3000 electron .",
+    "build:win": "electron-builder --win nsis --publish never",
+    "release:win": "electron-builder --win nsis --publish always"
+  },
+  "dependencies": {
+    "electron-updater": "^6.3.9"
+  },
+  "devDependencies": {
+    "electron": "^33.3.1",
+    "electron-builder": "^25.1.8"
+  }
+}

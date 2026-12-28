@@ -1,0 +1,1801 @@
+import type { FichaTecnica, Workspace } from '../types/diario.ts';
+import { DEFAULT_ATIVO_FATOR_B3 } from '../types/diario.ts';
+import { resolveBaseTicker } from './tradingMath.ts';
+
+export const DEFAULT_RTD_BRIDGE_URL = 'http://127.0.0.1:8765/rtd';
+export const DEFAULT_PROFIT_EXPORTS_URL = 'http://127.0.0.1:8765/profit-exports';
+export const DEFAULT_PROFIT_AUDIT_URL = 'http://127.0.0.1:8765/profit-audit';
+export const DEFAULT_PROFIT_UIA_URL = 'http://127.0.0.1:8765/profit-uia';
+export const DEFAULT_HF_MONITORS_URL = 'http://127.0.0.1:8765/hf-monitors';
+export const DEFAULT_HF_CONFIG_URL = 'http://127.0.0.1:8765/hf-config';
+export const DEFAULT_HF_FRAMES_URL = 'http://127.0.0.1:8765/hf-frames';
+
+export interface RtdTickSample {
+  tsMs: number;
+  ult: number;
+}
+
+export interface RtdQuote {
+  symbol: string;
+  ult: number | null;
+  high2s?: number | null;
+  low2s?: number | null;
+  recentTicks?: RtdTickSample[];
+  ocp: number | null;
+  ovd: number | null;
+  max: number | null;
+  min: number | null;
+  aju: number | null;
+  aja: number | null;
+  fec: number | null;
+  varPct: number | null;
+  varPts: number | null;
+  agrSaldo: number | null;
+  ptax: number | null;
+  hora: string | null;
+  isReplay: boolean;
+}
+
+export interface RtdBridgePayload {
+  ok: boolean;
+  source: string;
+  tsMs: number;
+  quotes: Record<string, RtdQuote>;
+  exportWatchDir?: string | null;
+}
+
+export interface ProfitExportWatcherPayload {
+  ok: boolean;
+  watchDir?: string | null;
+  latestFile?: {
+    name: string;
+    mtimeMs: number;
+    content: string;
+  } | null;
+}
+
+export interface ProfitClipboardSnapshot {
+  seq: number;
+  tsMs: number;
+  rowsCount: number;
+  content: string;
+}
+
+export interface ProfitUiaStatus {
+  tested: boolean;
+  supported: boolean | null;
+  reason?: string;
+  windowTitle?: string | null;
+  rowsCount?: number;
+  lastCheckedMs?: number;
+}
+
+export interface ProfitAuditBridgePayload extends ProfitExportWatcherPayload {
+  latestClipboard?: ProfitClipboardSnapshot | null;
+  uiaStatus?: ProfitUiaStatus | null;
+}
+
+export interface ProfitUiaProbePayload {
+  ok: boolean;
+  supported: boolean;
+  reason?: string;
+  windowTitle?: string | null;
+  rowsCount?: number;
+  rowsText?: string | null;
+  tsMs?: number;
+}
+
+export interface WindowsHfMonitor {
+  index: number;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  primary: boolean;
+}
+
+export interface WindowsHfMonitorsPayload {
+  ok: boolean;
+  monitors: WindowsHfMonitor[];
+  enabled: boolean;
+  targetHz: number;
+  actualHz: number;
+  changesCaptured: number;
+  rois: Record<string, { left: number; top: number; width: number; height: number }>;
+}
+
+export interface WindowsHfFrameItem {
+  seq: number;
+  tsMs: number;
+  kind: 'ultimo' | 'res_aberto';
+  hash: string;
+  width: number;
+  height: number;
+  rgbaB64: string;
+}
+
+export interface WindowsHfFramesPayload {
+  ok: boolean;
+  enabled: boolean;
+  targetHz: number;
+  actualHz: number;
+  latestSeq: number;
+  changesCaptured: number;
+  frames: WindowsHfFrameItem[];
+}
+
+/**
+ * Appends a tick to a rolling in-memory buffer (pruning samples older than maxAgeMs).
+ */
+export function pushRtdTick(
+  history: RtdTickSample[],
+  ult: number | null | undefined,
+  tsMs: number,
+  maxAgeMs = 4000
+): RtdTickSample[] {
+  if (ult == null || !Number.isFinite(ult) || ult <= 0) return history;
+  const cutoff = tsMs - Math.max(500, maxAgeMs);
+  const pruned = history.filter((item) => item.tsMs >= cutoff);
+  const last = pruned[pruned.length - 1];
+  if (last && last.ult === ult && tsMs - last.tsMs < 40) {
+    return pruned;
+  }
+  return [...pruned.slice(-119), { tsMs, ult }];
+}
+
+/**
+ * Returns the observed min/max LAST tick prices within [sinceMs, nowMs],
+ * merging optional bridge-side ticks/bounds for sub-100ms wick capture.
+ */
+export function getRtdPriceBoundsInWindow(params: {
+  history: RtdTickSample[];
+  sinceMs: number;
+  quote?: RtdQuote | null;
+  refPrice?: number | null;
+  maxDelta?: number;
+}): { min: number; max: number; count: number } | null {
+  const { history, sinceMs, quote, refPrice, maxDelta = 60 } = params;
+  const values: number[] = [];
+  const accept = (p: number | null | undefined) => {
+    if (p == null || !Number.isFinite(p) || p <= 0) return;
+    if (refPrice != null && Number.isFinite(refPrice) && refPrice > 0 && Math.abs(p - refPrice) > maxDelta) {
+      return;
+    }
+    values.push(p);
+  };
+
+  for (const item of history) {
+    if (item.tsMs >= sinceMs) accept(item.ult);
+  }
+  if (quote?.recentTicks && Array.isArray(quote.recentTicks)) {
+    for (const t of quote.recentTicks) {
+      if (t.tsMs >= sinceMs) accept(t.ult);
+    }
+  }
+  if (quote?.ult != null) accept(quote.ult);
+  if (quote?.low2s != null) accept(quote.low2s);
+  if (quote?.high2s != null) accept(quote.high2s);
+
+  if (values.length === 0) return null;
+  let min = values[0];
+  let max = values[0];
+  for (let i = 1; i < values.length; i++) {
+    if (values[i] < min) min = values[i];
+    if (values[i] > max) max = values[i];
+  }
+  return { min, max, count: values.length };
+}
+
+/**
+ * Parses a Profit Pro RTD value that may arrive as a number or a Brazilian-formatted string
+ * (e.g. "5.040,50", "-1.250", "+0,42%", "#N/D").
+ */
+export function parseRtdNumber(raw: unknown): number | null {
+  if (raw == null) return null;
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? raw : null;
+  }
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /^#?(?:n\/?[da]|erro|value|ref|div)/i.test(trimmed) || trimmed === '-' || trimmed === '--') {
+    return null;
+  }
+  let cleaned = trimmed.replace(/[R$%\s]/g, '');
+  if (!cleaned) return null;
+  // Brazilian format "5.040,50" -> "5040.50"; thousand-only "1.250" -> "1250"
+  if (cleaned.includes(',') && cleaned.includes('.')) {
+    cleaned = cleaned.replace(/\./g, '').replace(',', '.');
+  } else if (cleaned.includes(',')) {
+    cleaned = cleaned.replace(',', '.');
+  }
+  const n = Number(cleaned);
+  return Number.isFinite(n) ? n : null;
+}
+
+function normalizeRecentTicks(raw: unknown): RtdTickSample[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: RtdTickSample[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const ts = parseRtdNumber(rec.tsMs ?? rec.ts_ms ?? rec.t);
+    const ult = parseRtdNumber(rec.ult ?? rec.p);
+    if (ts != null && ts > 0 && ult != null && ult > 0) {
+      out.push({ tsMs: ts, ult });
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function normalizeQuote(symbolKey: string, raw: Record<string, unknown>): RtdQuote {
+  const upperKey = symbolKey.toUpperCase().trim();
+  const isReplay =
+    Boolean(raw.isReplay ?? raw.is_replay) ||
+    /_G_0$/i.test(upperKey) ||
+    upperKey.startsWith('[R]');
+  return {
+    symbol: upperKey,
+    ult: parseRtdNumber(raw.ult ?? raw.ULT),
+    high2s: parseRtdNumber(raw.high2s ?? raw.high_2s),
+    low2s: parseRtdNumber(raw.low2s ?? raw.low_2s),
+    recentTicks: normalizeRecentTicks(raw.recentTicks ?? raw.recent_ticks),
+    ocp: parseRtdNumber(raw.ocp ?? raw.OCP),
+    ovd: parseRtdNumber(raw.ovd ?? raw.OVD),
+    max: parseRtdNumber(raw.max ?? raw.MAX),
+    min: parseRtdNumber(raw.min ?? raw.MIN),
+    aju: parseRtdNumber(raw.aju ?? raw.AJU),
+    aja: parseRtdNumber(raw.aja ?? raw.AJA),
+    fec: parseRtdNumber(raw.fec ?? raw.FEC),
+    varPct: parseRtdNumber(raw.varPct ?? raw.var_pct ?? raw.VAR),
+    varPts: parseRtdNumber(raw.varPts ?? raw.var_pts ?? raw.VARPTS),
+    agrSaldo: parseRtdNumber(raw.agrSaldo ?? raw.agr_saldo ?? raw.AGRSALDO),
+    ptax: parseRtdNumber(raw.ptax ?? raw.PTAX ?? raw.PTAXFUT),
+    hora: typeof (raw.hora ?? raw.HOR) === 'string' ? String(raw.hora ?? raw.HOR).trim() || null : null,
+    isReplay,
+  };
+}
+
+export function parseRtdBridgePayload(raw: unknown): RtdBridgePayload | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const rawQuotes = obj.quotes;
+  if (!rawQuotes || typeof rawQuotes !== 'object') return null;
+
+  const quotes: Record<string, RtdQuote> = {};
+  for (const [k, v] of Object.entries(rawQuotes as Record<string, unknown>)) {
+    if (!v || typeof v !== 'object') continue;
+    const upper = k.toUpperCase().trim();
+    if (!upper) continue;
+    quotes[upper] = normalizeQuote(upper, v as Record<string, unknown>);
+  }
+
+  const tsRaw = parseRtdNumber(obj.tsMs ?? obj.ts_ms ?? obj.timestamp);
+  return {
+    ok: obj.ok !== false,
+    source: typeof obj.source === 'string' && obj.source.trim() ? obj.source.trim() : 'PROFIT_RTD',
+    tsMs: tsRaw != null && tsRaw > 0 ? tsRaw : Date.now(),
+    quotes,
+    exportWatchDir:
+      typeof obj.exportWatchDir === 'string' && obj.exportWatchDir.trim()
+        ? obj.exportWatchDir.trim()
+        : null,
+  };
+}
+
+function quoteHasPrice(q: RtdQuote | undefined): q is RtdQuote {
+  return Boolean(q && q.ult != null && Number.isFinite(q.ult) && q.ult > 0);
+}
+
+/**
+ * Selects the best RTD quote for the workspace's active asset.
+ * Supports Profit Pro's Replay (`*_G_0` / `[R] WDOFUT`) and Live (`*_F_0` / `WDOFUT`) tickers.
+ */
+export function selectRtdQuoteForAsset(
+  payload: RtdBridgePayload | null | undefined,
+  ativoBase: string,
+  preferReplay = false
+): { key: string; quote: RtdQuote } | null {
+  if (!payload || !payload.quotes) return null;
+  const base = (ativoBase || 'WDO').toUpperCase().trim();
+  const qMap = payload.quotes;
+
+  const buildCandidates = (ticker: string): string[] => {
+    const replayKeys = [`${ticker}FUT_G_0`, `[R] ${ticker}FUT`, `${ticker}_G_0`];
+    const liveKeys = [`${ticker}FUT_F_0`, `${ticker}FUT`, `${ticker}_F_0`, ticker];
+    return preferReplay ? [...replayKeys, ...liveKeys] : [...liveKeys, ...replayKeys];
+  };
+
+  const ordered: string[] = [];
+  if (base === 'WDO') {
+    ordered.push(...buildCandidates('WDO'), ...buildCandidates('DOL'));
+  } else if (base === 'DOL') {
+    ordered.push(...buildCandidates('DOL'), ...buildCandidates('WDO'));
+  } else if (base === 'WIN') {
+    ordered.push(...buildCandidates('WIN'), ...buildCandidates('IND'));
+  } else if (base === 'IND') {
+    ordered.push(...buildCandidates('IND'), ...buildCandidates('WIN'));
+  } else {
+    ordered.push(...buildCandidates(base));
+  }
+
+  for (const key of ordered) {
+    const q = qMap[key];
+    if (quoteHasPrice(q)) {
+      return { key, quote: q };
+    }
+  }
+
+  // Prefix fallback (e.g. specific contract like WDOF27_F_0 or WDOG27_G_0)
+  for (const [key, q] of Object.entries(qMap)) {
+    if (key.includes(base) && quoteHasPrice(q)) {
+      return { key, quote: q };
+    }
+  }
+  return null;
+}
+
+function isFactorAligned(
+  lado: 'COMPRA' | 'VENDA',
+  correlation: string | undefined,
+  factorSign: number
+): boolean {
+  if (factorSign === 0) return false;
+  const sideSign = lado === 'COMPRA' ? 1 : -1;
+  const corrSign = (correlation || 'DIRETO').toUpperCase() === 'INVERSO' ? -1 : 1;
+  return sideSign * corrSign * factorSign > 0;
+}
+
+/**
+ * Derives zero-token technical context fields for `Operation['ficha']` directly from
+ * Profit Pro's live/replay RTD quotes at trade entry:
+ *  - `saldo_agressao`: 'Positivo' | 'Negativo' | 'Neutro' from `AGRSALDO`
+ *  - `alinhamento_interno`: ['DI1FUT', 'WINFUT', 'Saldo Agressão'] matching trade direction
+ *  - `ponto_interesse`: ['AJUSTE', 'EXTREMIDADE', 'PTEC'] when entry is near AJU/AJA, MAX/MIN, FEC/PTAX
+ */
+export function deriveFichaFromRtd(params: {
+  payload: RtdBridgePayload | null | undefined;
+  ativoBase: string;
+  lado: 'COMPRA' | 'VENDA' | null | undefined;
+  entryPrice: number | null | undefined;
+  preferReplay?: boolean;
+  workspace?: Partial<Workspace> | null;
+}): Partial<FichaTecnica> {
+  const { payload, ativoBase, lado, entryPrice, preferReplay = false, workspace } = params;
+  if (!payload || !payload.quotes) return {};
+
+  const base = resolveBaseTicker(workspace, ativoBase) || (ativoBase || 'WDO').toUpperCase().trim();
+  const activeSel = selectRtdQuoteForAsset(payload, base, preferReplay);
+  if (!activeSel) return {};
+
+  const activeQ = activeSel.quote;
+  const patch: Partial<FichaTecnica> = {};
+
+  // 1. Saldo de Agressão (AGRSALDO)
+  if (activeQ.agrSaldo != null && Number.isFinite(activeQ.agrSaldo)) {
+    if (activeQ.agrSaldo > 0) patch.saldo_agressao = 'Positivo';
+    else if (activeQ.agrSaldo < 0) patch.saldo_agressao = 'Negativo';
+    else patch.saldo_agressao = 'Neutro';
+  }
+
+  // 2. Alinhamento Interno (DI1FUT, WINFUT, Saldo Agressão)
+  if (lado === 'COMPRA' || lado === 'VENDA') {
+    const corrMap = workspace?.matriz_ativo_fator?.[base] ?? DEFAULT_ATIVO_FATOR_B3[base] ?? {};
+    const aligned: string[] = [];
+
+    const diSel = selectRtdQuoteForAsset(payload, 'DI1', preferReplay);
+    const diMove = diSel?.quote.varPct ?? diSel?.quote.varPts ?? null;
+    if (diMove != null && Math.abs(diMove) > 1e-6) {
+      if (isFactorAligned(lado, corrMap.DI1FUT ?? (base === 'WIN' || base === 'IND' ? 'INVERSO' : 'DIRETO'), Math.sign(diMove))) {
+        aligned.push('DI1FUT');
+      }
+    }
+
+    if (base !== 'WIN' && base !== 'IND') {
+      const winSel = selectRtdQuoteForAsset(payload, 'WIN', preferReplay);
+      const winMove = winSel?.quote.varPct ?? winSel?.quote.varPts ?? null;
+      if (winMove != null && Math.abs(winMove) > 1e-6) {
+        if (isFactorAligned(lado, corrMap.WINFUT ?? 'INVERSO', Math.sign(winMove))) {
+          aligned.push('WINFUT');
+        }
+      }
+    }
+
+    if (activeQ.agrSaldo != null && Math.abs(activeQ.agrSaldo) > 1e-6) {
+      if (isFactorAligned(lado, 'DIRETO', Math.sign(activeQ.agrSaldo))) {
+        aligned.push('Saldo Agressão');
+      }
+    }
+
+    if (aligned.length > 0) {
+      patch.alinhamento_interno = aligned;
+    }
+  }
+
+  // 3. Ponto de Interesse (Ajuste / Extremidade Máx-Mín / PTEC Fechamento-PTAX)
+  if (entryPrice != null && Number.isFinite(entryPrice) && entryPrice > 0) {
+    const proximity = base === 'WIN' || base === 'IND' ? 100 : 2.5;
+    const pois: string[] = [];
+    const near = (ref: number | null) => ref != null && Number.isFinite(ref) && ref > 0 && Math.abs(entryPrice - ref) <= proximity;
+
+    if (near(activeQ.aju) || near(activeQ.aja)) {
+      pois.push('AJUSTE');
+    }
+    if (near(activeQ.max) || near(activeQ.min)) {
+      pois.push('EXTREMIDADE');
+    }
+    if (near(activeQ.fec) || near(activeQ.ptax)) {
+      pois.push('PTEC');
+    }
+    if (pois.length > 0) {
+      patch.ponto_interesse = pois;
+    }
+  }
+
+  return patch;
+}
+
+/**
+ * Generates a self-contained Windows Python 3 local HTTP bridge (`diario_vivo_rtd_bridge.py`)
+ * that reads Profit Pro's COM RTD server (`RTDTrading.RTDServer`) at 50ms with a rolling
+ * 3-second tick high/low buffer (`high2s`, `low2s`, `recentTicks`), watches
+ * `Documents/DiarioVivo/ProfitExports` for exported Profit CSV reports (`/profit-exports`),
+ * and exposes `http://127.0.0.1:8765/rtd` with CORS + Private Network Access headers.
+ */
+export function buildWindowsRtdBridgeScript(port = 8765): string {
+  return `#!/usr/bin/env python3
+r"""
+Diário Vivo — Conector Local RTD + Exportações Profit Pro (Windows)
+===================================================================
+NÃO precisa abrir Excel nem copiar fórmulas do Profit!
+Basta deixar o Profit Pro aberto (Ferramentas -> Exportar em Tempo Real / RTD).
+
+Recursos:
+  1. Lê cotações tick-a-tick direto do servidor COM do Profit Pro (RTDTrading.RTDServer)
+     via interface nativa IRtdServer / IRTDUpdateEvent (comtypes) em 50ms com janela
+     rolante de máxima/mínima (captura pavios rápidos de 100-200ms).
+  2. Assina automaticamente futuros padrão (WDO, DOL, WIN, IND, DI1, BIT) e qualquer
+     ativo extra solicitado pelo Diário Vivo (?asset=PETR4, etc.) sem configuração manual.
+  3. Monitora automaticamente a pasta Documentos\\DiarioVivo\\ProfitExports
+     para conciliar relatórios CSV/TXT do Profit Pro em 1 clique no Diário Vivo.
+  4. Camada 3 (Auto-Sync Clipboard): monitora silenciosamente a área de transferência
+     do Windows e detecta cópias (Ctrl+A + Ctrl+C) da aba Operações do Profit.
+  5. Camada 1 (Windows UI Automation): sonda a janela Relatório de Performance
+     direto via UIA COM para tentar extrair linhas em texto puro sem OCR.
+  6. Turbo Alta Frequência (120–200 Hz nativo via GDI BitBlt): captura direto do
+     Windows apenas os micro-retângulos de LAST e Res. Aberto a cada 5–8 ms
+     (imune ao throttling do Chrome em segundo plano), enviando apenas frames que
+     mudaram para decodificação instantânea de MEP/MEN sem descartar pavios.
+"""
+
+import base64
+import collections
+import ctypes
+from ctypes import POINTER, Structure, byref, c_int, c_long, c_uint, c_void_p, wintypes
+import hashlib
+import json
+import sys
+import threading
+import time
+import unicodedata
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+try:
+    import comtypes
+    import comtypes.client
+    from comtypes import COMMETHOD, GUID, dispid
+    from comtypes.automation import IDispatch, VARIANT, VARIANT_BOOL, _midlSAFEARRAY
+except ImportError:
+    print("Erro: biblioteca comtypes não instalada. Execute: pip install comtypes")
+    sys.exit(1)
+
+PORT = ${port}
+POLL_INTERVAL_SEC = 0.05
+TICK_WINDOW_MS = 3000
+
+EXPORT_WATCH_DIR = Path.home() / "Documents" / "DiarioVivo" / "ProfitExports"
+try:
+    EXPORT_WATCH_DIR.mkdir(parents=True, exist_ok=True)
+except Exception:
+    pass
+
+DEFAULT_SYMBOLS = [
+    ("WDOFUT_G_0", True),   # [R] WDOFUT (Replay)
+    ("WDOFUT_F_0", False),  # WDOFUT (Tempo Real)
+    ("DOLFUT_F_0", False),  # DOLFUT
+    ("DOLFUT_G_0", True),   # [R] DOLFUT (Replay)
+    ("DI1FUT_F_0", False),  # DI1FUT (Juros)
+    ("WINFUT_F_0", False),  # WINFUT (Mini Índice)
+    ("WINFUT_G_0", True),   # [R] WINFUT (Replay)
+    ("INDFUT_F_0", False),  # INDFUT
+    ("BITFUT_F_0", False),  # BITFUT (Futuro Bitcoin)
+]
+
+FUTURES_BASES = {"WDO", "DOL", "WIN", "IND", "DI1", "BIT", "CCM", "BGI", "ICF", "SFI", "ISP", "WSP"}
+
+FIELDS = [
+    ("ULT", "ult"),
+    ("OCP", "ocp"),
+    ("OVD", "ovd"),
+    ("MAX", "max"),
+    ("MIN", "min"),
+    ("AJU", "aju"),
+    ("AJA", "aja"),
+    ("FEC", "fec"),
+    ("VAR", "varPct"),
+    ("VARPTS", "varPts"),
+    ("AGRSALDO", "agrSaldo"),
+    ("PTAX", "ptax"),
+    ("HOR", "hora"),
+]
+
+# Official Microsoft Excel RTD COM dual-interface definitions (no Excel installation required!)
+IID_IRTDUpdateEvent = GUID("{A43788C1-D91B-11D3-8F39-00C04F3651B8}")
+IID_IRtdServer = GUID("{EC0E6191-DB51-11D3-8F3E-00C04F3651B8}")
+VARIANT_SAFEARRAY = _midlSAFEARRAY(VARIANT)
+
+
+class IRTDUpdateEvent(IDispatch):
+    _iid_ = IID_IRTDUpdateEvent
+    _methods_ = [
+        COMMETHOD([dispid(10)], ctypes.HRESULT, "UpdateNotify"),
+        COMMETHOD(
+            [dispid(11), "propget"],
+            ctypes.HRESULT,
+            "HeartbeatInterval",
+            (["out", "retval"], POINTER(c_long), "plBounce"),
+        ),
+        COMMETHOD(
+            [dispid(11), "propput"],
+            ctypes.HRESULT,
+            "HeartbeatInterval",
+            (["in"], c_long, "plBounce"),
+        ),
+        COMMETHOD([dispid(12)], ctypes.HRESULT, "Disconnect"),
+    ]
+
+
+class IRtdServer(IDispatch):
+    _iid_ = IID_IRtdServer
+    _methods_ = [
+        COMMETHOD(
+            [dispid(10)],
+            ctypes.HRESULT,
+            "ServerStart",
+            (["in"], POINTER(IRTDUpdateEvent), "CallbackObject"),
+            (["out", "retval"], POINTER(c_long), "pfRes"),
+        ),
+        COMMETHOD(
+            [dispid(11)],
+            ctypes.HRESULT,
+            "ConnectData",
+            (["in"], c_long, "TopicID"),
+            (["in"], POINTER(VARIANT_SAFEARRAY), "Strings"),
+            (["in", "out"], POINTER(VARIANT_BOOL), "GetNewValues"),
+            (["out", "retval"], POINTER(VARIANT), "pvarOut"),
+        ),
+        COMMETHOD(
+            [dispid(12)],
+            ctypes.HRESULT,
+            "RefreshData",
+            (["in", "out"], POINTER(c_long), "TopicCount"),
+            (["out", "retval"], POINTER(VARIANT_SAFEARRAY), "parrayOut"),
+        ),
+        COMMETHOD(
+            [dispid(13)],
+            ctypes.HRESULT,
+            "DisconnectData",
+            (["in"], c_long, "TopicID"),
+        ),
+        COMMETHOD(
+            [dispid(14)],
+            ctypes.HRESULT,
+            "Heartbeat",
+            (["out", "retval"], POINTER(c_long), "pfRes"),
+        ),
+        COMMETHOD([dispid(15)], ctypes.HRESULT, "ServerTerminate"),
+    ]
+
+
+class RtdCallback(comtypes.COMObject):
+    _com_interfaces_ = [IRTDUpdateEvent]
+
+    def __init__(self):
+        super().__init__()
+        self._heartbeat_interval = 1000
+        self.dirty = True
+
+    def IRTDUpdateEvent_UpdateNotify(self):
+        self.dirty = True
+        return 0
+
+    def IRTDUpdateEvent_get_HeartbeatInterval(self):
+        return self._heartbeat_interval
+
+    def IRTDUpdateEvent_put_HeartbeatInterval(self, val):
+        self._heartbeat_interval = int(val)
+        return 0
+
+    def IRTDUpdateEvent_Disconnect(self):
+        self.dirty = True
+        return 0
+
+
+def pump_windows_messages():
+    """Dispatches pending Windows STA COM messages without requiring pywin32."""
+    try:
+        user32 = ctypes.windll.user32
+        msg = wintypes.MSG()
+        PM_REMOVE = 0x0001
+        for _ in range(32):
+            if not user32.PeekMessageW(byref(msg), None, 0, 0, PM_REMOVE):
+                break
+            user32.TranslateMessage(byref(msg))
+            user32.DispatchMessageW(byref(msg))
+    except Exception:
+        pass
+
+
+state_lock = threading.Lock()
+requested_assets = set()
+latest_clipboard_report = None
+uia_lock = threading.Lock()
+uia_status = {
+    "tested": False,
+    "supported": None,
+    "reason": "Ainda não testado (aguardando encerramento de operação ou clique em Testar UIA).",
+    "windowTitle": None,
+    "rowsCount": 0,
+    "lastCheckedMs": 0,
+}
+latest_payload = {
+    "ok": False,
+    "source": "PROFIT_RTD",
+    "tsMs": int(time.time() * 1000),
+    "exportWatchDir": str(EXPORT_WATCH_DIR),
+    "quotes": {},
+    "error": "Aguardando conexão com RTDTrading.RTDServer...",
+}
+
+# ---- Turbo 120-200 Hz Native Windows GDI BitBlt Capture (LAST + Res. Aberto) ----
+hf_lock = threading.Lock()
+hf_state = {
+    "enabled": False,
+    "targetHz": 160,
+    "actualHz": 0.0,
+    "changesCaptured": 0,
+    "latestSeq": 0,
+    "rois": {},
+}
+hf_frames_ring = collections.deque(maxlen=260)
+
+
+class BITMAPINFOHEADER(Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", c_long),
+        ("biHeight", c_long),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", c_long),
+        ("biYPelsPerMeter", c_long),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+class BITMAPINFO(Structure):
+    _fields_ = [
+        ("bmiHeader", BITMAPINFOHEADER),
+        ("bmiColors", wintypes.DWORD * 3),
+    ]
+
+
+def enable_dpi_awareness():
+    """Ensures Windows virtual-desktop coordinates match physical pixels 1:1 (100/125/150% DPI)."""
+    try:
+        user32 = ctypes.windll.user32
+        user32.SetProcessDpiAwarenessContext.argtypes = [c_void_p]
+        user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+        if user32.SetProcessDpiAwarenessContext(c_void_p(-4)):
+            return
+    except Exception:
+        pass
+    try:
+        shcore = ctypes.windll.shcore
+        shcore.SetProcessDpiAwareness(2)
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def enum_windows_monitors():
+    """Returns physical monitor rectangles on the Windows Virtual Desktop (supports multi-monitor negative X)."""
+    monitors = []
+    try:
+        user32 = ctypes.windll.user32
+        MONITORENUMPROC = ctypes.WINFUNCTYPE(
+            wintypes.BOOL,
+            c_void_p,
+            c_void_p,
+            POINTER(wintypes.RECT),
+            wintypes.LPARAM,
+        )
+
+        def _cb(hmon, hdc, lprect, lparam):
+            r = lprect.contents
+            left = int(r.left)
+            top = int(r.top)
+            w = int(r.right - r.left)
+            h = int(r.bottom - r.top)
+            if w > 0 and h > 0:
+                monitors.append({
+                    "index": len(monitors),
+                    "left": left,
+                    "top": top,
+                    "width": w,
+                    "height": h,
+                    "primary": left == 0 and top == 0,
+                })
+            return True
+
+        cb = MONITORENUMPROC(_cb)
+        user32.EnumDisplayMonitors.argtypes = [c_void_p, c_void_p, MONITORENUMPROC, wintypes.LPARAM]
+        user32.EnumDisplayMonitors.restype = wintypes.BOOL
+        user32.EnumDisplayMonitors(None, None, cb, 0)
+    except Exception:
+        pass
+    return monitors
+
+
+_gdi_configured = False
+
+
+def _configure_gdi_signatures():
+    global _gdi_configured
+    if _gdi_configured:
+        return
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+    user32.GetDC.argtypes = [wintypes.HWND]
+    user32.GetDC.restype = c_void_p
+    user32.ReleaseDC.argtypes = [wintypes.HWND, c_void_p]
+    user32.ReleaseDC.restype = c_int
+    gdi32.CreateCompatibleDC.argtypes = [c_void_p]
+    gdi32.CreateCompatibleDC.restype = c_void_p
+    gdi32.DeleteDC.argtypes = [c_void_p]
+    gdi32.DeleteDC.restype = wintypes.BOOL
+    gdi32.CreateCompatibleBitmap.argtypes = [c_void_p, c_int, c_int]
+    gdi32.CreateCompatibleBitmap.restype = c_void_p
+    gdi32.SelectObject.argtypes = [c_void_p, c_void_p]
+    gdi32.SelectObject.restype = c_void_p
+    gdi32.DeleteObject.argtypes = [c_void_p]
+    gdi32.DeleteObject.restype = wintypes.BOOL
+    gdi32.BitBlt.argtypes = [c_void_p, c_int, c_int, c_int, c_int, c_void_p, c_int, c_int, wintypes.DWORD]
+    gdi32.BitBlt.restype = wintypes.BOOL
+    gdi32.GetDIBits.argtypes = [c_void_p, c_void_p, c_uint, c_uint, c_void_p, POINTER(BITMAPINFO), c_uint]
+    gdi32.GetDIBits.restype = c_int
+    _gdi_configured = True
+
+
+def capture_rect_rgba(screen_dc, left, top, width, height):
+    """Captures a tiny desktop rectangle (<1ms) via native Win32 GDI BitBlt and returns top-down RGBA bytes."""
+    _configure_gdi_signatures()
+    gdi32 = ctypes.windll.gdi32
+    SRCCOPY = 0x00CC0020
+    CAPTUREBLT = 0x40000000
+    DIB_RGB_COLORS = 0
+
+    w = max(8, min(640, int(width)))
+    h = max(8, min(160, int(height)))
+    mem_dc = gdi32.CreateCompatibleDC(screen_dc)
+    if not mem_dc:
+        return None
+    bmp = None
+    old_obj = None
+    try:
+        bmp = gdi32.CreateCompatibleBitmap(screen_dc, w, h)
+        if not bmp:
+            return None
+        old_obj = gdi32.SelectObject(mem_dc, bmp)
+        ok = gdi32.BitBlt(mem_dc, 0, 0, w, h, screen_dc, int(left), int(top), SRCCOPY | CAPTUREBLT)
+        if not ok:
+            return None
+        bmi = BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = w
+        bmi.bmiHeader.biHeight = -h  # top-down DIB
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+        bmi.bmiHeader.biCompression = 0  # BI_RGB
+        buf = (ctypes.c_ubyte * (w * h * 4))()
+        lines = gdi32.GetDIBits(mem_dc, bmp, 0, h, buf, byref(bmi), DIB_RGB_COLORS)
+        if lines <= 0:
+            return None
+        rgba = bytearray(buf)
+        b_chan = rgba[0::4]
+        rgba[0::4] = rgba[2::4]
+        rgba[2::4] = b_chan
+        rgba[3::4] = bytes([255]) * (w * h)
+        return bytes(rgba), w, h
+    finally:
+        if old_obj:
+            gdi32.SelectObject(mem_dc, old_obj)
+        if bmp:
+            gdi32.DeleteObject(bmp)
+        gdi32.DeleteDC(mem_dc)
+
+
+def compute_fast_roi_digest(rgba_bytes, width, height):
+    """Fast 8-level quantized digest (<0.15ms) that ignores tiny rendering shimmer while catching any digit change."""
+    if not rgba_bytes or width <= 0 or height <= 0:
+        return ""
+    step = max(4, (len(rgba_bytes) // 4 // 192) * 4)
+    sampled = bytes((rgba_bytes[i] & 0xF8) for i in range(0, len(rgba_bytes), step))
+    return hashlib.blake2b(sampled, digest_size=8).hexdigest()
+
+
+def hf_capture_loop():
+    """Native 120-200 Hz Windows GDI BitBlt watcher for LAST + Res. Aberto (zero extra pip deps)."""
+    winmm = None
+    try:
+        winmm = ctypes.windll.winmm
+        winmm.timeBeginPeriod(1)
+    except Exception:
+        winmm = None
+
+    last_hashes = {}
+    ticks_in_sec = 0
+    sec_start = time.perf_counter()
+
+    try:
+        while True:
+            with hf_lock:
+                enabled = bool(hf_state["enabled"])
+                target_hz = max(60, min(240, int(hf_state["targetHz"] or 160)))
+                rois_copy = dict(hf_state["rois"])
+
+            if not enabled or not rois_copy:
+                with hf_lock:
+                    hf_state["actualHz"] = 0.0
+                last_hashes.clear()
+                time.sleep(0.15)
+                sec_start = time.perf_counter()
+                ticks_in_sec = 0
+                continue
+
+            loop_t0 = time.perf_counter()
+            screen_dc = None
+            try:
+                _configure_gdi_signatures()
+                screen_dc = ctypes.windll.user32.GetDC(None)
+                if screen_dc:
+                    now_ms = int(time.time() * 1000)
+                    for kind, rect in rois_copy.items():
+                        if kind not in ("ultimo", "res_aberto"):
+                            continue
+                        cap = capture_rect_rgba(
+                            screen_dc,
+                            rect.get("left", 0),
+                            rect.get("top", 0),
+                            rect.get("width", 0),
+                            rect.get("height", 0),
+                        )
+                        if not cap:
+                            continue
+                        rgba_bytes, w, h = cap
+                        digest = compute_fast_roi_digest(rgba_bytes, w, h)
+                        if digest and last_hashes.get(kind) != digest:
+                            last_hashes[kind] = digest
+                            b64 = base64.b64encode(rgba_bytes).decode("ascii")
+                            with hf_lock:
+                                hf_state["latestSeq"] += 1
+                                hf_state["changesCaptured"] += 1
+                                seq = hf_state["latestSeq"]
+                                hf_frames_ring.append({
+                                    "seq": seq,
+                                    "tsMs": now_ms,
+                                    "kind": kind,
+                                    "hash": digest,
+                                    "width": w,
+                                    "height": h,
+                                    "rgbaB64": b64,
+                                })
+            except Exception:
+                pass
+            finally:
+                if screen_dc:
+                    try:
+                        ctypes.windll.user32.ReleaseDC(None, screen_dc)
+                    except Exception:
+                        pass
+
+            ticks_in_sec += 1
+            now_perf = time.perf_counter()
+            if now_perf - sec_start >= 1.0:
+                actual = round(ticks_in_sec / max(0.001, now_perf - sec_start), 1)
+                with hf_lock:
+                    hf_state["actualHz"] = actual
+                ticks_in_sec = 0
+                sec_start = now_perf
+
+            interval = 1.0 / float(target_hz)
+            elapsed = time.perf_counter() - loop_t0
+            rem = interval - elapsed
+            if rem > 0.0005:
+                time.sleep(rem)
+    finally:
+        if winmm is not None:
+            try:
+                winmm.timeEndPeriod(1)
+            except Exception:
+                pass
+
+
+def norm_ascii_lower(text):
+    raw = unicodedata.normalize("NFKD", str(text or ""))
+    stripped = "".join(ch for ch in raw if not unicodedata.combining(ch)).lower()
+    return " ".join("".join(ch if ch.isalnum() else " " for ch in stripped).split())
+
+
+def looks_like_profit_operations_text(text):
+    if not text or not isinstance(text, str):
+        return False
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return False
+    for idx in range(min(len(lines), 8)):
+        ln = lines[idx]
+        if "\\t" not in ln and ";" not in ln and "," not in ln:
+            continue
+        norm = norm_ascii_lower(ln)
+        words = set(norm.split())
+        has_ativo = bool(words & {"ativo", "papel", "contrato"})
+        has_time = bool(words & {"abertura", "fechamento", "tempo"})
+        has_metrics = (
+            bool(words & {"mep", "men"})
+            or "res operacao" in norm
+            or "res intervalo" in norm
+            or "preco compra" in norm
+            or "preco venda" in norm
+            or "qtd compra" in norm
+        )
+        if has_ativo and (has_time or has_metrics) and idx < len(lines) - 1:
+            return True
+    return False
+
+
+def read_windows_clipboard_text():
+    """Reads CF_UNICODETEXT safely on 64-bit Windows without external packages."""
+    CF_UNICODETEXT = 13
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.GetClipboardData.argtypes = [wintypes.UINT]
+    user32.GetClipboardData.restype = c_void_p
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = wintypes.BOOL
+    kernel32.GlobalLock.argtypes = [c_void_p]
+    kernel32.GlobalLock.restype = c_void_p
+    kernel32.GlobalUnlock.argtypes = [c_void_p]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+
+    if not user32.OpenClipboard(None):
+        return None
+    try:
+        handle = user32.GetClipboardData(CF_UNICODETEXT)
+        if not handle:
+            return None
+        ptr = kernel32.GlobalLock(handle)
+        if not ptr:
+            return None
+        try:
+            return ctypes.wstring_at(ptr)
+        finally:
+            kernel32.GlobalUnlock(handle)
+    finally:
+        user32.CloseClipboard()
+
+
+def clipboard_watcher_loop():
+    """Camada 3: zero-CPU Windows clipboard watcher for Profit Operações Ctrl+A / Ctrl+C."""
+    global latest_clipboard_report
+    user32 = ctypes.windll.user32
+    last_seq = 0
+    try:
+        last_seq = int(user32.GetClipboardSequenceNumber())
+    except Exception:
+        last_seq = 0
+    while True:
+        try:
+            seq = int(user32.GetClipboardSequenceNumber())
+            if seq != last_seq:
+                last_seq = seq
+                text = read_windows_clipboard_text()
+                if text and looks_like_profit_operations_text(text):
+                    non_empty = [ln for ln in text.splitlines() if ln.strip()]
+                    rows_count = max(1, len(non_empty) - 1)
+                    snap = {
+                        "seq": seq,
+                        "tsMs": int(time.time() * 1000),
+                        "rowsCount": rows_count,
+                        "content": text,
+                    }
+                    with state_lock:
+                        latest_clipboard_report = snap
+                    print(f"[Auditoria Camada 3] Relatório do Profit detectado no Clipboard ({rows_count} linhas)!")
+        except Exception:
+            pass
+        time.sleep(0.5)
+
+
+def probe_profit_uia_operations(force=False):
+    """Camada 1: Passive Windows UI Automation probe for Profit Relatório de Performance grid."""
+    global uia_status
+    now_ms = int(time.time() * 1000)
+    with uia_lock:
+        if not force and uia_status.get("tested") and uia_status.get("supported") is False:
+            return {
+                "ok": True,
+                "supported": False,
+                "reason": uia_status.get("reason") or "Grid do Profit não expõe células via UIA.",
+                "windowTitle": uia_status.get("windowTitle"),
+                "rowsCount": 0,
+                "rowsText": None,
+                "tsMs": now_ms,
+            }
+
+        comtypes.CoInitialize()
+        try:
+            uia_mod = comtypes.client.GetModule("UIAutomationCore.dll")
+            uia = comtypes.client.CreateObject(
+                "{FF48DBA4-60EF-4201-AA87-54103EEF594E}",
+                interface=uia_mod.IUIAutomation,
+            )
+            root = uia.GetRootElement()
+            walker = uia.ControlViewWalker
+            true_cond = uia.CreateTrueCondition()
+
+            # Find top-level windows belonging to Profit / Relatório de Performance
+            target_windows = []
+            child = walker.GetFirstChildElement(root)
+            checked_top = 0
+            while child is not None and checked_top < 80:
+                checked_top += 1
+                try:
+                    title = str(child.CurrentName or "")
+                    low = norm_ascii_lower(title)
+                    if (
+                        "relatorio de performance" in low
+                        or "profit" in low
+                        or "operacoes" in low
+                    ):
+                        target_windows.append((title, child))
+                except Exception:
+                    pass
+                try:
+                    child = walker.GetNextSiblingElement(child)
+                except Exception:
+                    break
+
+            if not target_windows:
+                msg = "Janela do Profit / Relatório de Performance não localizada no desktop."
+                uia_status = {
+                    "tested": False,
+                    "supported": None,
+                    "reason": msg,
+                    "windowTitle": None,
+                    "rowsCount": 0,
+                    "lastCheckedMs": now_ms,
+                }
+                return {"ok": True, "supported": False, "reason": msg, "rowsCount": 0, "rowsText": None, "tsMs": now_ms}
+
+            # Prioritize explicit "Relatório de Performance" window first
+            target_windows.sort(key=lambda item: (0 if "relatorio" in norm_ascii_lower(item[0]) else 1))
+
+            deadline = time.time() + 1.3
+            best_title = target_windows[0][0]
+            collected_rows = []
+
+            for win_title, win_el in target_windows[:4]:
+                if time.time() > deadline:
+                    break
+                try:
+                    descendants = win_el.FindAll(uia_mod.TreeScope_Descendants, true_cond)
+                    total_nodes = min(int(descendants.Length), 550)
+                except Exception:
+                    continue
+
+                by_y = {}
+                for i in range(total_nodes):
+                    if time.time() > deadline:
+                        break
+                    try:
+                        el = descendants.GetElement(i)
+                        txt = str(el.CurrentName or "").strip()
+                        if not txt:
+                            try:
+                                val_pat = el.GetCurrentPatternAs(10002, uia_mod.IUIAutomationValuePattern)
+                                if val_pat:
+                                    txt = str(val_pat.CurrentValue or "").strip()
+                            except Exception:
+                                pass
+                        if not txt or len(txt) > 120:
+                            continue
+                        rect = el.CurrentBoundingRectangle
+                        y_bucket = int(round(rect.top / 8.0) * 8)
+                        x_pos = int(rect.left)
+                        if y_bucket not in by_y:
+                            by_y[y_bucket] = []
+                        by_y[y_bucket].append((x_pos, txt))
+                    except Exception:
+                        continue
+
+                candidate_lines = []
+                for y_key in sorted(by_y.keys()):
+                    cells = [c[1] for c in sorted(by_y[y_key], key=lambda pair: pair[0])]
+                    if len(cells) >= 4:
+                        candidate_lines.append("\\t".join(cells))
+                joined = "\\n".join(candidate_lines)
+                if looks_like_profit_operations_text(joined):
+                    best_title = win_title
+                    collected_rows = candidate_lines
+                    break
+
+            if collected_rows:
+                rows_text = "\\n".join(collected_rows)
+                rows_count = max(1, len(collected_rows) - 1)
+                uia_status = {
+                    "tested": True,
+                    "supported": True,
+                    "reason": f"Tabela lida direto via Windows UIA ({rows_count} linhas).",
+                    "windowTitle": best_title,
+                    "rowsCount": rows_count,
+                    "lastCheckedMs": now_ms,
+                }
+                return {
+                    "ok": True,
+                    "supported": True,
+                    "reason": uia_status["reason"],
+                    "windowTitle": best_title,
+                    "rowsCount": rows_count,
+                    "rowsText": rows_text,
+                    "tsMs": now_ms,
+                }
+
+            msg = "Grid gráfico do Profit (owner-drawn) não expôs células via Windows UIA — Camada 2 (Visual) e Camada 3 (Clipboard) assumem automaticamente."
+            uia_status = {
+                "tested": True,
+                "supported": False,
+                "reason": msg,
+                "windowTitle": best_title,
+                "rowsCount": 0,
+                "lastCheckedMs": now_ms,
+            }
+            return {
+                "ok": True,
+                "supported": False,
+                "reason": msg,
+                "windowTitle": best_title,
+                "rowsCount": 0,
+                "rowsText": None,
+                "tsMs": now_ms,
+            }
+        except Exception as exc:
+            msg = f"UI Automation indisponível neste Windows: {exc}"
+            uia_status = {
+                "tested": True,
+                "supported": False,
+                "reason": msg,
+                "windowTitle": None,
+                "rowsCount": 0,
+                "lastCheckedMs": now_ms,
+            }
+            return {"ok": True, "supported": False, "reason": msg, "rowsCount": 0, "rowsText": None, "tsMs": now_ms}
+        finally:
+            try:
+                comtypes.CoUninitialize()
+            except Exception:
+                pass
+
+
+def expand_asset_symbols(asset_raw):
+    clean = "".join(ch for ch in str(asset_raw or "").upper().strip() if ch.isalnum() or ch == "_")
+    if not clean or len(clean) > 20:
+        return []
+    if clean.endswith("_F_0") or clean.endswith("_G_0"):
+        return [(clean, clean.endswith("_G_0"))]
+    if clean in FUTURES_BASES:
+        return [(f"{clean}FUT_G_0", True), (f"{clean}FUT_F_0", False)]
+    if clean.endswith("FUT"):
+        return [(f"{clean}_G_0", True), (f"{clean}_F_0", False)]
+    # Spot equity / specific contract (e.g. PETR4, VALE3, WDOM26, BOVA11)
+    return [(f"{clean}_F_0", False), (f"{clean}_G_0", True)]
+
+
+def parse_float(val):
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val) if val == val else None
+    s = str(val).strip().replace("R$", "").replace("%", "").replace(" ", "")
+    if not s or s.startswith("#") or s in ("-", "--"):
+        return None
+    if "," in s and "." in s:
+        s = s.replace(".", "").replace(",", ".")
+    elif "," in s:
+        s = s.replace(",", ".")
+    try:
+        return float(s)
+    except Exception:
+        return None
+
+
+def unpack_variant(v):
+    if hasattr(v, "value"):
+        return v.value
+    return v
+
+
+def extract_refresh_pairs(raw_arr, topic_count):
+    """Normalizes 2D SAFEARRAY returned by IRtdServer.RefreshData across comtypes versions."""
+    if not raw_arr or topic_count <= 0:
+        return []
+    if hasattr(raw_arr, "unpack"):
+        try:
+            raw_arr = raw_arr.unpack()
+        except Exception:
+            pass
+    pairs = []
+    try:
+        # Shape A: ((tid1, tid2, ...), (val1, val2, ...))
+        if (
+            isinstance(raw_arr, (tuple, list))
+            and len(raw_arr) == 2
+            and isinstance(raw_arr[0], (tuple, list))
+            and isinstance(raw_arr[1], (tuple, list))
+            and len(raw_arr[0]) == len(raw_arr[1])
+            and (len(raw_arr[0]) == topic_count or topic_count == 1)
+        ):
+            for tid, val in zip(raw_arr[0], raw_arr[1]):
+                pairs.append((int(unpack_variant(tid)), unpack_variant(val)))
+            return pairs
+        # Shape B: ((tid1, val1), (tid2, val2), ...)
+        if isinstance(raw_arr, (tuple, list)):
+            for item in raw_arr:
+                if isinstance(item, (tuple, list)) and len(item) == 2:
+                    pairs.append((int(unpack_variant(item[0])), unpack_variant(item[1])))
+            if pairs:
+                return pairs
+    except Exception:
+        pass
+    return pairs
+
+
+def read_latest_profit_export():
+    if not EXPORT_WATCH_DIR.exists():
+        return None
+    candidates = []
+    try:
+        for entry in EXPORT_WATCH_DIR.iterdir():
+            if entry.is_file() and entry.suffix.lower() in (".csv", ".txt", ".tsv"):
+                st = entry.stat()
+                if st.st_size > 0 and st.st_size < 5 * 1024 * 1024:
+                    candidates.append((st.st_mtime, entry))
+    except Exception:
+        return None
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    mtime, best_file = candidates[0]
+    for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+        try:
+            content = best_file.read_text(encoding=enc)
+            return {
+                "name": best_file.name,
+                "mtimeMs": int(mtime * 1000),
+                "content": content,
+            }
+        except Exception:
+            continue
+    return None
+
+
+def call_connect_data(server, tid, strings):
+    """Calls IRtdServer.ConnectData safely across comtypes versions without CArgObject errors."""
+    str_list = list(strings)
+    last_err = None
+    # Attempt 1: comtypes high-level wrapper with VARIANT_SAFEARRAY + Python bool
+    try:
+        sa = VARIANT_SAFEARRAY.from_param(str_list)
+        res = server.ConnectData(tid, sa, True)
+        val = res[-1] if isinstance(res, tuple) and len(res) >= 2 else res
+        return True, unpack_variant(val), None
+    except Exception as exc:
+        last_err = exc
+    # Attempt 2: comtypes high-level wrapper with plain Python list + bool
+    try:
+        res = server.ConnectData(tid, str_list, True)
+        val = res[-1] if isinstance(res, tuple) and len(res) >= 2 else res
+        return True, unpack_variant(val), None
+    except Exception as exc:
+        last_err = exc
+    # Attempt 3: low-level COM vtable call with explicit ctypes pointers
+    try:
+        low_fn = getattr(server, "_IRtdServer__com_ConnectData", None)
+        if low_fn is not None:
+            sa = VARIANT_SAFEARRAY.from_param(str_list)
+            get_new = VARIANT_BOOL(True)
+            out_var = VARIANT()
+            low_fn(c_long(tid), byref(sa), byref(get_new), byref(out_var))
+            return True, unpack_variant(out_var), None
+    except Exception as exc:
+        last_err = exc
+    return False, None, str(last_err)
+
+
+def call_refresh_data(server):
+    """Calls IRtdServer.RefreshData safely across comtypes versions (passes int 0, not byref)."""
+    last_err = None
+    # Attempt 1: comtypes high-level wrapper (auto-wraps [in, out] c_long from Python int 0)
+    try:
+        refreshed = server.RefreshData(0)
+        if isinstance(refreshed, tuple) and len(refreshed) == 2:
+            return int(refreshed[0] or 0), refreshed[1]
+        return 0, refreshed
+    except Exception as exc:
+        last_err = exc
+    # Attempt 2: low-level COM vtable call with explicit c_long + VARIANT_SAFEARRAY pointers
+    low_fn = getattr(server, "_IRtdServer__com_RefreshData", None)
+    if low_fn is not None:
+        t_count = c_long(0)
+        out_arr = VARIANT_SAFEARRAY()
+        low_fn(byref(t_count), byref(out_arr))
+        return int(t_count.value), out_arr
+    raise last_err
+
+
+def rtd_worker_loop():
+    global latest_payload
+    comtypes.CoInitialize()
+    while True:
+        server = None
+        try:
+            server = comtypes.client.CreateObject("RTDTrading.RTDServer", interface=IRtdServer)
+            cb = RtdCallback()
+            cb_ptr = cb.QueryInterface(IRTDUpdateEvent)
+            start_code = server.ServerStart(cb_ptr)
+            if start_code is not None and int(start_code) <= 0:
+                raise RuntimeError(f"ServerStart retornou {start_code}")
+
+            topic_map = {}
+            quotes = {}
+            tick_windows = {}
+            subscribed_syms = set()
+            next_topic_id = 1
+            connected_topics = 0
+            first_connect_err = None
+            first_tick_logged = False
+
+            def subscribe_symbol(sym, is_replay, now_ms):
+                nonlocal next_topic_id, connected_topics, first_connect_err, first_tick_logged
+                if sym in subscribed_syms:
+                    return
+                subscribed_syms.add(sym)
+                quotes[sym] = {"symbol": sym, "isReplay": is_replay}
+                tick_windows[sym] = collections.deque(maxlen=120)
+                for rtd_field, json_key in FIELDS:
+                    tid = next_topic_id
+                    next_topic_id += 1
+                    ok, val, err_msg = call_connect_data(server, tid, [sym, rtd_field])
+                    if ok:
+                        topic_map[tid] = (sym, json_key)
+                        connected_topics += 1
+                        if val is not None:
+                            quotes[sym][json_key] = val
+                            if json_key == "ult":
+                                p = parse_float(val)
+                                if p is not None and p > 0:
+                                    tick_windows[sym].append({"tsMs": now_ms, "ult": p})
+                                    if not first_tick_logged:
+                                        first_tick_logged = True
+                                        print(f"[RTD] Primeira cotação recebida: {sym} = {p}")
+                    elif first_connect_err is None and err_msg:
+                        first_connect_err = f"{sym}/{rtd_field}: {err_msg}"
+
+            now_ms = int(time.time() * 1000)
+            for sym, is_replay in DEFAULT_SYMBOLS:
+                subscribe_symbol(sym, is_replay, now_ms)
+
+            if connected_topics == 0:
+                raise RuntimeError(f"Nenhum tópico RTD aceito ({first_connect_err or 'verifique Profit Pro RTD'})")
+
+            print(f"[RTD] Conectado a RTDTrading.RTDServer ({connected_topics} tópicos ativos).")
+            if first_connect_err:
+                print(f"[RTD] Aviso em tópico opcional: {first_connect_err}")
+
+            last_heartbeat_ms = now_ms
+            consecutive_refresh_errors = 0
+            while True:
+                pump_windows_messages()
+                now_ms = int(time.time() * 1000)
+                cutoff_ms = now_ms - TICK_WINDOW_MS
+
+                # Subscribe dynamically to any new asset requested by Diário Vivo (?asset=...)
+                with state_lock:
+                    pending = list(requested_assets)
+                    requested_assets.clear()
+                for asset_name in pending:
+                    for sym, is_replay in expand_asset_symbols(asset_name):
+                        if sym not in subscribed_syms:
+                            subscribe_symbol(sym, is_replay, now_ms)
+                            print(f"[RTD] Assinatura dinâmica adicionada: {sym}")
+
+                try:
+                    count_val, raw_arr = call_refresh_data(server)
+                    consecutive_refresh_errors = 0
+
+                    if count_val > 0 and raw_arr:
+                        for tid, val in extract_refresh_pairs(raw_arr, count_val):
+                            info = topic_map.get(tid)
+                            if info:
+                                sym, json_key = info
+                                quotes[sym][json_key] = val
+                                if json_key == "ult":
+                                    p = parse_float(val)
+                                    if p is not None and p > 0:
+                                        dq = tick_windows[sym]
+                                        if not dq or dq[-1]["ult"] != p or (now_ms - dq[-1]["tsMs"]) >= 40:
+                                            dq.append({"tsMs": now_ms, "ult": p})
+                                        if not first_tick_logged:
+                                            first_tick_logged = True
+                                            print(f"[RTD] Primeira cotação recebida: {sym} = {p}")
+
+                    if now_ms - last_heartbeat_ms >= 5000:
+                        last_heartbeat_ms = now_ms
+                        try:
+                            hb = server.Heartbeat()
+                            if hb is not None and int(hb) <= 0:
+                                raise RuntimeError("Profit RTD Heartbeat encerrado")
+                        except Exception:
+                            raise
+
+                    snapshot_quotes = {}
+                    for sym, q in quotes.items():
+                        dq = tick_windows[sym]
+                        while dq and dq[0]["tsMs"] < cutoff_ms:
+                            dq.popleft()
+                        q_copy = dict(q)
+                        if dq:
+                            prices = [item["ult"] for item in dq]
+                            q_copy["high2s"] = max(prices)
+                            q_copy["low2s"] = min(prices)
+                            q_copy["recentTicks"] = list(dq)[-40:]
+                        snapshot_quotes[sym] = q_copy
+
+                    with state_lock:
+                        latest_payload = {
+                            "ok": True,
+                            "source": "PROFIT_RTD",
+                            "tsMs": now_ms,
+                            "exportWatchDir": str(EXPORT_WATCH_DIR),
+                            "quotes": snapshot_quotes,
+                        }
+                except Exception as exc:
+                    consecutive_refresh_errors += 1
+                    print(f"[RTD] Aviso RefreshData ({consecutive_refresh_errors}/5): {exc}")
+                    if consecutive_refresh_errors >= 5:
+                        break
+                    time.sleep(0.4)
+                time.sleep(POLL_INTERVAL_SEC)
+        except Exception as exc:
+            with state_lock:
+                latest_payload = {
+                    "ok": False,
+                    "source": "PROFIT_RTD",
+                    "tsMs": int(time.time() * 1000),
+                    "exportWatchDir": str(EXPORT_WATCH_DIR),
+                    "quotes": {},
+                    "error": f"Profit RTD indisponível: {exc}",
+                }
+            print(f"[RTD] Aguardando Profit Pro ({exc})... tentando novamente em 2s")
+            time.sleep(2.0)
+        finally:
+            if server is not None:
+                try:
+                    server.ServerTerminate()
+                except Exception:
+                    pass
+
+
+class RtdHttpHandler(BaseHTTPRequestHandler):
+    def _send_cors_headers(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Private-Network", "true")
+        self.send_header("Cache-Control", "no-store")
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._send_cors_headers()
+        self.end_headers()
+
+    def do_POST(self):
+        parsed_url = urlparse(self.path)
+        route = parsed_url.path
+        if route != "/hf-config":
+            self.send_response(404)
+            self._send_cors_headers()
+            self.end_headers()
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            raw = self.rfile.read(min(length, 65536)) if length > 0 else b"{}"
+            cfg = json.loads(raw.decode("utf-8"))
+            enabled = bool(cfg.get("enabled", False))
+            hz = max(60, min(240, int(cfg.get("hz", 160) or 160)))
+            clean_rois = {}
+            raw_rois = cfg.get("rois") or {}
+            if isinstance(raw_rois, dict):
+                for kind in ("ultimo", "res_aberto"):
+                    r = raw_rois.get(kind)
+                    if isinstance(r, dict):
+                        w = int(r.get("width", 0) or 0)
+                        h = int(r.get("height", 0) or 0)
+                        if w >= 8 and h >= 8:
+                            clean_rois[kind] = {
+                                "left": int(r.get("left", 0) or 0),
+                                "top": int(r.get("top", 0) or 0),
+                                "width": min(640, w),
+                                "height": min(160, h),
+                            }
+            with hf_lock:
+                hf_state["enabled"] = enabled and len(clean_rois) > 0
+                hf_state["targetHz"] = hz
+                hf_state["rois"] = clean_rois
+                if not hf_state["enabled"]:
+                    hf_state["actualHz"] = 0.0
+                payload = {
+                    "ok": True,
+                    "enabled": hf_state["enabled"],
+                    "targetHz": hf_state["targetHz"],
+                    "actualHz": hf_state["actualHz"],
+                    "rois": dict(hf_state["rois"]),
+                }
+            if payload["enabled"]:
+                print(f"[Turbo HF] Ativo em {hz} Hz para: {', '.join(clean_rois.keys())}")
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except Exception as exc:
+            body = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
+            self.send_response(400)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    def do_GET(self):
+        parsed_url = urlparse(self.path)
+        route = parsed_url.path
+        qs = parse_qs(parsed_url.query)
+        asset_param = qs.get("asset", [None])[0]
+        if asset_param:
+            with state_lock:
+                requested_assets.add(asset_param)
+
+        if route == "/profit-exports":
+            payload = {
+                "ok": True,
+                "watchDir": str(EXPORT_WATCH_DIR),
+                "latestFile": read_latest_profit_export(),
+            }
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        elif route == "/profit-audit":
+            with state_lock:
+                clip_snap = latest_clipboard_report
+            with uia_lock:
+                uia_snap = dict(uia_status)
+            payload = {
+                "ok": True,
+                "watchDir": str(EXPORT_WATCH_DIR),
+                "latestFile": read_latest_profit_export(),
+                "latestClipboard": clip_snap,
+                "uiaStatus": uia_snap,
+            }
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        elif route == "/profit-uia":
+            force_flag = qs.get("force", ["0"])[0] == "1"
+            payload = probe_profit_uia_operations(force=force_flag)
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        elif route == "/hf-monitors":
+            with hf_lock:
+                payload = {
+                    "ok": True,
+                    "monitors": enum_windows_monitors(),
+                    "enabled": hf_state["enabled"],
+                    "targetHz": hf_state["targetHz"],
+                    "actualHz": hf_state["actualHz"],
+                    "changesCaptured": hf_state["changesCaptured"],
+                    "rois": dict(hf_state["rois"]),
+                }
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        elif route == "/hf-frames":
+            try:
+                since_seq = int(qs.get("sinceSeq", ["0"])[0] or "0")
+            except Exception:
+                since_seq = 0
+            with hf_lock:
+                frames = [f for f in hf_frames_ring if f["seq"] > since_seq][-80:]
+                payload = {
+                    "ok": True,
+                    "enabled": hf_state["enabled"],
+                    "targetHz": hf_state["targetHz"],
+                    "actualHz": hf_state["actualHz"],
+                    "latestSeq": hf_state["latestSeq"],
+                    "changesCaptured": hf_state["changesCaptured"],
+                    "frames": frames,
+                }
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        elif route in ("/rtd", "/health", "/"):
+            with state_lock:
+                body = json.dumps(latest_payload, ensure_ascii=False, default=str).encode("utf-8")
+        else:
+            self.send_response(404)
+            self._send_cors_headers()
+            self.end_headers()
+            return
+        self.send_response(200)
+        self._send_cors_headers()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        return
+
+
+def main():
+    enable_dpi_awareness()
+    worker = threading.Thread(target=rtd_worker_loop, daemon=True)
+    worker.start()
+    clip_worker = threading.Thread(target=clipboard_watcher_loop, daemon=True)
+    clip_worker.start()
+    hf_worker = threading.Thread(target=hf_capture_loop, daemon=True)
+    hf_worker.start()
+    httpd = ThreadingHTTPServer(("127.0.0.1", PORT), RtdHttpHandler)
+    print(f"[Diário Vivo] Conector rodando em http://127.0.0.1:{PORT}/rtd")
+    print(f"[Diário Vivo] Pasta monitorada de CSV do Profit: {EXPORT_WATCH_DIR}")
+    print("[Diário Vivo] Turbo 120–200 Hz nativo (LAST + Res. Aberto), UIA e Clipboard ativos!")
+    print("[Diário Vivo] Não precisa abrir Excel. Deixe esta janela minimizada durante o pregão.")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\\n[Diário Vivo] Conector encerrado.")
+        httpd.server_close()
+
+
+if __name__ == "__main__":
+    main()
+`;
+}
+
+function encodeUtf8Base64(text: string): string {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(text, 'utf8').toString('base64');
+  }
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+/**
+ * Generates a 1-click self-contained Windows launcher (`Conector-Diario-Vivo.bat`)
+ * designed for non-technical multi-user setups:
+ *  - No Excel and no copying RTD formulas needed
+ *  - Auto-checks Python 3 (offers winget install if absent)
+ *  - Auto-installs pure-Python comtypes (native COM vtable IRtdServer/IRTDUpdateEvent)
+ *  - Extracts the embedded Python bridge into `%LOCALAPPDATA%\DiarioVivo\`
+ *  - Launches the RTD + Profit Export Watcher bridge immediately
+ */
+export function buildWindowsConnectorBat(port = 8765): string {
+  const pySource = buildWindowsRtdBridgeScript(port);
+  const b64 = encodeUtf8Base64(pySource);
+  // Split base64 into clean 76-char lines for certutil / PowerShell decoding on Windows
+  const b64Lines: string[] = [];
+  for (let i = 0; i < b64.length; i += 76) {
+    b64Lines.push(b64.slice(i, i + 76));
+  }
+
+  return [
+    '@echo off',
+    'setlocal EnableExtensions',
+    'chcp 65001 >nul',
+    'title Conector Diario Vivo - Profit Pro RTD',
+    'echo ============================================================',
+    'echo   CONECTOR DIARIO VIVO - Profit Pro RTD + Auto-Conciliacao',
+    'echo   Nao precisa abrir Excel nem copiar formulas do Profit!',
+    'echo ============================================================',
+    'echo.',
+    '',
+    'set "APP_DIR=%LOCALAPPDATA%\\DiarioVivo"',
+    'if not exist "%APP_DIR%" mkdir "%APP_DIR%"',
+    'set "PY_SCRIPT=%APP_DIR%\\diario_vivo_rtd_bridge.py"',
+    'set "SELF_FILE=%~f0"',
+    '',
+    'echo [1/4] Extraindo conector em %APP_DIR%...',
+    'if exist "%PY_SCRIPT%" del /f /q "%PY_SCRIPT%" >nul 2>&1',
+    'powershell -NoProfile -ExecutionPolicy Bypass -Command "$lines = Get-Content -LiteralPath $env:SELF_FILE; $idx = [Array]::IndexOf($lines, \'::PAYLOAD_BASE64_START\'); if ($idx -ge 0) { $b64 = ($lines[($idx+1)..($lines.Length-1)] -join \'\').Trim(); [IO.File]::WriteAllBytes($env:PY_SCRIPT, [Convert]::FromBase64String($b64)) }"',
+    'if exist "%PY_SCRIPT%" goto :CHECK_PYTHON',
+    'echo.',
+    'echo [ERRO] Nao foi possivel extrair o script do conector.',
+    'echo Dica: clique com o botao direito no arquivo .bat ^> Propriedades ^> Desbloquear.',
+    'pause',
+    'exit /b 1',
+    '',
+    ':CHECK_PYTHON',
+    'echo [2/4] Verificando Python 3...',
+    'set "PY_CMD="',
+    'py -3 -c "import sys; raise SystemExit(0 if sys.version_info[0]>=3 else 1)" >nul 2>&1',
+    'if not errorlevel 1 set "PY_CMD=py -3"',
+    'if defined PY_CMD goto :CHECK_COMTYPES',
+    'python -c "import sys; raise SystemExit(0 if sys.version_info[0]>=3 else 1)" >nul 2>&1',
+    'if not errorlevel 1 set "PY_CMD=python"',
+    'if defined PY_CMD goto :CHECK_COMTYPES',
+    '',
+    'echo [INFO] Python 3 nao encontrado. Tentando instalar automaticamente via winget...',
+    'winget install -e --id Python.Python.3.12 --accept-package-agreements --accept-source-agreements',
+    'echo.',
+    'echo [INFO] Se o Python acabou de instalar, feche esta janela e de 2 cliques neste arquivo novamente.',
+    'echo [INFO] Se o winget nao estiver disponivel, instale Python 3 em https://www.python.org/downloads/ marcando Add Python to PATH.',
+    'pause',
+    'exit /b 0',
+    '',
+    ':CHECK_COMTYPES',
+    'echo [3/4] Verificando modulo Windows COM comtypes...',
+    '%PY_CMD% -c "import comtypes, comtypes.client" >nul 2>&1',
+    'if not errorlevel 1 goto :START_BRIDGE',
+    'echo [INFO] Instalando modulo comtypes pela primeira vez - aguarde...',
+    '%PY_CMD% -m pip install --upgrade comtypes',
+    '%PY_CMD% -c "import comtypes, comtypes.client" >nul 2>&1',
+    'if not errorlevel 1 goto :START_BRIDGE',
+    'echo.',
+    'echo [ERRO] Falha ao instalar comtypes automaticamente.',
+    'echo Tente executar manualmente: %PY_CMD% -m pip install comtypes',
+    'pause',
+    'exit /b 1',
+    '',
+    ':START_BRIDGE',
+    'echo [4/4] Iniciando Conector Diario Vivo em http://127.0.0.1:' + port + '/rtd ...',
+    'echo [DICA] Deixe o Profit Pro aberto com Exportar em Tempo Real / RTD ativado e minimize esta janela.',
+    'echo [DICA] Quem opera Profit One em mesa proprietaria nao tem RTD; use o sensor de tela + Print Ctrl+V.',
+    'echo.',
+    '%PY_CMD% "%PY_SCRIPT%"',
+    'echo.',
+    'echo [INFO] Conector encerrado. Pressione qualquer tecla para fechar.',
+    'pause',
+    'exit /b 0',
+    '::PAYLOAD_BASE64_START',
+    ...b64Lines,
+    '',
+  ].join('\r\n');
+}
+

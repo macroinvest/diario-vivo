@@ -1,0 +1,227 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildWindowsConnectorBat,
+  buildWindowsRtdBridgeScript,
+  deriveFichaFromRtd,
+  getRtdPriceBoundsInWindow,
+  parseRtdBridgePayload,
+  parseRtdNumber,
+  pushRtdTick,
+  selectRtdQuoteForAsset,
+  type RtdTickSample,
+} from './rtdBridge.ts';
+
+describe('rtdBridge', () => {
+  it('parses Brazilian and standard numeric RTD values safely', () => {
+    assert.equal(parseRtdNumber('5.040,50'), 5040.5);
+    assert.equal(parseRtdNumber('-1.250'), -1.25);
+    assert.equal(parseRtdNumber('+0,42%'), 0.42);
+    assert.equal(parseRtdNumber(5038.5), 5038.5);
+    assert.equal(parseRtdNumber('#N/D'), null);
+    assert.equal(parseRtdNumber('--'), null);
+    assert.equal(parseRtdNumber(''), null);
+  });
+
+  it('parses RTD payload and prioritizes Replay WDOFUT_G_0 vs Live WDOFUT_F_0 accurately', () => {
+    const payload = parseRtdBridgePayload({
+      ok: true,
+      source: 'PROFIT_RTD',
+      tsMs: 1700000000000,
+      quotes: {
+        WDOFUT_G_0: {
+          ULT: '5.034,00',
+          OCP: '5.034,00',
+          OVD: '5.034,50',
+          MAX: '5.046,00',
+          MIN: '5.033,50',
+          AJU: '5.038,00',
+          FEC: '5.041,00',
+          AGRSALDO: -420,
+          HOR: '09:01:05',
+        },
+        WDOFUT_F_0: {
+          ULT: '5.810,50',
+          OCP: '5.810,00',
+          OVD: '5.810,50',
+          AGRSALDO: 310,
+        },
+        DI1FUT_F_0: {
+          ULT: '14,25',
+          VAR: '-0,35%',
+        },
+        WINFUT_F_0: {
+          ULT: '129.400',
+          VAR: '+0,60%',
+        },
+      },
+    });
+
+    assert.ok(payload);
+    assert.equal(payload.ok, true);
+
+    const replaySel = selectRtdQuoteForAsset(payload, 'WDO', true);
+    assert.equal(replaySel?.key, 'WDOFUT_G_0');
+    assert.equal(replaySel?.quote.ult, 5034);
+    assert.equal(replaySel?.quote.isReplay, true);
+
+    const liveSel = selectRtdQuoteForAsset(payload, 'WDO', false);
+    assert.equal(liveSel?.key, 'WDOFUT_F_0');
+    assert.equal(liveSel?.quote.ult, 5810.5);
+    assert.equal(liveSel?.quote.isReplay, false);
+  });
+
+  it('auto-fills saldo_agressao, alinhamento_interno, and ponto_interesse from RTD quotes', () => {
+    const payload = parseRtdBridgePayload({
+      ok: true,
+      tsMs: 1700000000000,
+      quotes: {
+        WDOFUT_G_0: {
+          ULT: 5038.5,
+          MAX: 5046.0,
+          MIN: 5034.0,
+          AJU: 5038.0,
+          FEC: 5040.0,
+          AGRSALDO: -680,
+        },
+        DI1FUT_F_0: {
+          ULT: 14.1,
+          VAR: -0.45, // DI1 falling -> aligns DIRETO with WDO VENDA
+        },
+        WINFUT_F_0: {
+          ULT: 129500,
+          VAR: 0.72, // WIN rising -> aligns INVERSO with WDO VENDA
+        },
+      },
+    });
+
+    // VENDA WDO @ 5038.50 (near AJU 5038.00 and FEC 5040.00):
+    // DI1 down (DIRETO), WIN up (INVERSO), AGRSALDO negative -> all 3 internal alignments confirmed!
+    const fichaSell = deriveFichaFromRtd({
+      payload,
+      ativoBase: 'WDO',
+      lado: 'VENDA',
+      entryPrice: 5038.5,
+      preferReplay: true,
+    });
+
+    assert.equal(fichaSell.saldo_agressao, 'Negativo');
+    assert.deepEqual(fichaSell.alinhamento_interno, ['DI1FUT', 'WINFUT', 'Saldo Agressão']);
+    assert.deepEqual(fichaSell.ponto_interesse, ['AJUSTE', 'PTEC']);
+
+    // COMPRA WDO @ 5034.50 (near MIN 5034.00 -> EXTREMIDADE): none of DI1/WIN/AGRSALDO align with COMPRA
+    const fichaBuy = deriveFichaFromRtd({
+      payload,
+      ativoBase: 'WDO',
+      lado: 'COMPRA',
+      entryPrice: 5034.5,
+      preferReplay: true,
+    });
+
+    assert.equal(fichaBuy.saldo_agressao, 'Negativo');
+    assert.equal(fichaBuy.alinhamento_interno, undefined);
+    assert.deepEqual(fichaBuy.ponto_interesse, ['EXTREMIDADE']);
+  });
+
+  it('generates a complete Windows Profit RTD bridge script with comtypes IRtdServer/IRTDUpdateEvent, raw docstring, dynamic asset support, and CORS headers', () => {
+    const script = buildWindowsRtdBridgeScript(8765);
+    assert.match(script, /r"""/); // Raw docstring prevents Python 3.12+ SyntaxWarning on Windows paths
+    assert.match(script, /comtypes\.client\.CreateObject\("RTDTrading\.RTDServer", interface=IRtdServer\)/);
+    assert.match(script, /class IRTDUpdateEvent\(IDispatch\):/);
+    assert.match(script, /class IRtdServer\(IDispatch\):/);
+    assert.match(script, /A43788C1-D91B-11D3-8F39-00C04F3651B8/);
+    assert.match(script, /EC0E6191-DB51-11D3-8F3E-00C04F3651B8/);
+    assert.doesNotMatch(script, /win32com\.server\.util\.wrap/);
+    assert.match(script, /WDOFUT_G_0/);
+    assert.match(script, /WDOFUT_F_0/);
+    assert.match(script, /DI1FUT_F_0/);
+    assert.match(script, /WINFUT_F_0/);
+    assert.match(script, /expand_asset_symbols/);
+    assert.match(script, /qs\.get\("asset"/);
+    assert.match(script, /Access-Control-Allow-Private-Network/);
+    assert.match(script, /127\.0\.0\.1/);
+    assert.match(script, /\/profit-exports/);
+    assert.match(script, /def call_connect_data\(/);
+    assert.match(script, /def call_refresh_data\(/);
+    assert.match(script, /server\.RefreshData\(0\)/);
+    assert.doesNotMatch(script, /server\.RefreshData\(byref\(/);
+    assert.match(script, /Primeira cotação recebida/);
+    assert.match(script, /high2s/);
+    assert.match(script, /low2s/);
+    assert.match(script, /def clipboard_watcher_loop\(/);
+    assert.match(script, /def probe_profit_uia_operations\(/);
+    assert.match(script, /def looks_like_profit_operations_text\(/);
+    assert.match(script, /\/profit-audit/);
+    assert.match(script, /\/profit-uia/);
+    assert.match(script, /def enable_dpi_awareness\(/);
+    assert.match(script, /def enum_windows_monitors\(/);
+    assert.match(script, /def capture_rect_rgba\(/);
+    assert.match(script, /def hf_capture_loop\(/);
+    assert.match(script, /timeBeginPeriod\(1\)/);
+    assert.match(script, /\/hf-monitors/);
+    assert.match(script, /\/hf-config/);
+    assert.match(script, /\/hf-frames/);
+  });
+
+  it('tracks rolling RTD tick windows, merges bridge high2s/low2s/recentTicks, and filters glitch outliers', () => {
+    const t0 = 1_700_000_000_000;
+    let history: RtdTickSample[] = [];
+    history = pushRtdTick(history, 5048.0, t0 - 5000, 4000); // pruned once newer ticks arrive
+    history = pushRtdTick(history, 5052.5, t0 - 800, 4000);
+    history = pushRtdTick(history, 5050.5, t0 - 200, 4000);
+    history = pushRtdTick(history, 5050.5, t0 - 180, 4000); // deduped (<40ms same price)
+
+    assert.equal(history.length, 2);
+
+    const payload = parseRtdBridgePayload({
+      ok: true,
+      source: 'PROFIT_RTD',
+      tsMs: t0,
+      exportWatchDir: 'C:\\Users\\Trader\\Documents\\DiarioVivo\\ProfitExports',
+      quotes: {
+        WDOFUT_G_0: {
+          ULT: '5.049,00',
+          high2s: '5.053,00',
+          low2s: '5.047,50',
+          recentTicks: [
+            { tsMs: t0 - 150, ult: 5047.5 },
+            { tsMs: t0 - 50, ult: 9999.0 }, // outlier beyond maxDelta=60 must be ignored
+          ],
+        },
+      },
+    });
+
+    assert.ok(payload);
+    assert.equal(payload.exportWatchDir, 'C:\\Users\\Trader\\Documents\\DiarioVivo\\ProfitExports');
+    const quote = payload.quotes.WDOFUT_G_0;
+    assert.equal(quote.high2s, 5053);
+    assert.equal(quote.low2s, 5047.5);
+    assert.equal(quote.recentTicks?.length, 2);
+
+    const bounds = getRtdPriceBoundsInWindow({
+      history,
+      sinceMs: t0 - 1500,
+      quote,
+      refPrice: 5049.0,
+      maxDelta: 60,
+    });
+    assert.ok(bounds);
+    assert.equal(bounds.min, 5047.5);
+    assert.equal(bounds.max, 5053);
+  });
+
+  it('builds a self-contained 1-click Windows .bat connector that embeds the comtypes Python RTD bridge without Excel or cmd.exe paren-block bugs', () => {
+    const bat = buildWindowsConnectorBat(8765);
+    assert.match(bat, /@echo off/i);
+    assert.match(bat, /comtypes/i);
+    assert.match(bat, /LOCALAPPDATA/);
+    assert.match(bat, /diario_vivo_rtd_bridge\.py/);
+    assert.match(bat, /FromBase64String/i);
+    // Regression guard for Video_Project_24 ("pela foi inesperado neste momento."):
+    // Ensure the batch header before PAYLOAD_BASE64_START uses goto labels and never opens `if ... (` blocks
+    const header = bat.split('::PAYLOAD_BASE64_START')[0];
+    assert.doesNotMatch(header, /^\s*if\b.*\($/im);
+  });
+});
+
+

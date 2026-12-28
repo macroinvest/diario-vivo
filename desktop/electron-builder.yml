@@ -1,0 +1,33 @@
+appId: br.com.diariovivo.desktop
+productName: Diario Vivo
+copyright: Copyright © Diário Vivo
+directories:
+  output: dist
+files:
+  - main.cjs
+  - preload.cjs
+  - desktop.config.json
+  - package.json
+asar: true
+forceCodeSigning: false
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  # Unsigned build configuration (no digital code-signing certificate required yet)
+  signAndEditExecutable: false
+  verifyUpdateCodeSignature: false
+nsis:
+  oneClick: false
+  perMachine: false
+  allowElevation: true
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Diário Vivo
+  uninstallDisplayName: Diário Vivo
+  artifactName: DiarioVivo-Setup-${version}.${ext}
+publish:
+  - provider: github
+    releaseType: release

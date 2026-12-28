@@ -1,0 +1,80 @@
+name: Build Diário Vivo Desktop (Windows)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      app_version:
+        description: 'Versão do instalador (ex: 1.0.0, 1.0.1 — deixe vazio para usar a do package.json)'
+        required: false
+        default: '1.0.0'
+        type: string
+      publish_release:
+        description: 'Publicar Release no GitHub para ativar Auto-Update?'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Sync desktop version from git tag or manual input
+        env:
+          MANUAL_VER: ${{ inputs.app_version }}
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -match '^v(\d+\.\d+\.\d+.*)$') {
+            $ver = $Matches[1]
+            npm version $ver --no-git-tag-version --allow-same-version
+            Write-Host "Versão sincronizada da tag para v$ver"
+          } elseif ($env:MANUAL_VER -and $env:MANUAL_VER -match '^\d+\.\d+\.\d+.*$') {
+            npm version $env:MANUAL_VER --no-git-tag-version --allow-same-version
+            Write-Host "Versão definida manualmente para v$($env:MANUAL_VER)"
+          }
+
+      - name: Install Electron desktop dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Build Windows Installer (.exe) + Auto-Update manifest (latest.yml)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          REF_TYPE: ${{ github.ref_type }}
+          PUBLISH_INPUT: ${{ inputs.publish_release }}
+        shell: pwsh
+        run: |
+          if ($env:REF_TYPE -eq "tag" -or $env:PUBLISH_INPUT -eq "true") {
+            npm run release:win
+          } else {
+            npm run build:win
+          }
+
+      - name: Upload Windows Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: diario-vivo-windows-installer
+          path: |
+            desktop/dist/*.exe
+            desktop/dist/latest.yml
+            desktop/dist/*.blockmap
+          if-no-files-found: error

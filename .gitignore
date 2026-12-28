@@ -1,0 +1,16 @@
+node_modules/
+build/
+dist/
+coverage/
+.aistudio/
+.playwright-cli/
+public/assets/aistudio/
+.DS_Store
+*.log
+*.mp4
+*.webm
+.env*
+!.env.example
+desktop/node_modules/
+desktop/dist/
+

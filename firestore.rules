@@ -1,0 +1,335 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Shared Primitives ----
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isStrLen(val, maxLen) {
+      return val == null || (val is string && val.size() <= maxLen);
+    }
+
+    function isNum(val) {
+      return val == null || (val is int || val is float);
+    }
+
+    function isBoolVal(val) {
+      return val == null || (val is bool);
+    }
+
+    function isMapMax(val, maxKeys) {
+      return val == null || (val is map && val.size() <= maxKeys);
+    }
+
+    function isListMax(val, maxLen) {
+      return val == null || (val is list && val.size() <= maxLen);
+    }
+
+    function isStrListMax(val, maxLen) {
+      return val == null || (val is list && val.size() <= maxLen && (val.size() == 0 || val[0] is string));
+    }
+
+    function workspaceExists(userId, wsId) {
+      return isValidId(wsId) && existsAfter(/databases/$(database)/documents/users/$(userId)/workspaces/$(wsId));
+    }
+
+    // ---- Validation Blueprints (static field checks) ----
+    function isValidUserProfile(data, userId) {
+      return data.ownerId is string &&
+        data.ownerId == request.auth.uid &&
+        data.ownerId == userId &&
+        data.displayName is string && data.displayName.size() <= 120 &&
+        (!('email' in data) || isStrLen(data.email, 200)) &&
+        (!('activeWorkspaceId' in data) || isStrLen(data.activeWorkspaceId, 128)) &&
+        data.theme is string && data.theme in ['dark', 'light'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspace(data, userId, workspaceId) {
+      return data.ownerId is string &&
+        data.ownerId == request.auth.uid &&
+        data.ownerId == userId &&
+        data.id is string &&
+        data.id == workspaceId &&
+        isValidId(data.id) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.market is string && data.market.size() >= 1 && data.market.size() <= 32 &&
+        (!('platform' in data) || isStrLen(data.platform, 80)) &&
+        data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 12 &&
+        data.currency_symbol is string && data.currency_symbol.size() >= 1 && data.currency_symbol.size() <= 8 &&
+        (!('timezone' in data) || isStrLen(data.timezone, 64)) &&
+        data.modo_custo is string && data.modo_custo in ['auto', 'workspace', 'profit'] &&
+        data.default_mode is string && data.default_mode in ['TREINO', 'GESTAO', 'REGISTRO'] &&
+        (!('sensor_mode' in data) || isStrLen(data.sensor_mode, 32)) &&
+        (!('sensor_slots' in data) || isListMax(data.sensor_slots, 4)) &&
+        (!('risk_per_r' in data) || isNum(data.risk_per_r)) &&
+        (!('capital_ref' in data) || isNum(data.capital_ref)) &&
+        (!('max_loss_day' in data) || isNum(data.max_loss_day)) &&
+        (!('goal_day' in data) || isNum(data.goal_day)) &&
+        (!('max_ops_day' in data) || isNum(data.max_ops_day)) &&
+        (!('stop_on_goal' in data) || isBoolVal(data.stop_on_goal)) &&
+        (!('min_sample' in data) || isNum(data.min_sample)) &&
+        (!('confluencia_min_pct' in data) || isNum(data.confluencia_min_pct)) &&
+        (!('exigir_stop' in data) || isBoolVal(data.exigir_stop)) &&
+        (!('nao_contra_vies' in data) || isBoolVal(data.nao_contra_vies)) &&
+        (!('exigir_protocolo_verbal' in data) || isBoolVal(data.exigir_protocolo_verbal)) &&
+        (!('profit_taxa_sim_ct' in data) || isNum(data.profit_taxa_sim_ct)) &&
+        (!('janelas_proibidas' in data) || isStrListMax(data.janelas_proibidas, 24)) &&
+        (!('ativos' in data) || isListMax(data.ativos, 40)) &&
+        (!('fatores' in data) || isStrListMax(data.fatores, 60)) &&
+        (!('symbol_rules' in data) || isListMax(data.symbol_rules, 40)) &&
+        (!('ocos' in data) || isListMax(data.ocos, 30)) &&
+        (!('import_templates' in data) || isListMax(data.import_templates, 20)) &&
+        (!('matriz_op_fator' in data) || isMapMax(data.matriz_op_fator, 60)) &&
+        (!('matriz_ativo_fator' in data) || isMapMax(data.matriz_ativo_fator, 40)) &&
+        (!('operacionais' in data) || isMapMax(data.operacionais, 40)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidOperation(data, userId, operationId) {
+      return data.ownerId is string &&
+        data.ownerId == request.auth.uid &&
+        data.ownerId == userId &&
+        data.id is string &&
+        data.id == operationId &&
+        isValidId(data.id) &&
+        data.workspaceId is string &&
+        isValidId(data.workspaceId) &&
+        data.kind is string && data.kind in ['EXECUTADA', 'IMPULSO', 'CORREU_ATRAS', 'NA_PEDRA', 'DESISTENCIA'] &&
+        data.mode is string && data.mode in ['TREINO', 'GESTAO', 'REGISTRO'] &&
+        (!('operacional' in data) || isStrLen(data.operacional, 64)) &&
+        data.started_at is string && data.started_at.size() >= 1 && data.started_at.size() <= 40 &&
+        (!('ended_at' in data) || isStrLen(data.ended_at, 40)) &&
+        (!('side_visual' in data) || isStrLen(data.side_visual, 24)) &&
+        (!('protocolo_verbal' in data) || isBoolVal(data.protocolo_verbal)) &&
+        (!('lado_bateu' in data) || isBoolVal(data.lado_bateu)) &&
+        (!('origem' in data) || isStrLen(data.origem, 32)) &&
+        (!('nota' in data) || isStrLen(data.nota, 4000)) &&
+        (!('library_tag' in data) || isStrLen(data.library_tag, 32)) &&
+        (!('video_url' in data) || data.video_url == null || (data.video_url is string && data.video_url.size() <= 1000 && (data.video_url.size() == 0 || data.video_url.matches('^https?://.*')))) &&
+        (!('video_label' in data) || isStrLen(data.video_label, 160)) &&
+        (!('corretora' in data) || isMapMax(data.corretora, 25)) &&
+        (!('ficha' in data) || isMapMax(data.ficha, 35)) &&
+        (!('analysis' in data) || isMapMax(data.analysis, 25)) &&
+        (!('live_transcript' in data) || isListMax(data.live_transcript, 120)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidExecution(data, userId, executionId) {
+      return data.ownerId is string &&
+        data.ownerId == request.auth.uid &&
+        data.ownerId == userId &&
+        data.exec_id is string &&
+        data.exec_id == executionId &&
+        isValidId(data.exec_id) &&
+        data.workspaceId is string &&
+        isValidId(data.workspaceId) &&
+        data.ativo is string && data.ativo.size() >= 1 && data.ativo.size() <= 32 &&
+        (!('ativo_base' in data) || isStrLen(data.ativo_base, 16)) &&
+        (!('lado' in data) || isStrLen(data.lado, 16)) &&
+        (!('qtd' in data) || isNum(data.qtd)) &&
+        (!('opened_at' in data) || isStrLen(data.opened_at, 40)) &&
+        (!('closed_at' in data) || isStrLen(data.closed_at, 40)) &&
+        (!('preco_entrada' in data) || isNum(data.preco_entrada)) &&
+        (!('preco_saida' in data) || isNum(data.preco_saida)) &&
+        (!('res_pontos' in data) || isNum(data.res_pontos)) &&
+        (!('mep' in data) || isNum(data.mep)) &&
+        (!('men' in data) || isNum(data.men)) &&
+        (!('res_bruto' in data) || isNum(data.res_bruto)) &&
+        (!('custos' in data) || isNum(data.custos)) &&
+        (!('res_liquido' in data) || isNum(data.res_liquido)) &&
+        data.origem is string && data.origem.size() >= 1 && data.origem.size() <= 32 &&
+        (!('matched_op_id' in data) || isStrLen(data.matched_op_id, 128)) &&
+        (!('match_diff_seg' in data) || isNum(data.match_diff_seg)) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidCheckin(data, userId, checkinId) {
+      return data.ownerId is string &&
+        data.ownerId == request.auth.uid &&
+        data.ownerId == userId &&
+        data.id is string &&
+        data.id == checkinId &&
+        isValidId(data.id) &&
+        data.workspaceId is string &&
+        isValidId(data.workspaceId) &&
+        data.date is string && data.date.size() >= 8 && data.date.size() <= 20 &&
+        data.emocional is string && data.emocional in ['BOM', 'NEUTRO', 'RUIM'] &&
+        (!('dormiuBem' in data) || isBoolVal(data.dormiuBem)) &&
+        (!('problemaRecente' in data) || isBoolVal(data.problemaRecente)) &&
+        (!('nota' in data) || isStrLen(data.nota, 1000)) &&
+        data.createdAt is timestamp;
+    }
+
+    // ---- Users (Private Profile / PII Isolated) ----
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isVerifiedOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().keys().hasAll(['ownerId', 'displayName', 'theme', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['ownerId', 'displayName', 'email', 'activeWorkspaceId', 'theme', 'createdAt', 'updatedAt']) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'activeWorkspaceId', 'theme', 'updatedAt']);
+      allow delete: if false;
+
+      // ---- Workspaces ----
+      match /workspaces/{workspaceId} {
+        allow get: if isValidId(workspaceId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(workspaceId) &&
+          isValidWorkspace(incoming(), userId, workspaceId) &&
+          incoming().keys().hasAll(['ownerId', 'id', 'name', 'market', 'currency', 'currency_symbol', 'modo_custo', 'default_mode', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly([
+            'ownerId', 'id', 'name', 'market', 'platform', 'currency', 'currency_symbol',
+            'timezone', 'modo_custo', 'default_mode', 'sensor_mode', 'sensor_slots', 'risk_per_r', 'capital_ref',
+            'max_loss_day', 'goal_day', 'max_ops_day', 'stop_on_goal', 'min_sample',
+            'confluencia_min_pct', 'exigir_stop', 'nao_contra_vies', 'exigir_protocolo_verbal',
+            'profit_taxa_sim_ct', 'janelas_proibidas', 'ativos', 'fatores', 'symbol_rules',
+            'ocos', 'import_templates', 'matriz_op_fator', 'matriz_ativo_fator', 'operacionais',
+            'createdAt', 'updatedAt'
+          ]) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(workspaceId) &&
+          isValidWorkspace(incoming(), userId, workspaceId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().id == existing().id &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'market', 'platform', 'currency', 'currency_symbol', 'timezone',
+            'modo_custo', 'default_mode', 'sensor_mode', 'sensor_slots', 'risk_per_r', 'capital_ref',
+            'max_loss_day', 'goal_day', 'max_ops_day', 'stop_on_goal', 'min_sample',
+            'confluencia_min_pct', 'exigir_stop', 'nao_contra_vies', 'exigir_protocolo_verbal',
+            'profit_taxa_sim_ct', 'janelas_proibidas', 'ativos', 'fatores', 'symbol_rules',
+            'ocos', 'import_templates', 'matriz_op_fator', 'matriz_ativo_fator', 'operacionais',
+            'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(userId) && isValidId(workspaceId);
+      }
+
+      // ---- Operations ----
+      match /operations/{operationId} {
+        allow get: if isValidId(operationId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(operationId) &&
+          isValidOperation(incoming(), userId, operationId) &&
+          incoming().keys().hasAll(['ownerId', 'id', 'workspaceId', 'kind', 'mode', 'started_at', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly([
+            'ownerId', 'id', 'workspaceId', 'kind', 'mode', 'operacional', 'started_at',
+            'ended_at', 'side_visual', 'protocolo_verbal', 'lado_bateu', 'origem', 'nota',
+            'library_tag', 'video_url', 'video_label', 'corretora', 'ficha', 'analysis',
+            'live_transcript', 'createdAt', 'updatedAt'
+          ]) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          workspaceExists(userId, incoming().workspaceId);
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(operationId) &&
+          isValidOperation(incoming(), userId, operationId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().id == existing().id &&
+          incoming().workspaceId == existing().workspaceId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'kind', 'mode', 'operacional', 'started_at', 'ended_at', 'side_visual',
+            'protocolo_verbal', 'lado_bateu', 'origem', 'nota', 'library_tag',
+            'video_url', 'video_label', 'corretora', 'ficha', 'analysis',
+            'live_transcript', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(userId) && isValidId(operationId);
+      }
+
+      // ---- Executions (Broker imports) ----
+      match /executions/{executionId} {
+        allow get: if isValidId(executionId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(executionId) &&
+          isValidExecution(incoming(), userId, executionId) &&
+          incoming().keys().hasAll(['ownerId', 'exec_id', 'workspaceId', 'ativo', 'origem', 'createdAt']) &&
+          incoming().keys().hasOnly([
+            'ownerId', 'exec_id', 'workspaceId', 'ativo', 'ativo_base', 'lado', 'qtd',
+            'opened_at', 'closed_at', 'preco_entrada', 'preco_saida', 'res_pontos',
+            'mep', 'men', 'res_bruto', 'custos', 'res_liquido', 'origem',
+            'matched_op_id', 'match_diff_seg', 'createdAt'
+          ]) &&
+          incoming().createdAt == request.time &&
+          workspaceExists(userId, incoming().workspaceId);
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(executionId) &&
+          isValidExecution(incoming(), userId, executionId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().exec_id == existing().exec_id &&
+          incoming().workspaceId == existing().workspaceId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'matched_op_id', 'match_diff_seg', 'res_bruto', 'custos', 'res_liquido', 'mep', 'men'
+          ]);
+        allow delete: if isVerifiedOwner(userId) && isValidId(executionId);
+      }
+
+      // ---- Check-ins ----
+      match /checkins/{checkinId} {
+        allow get: if isValidId(checkinId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(checkinId) &&
+          isValidCheckin(incoming(), userId, checkinId) &&
+          incoming().keys().hasAll(['ownerId', 'id', 'workspaceId', 'date', 'emocional', 'createdAt']) &&
+          incoming().keys().hasOnly(['ownerId', 'id', 'workspaceId', 'date', 'emocional', 'dormiuBem', 'problemaRecente', 'nota', 'createdAt']) &&
+          incoming().createdAt == request.time &&
+          workspaceExists(userId, incoming().workspaceId);
+        allow update: if false;
+        allow delete: if isVerifiedOwner(userId) && isValidId(checkinId);
+      }
+    }
+  }
+}

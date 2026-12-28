@@ -1,0 +1,6 @@
+{
+  "name": "Diário Vivo",
+  "description": "Cockpit e diário de trading na nuvem com workspaces multi-mercado, estatísticas avançadas, ficha técnica, auditoria de operacionais e leitura inteligente de prints do Profit.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

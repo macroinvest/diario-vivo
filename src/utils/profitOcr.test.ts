@@ -1,0 +1,196 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  detectPillSide,
+  detectRedText,
+  isBoletaRowOccludedBuffer,
+  normPosRaw,
+  parseBidAskText,
+  parseMoneyOcr,
+  parsePriceOcr,
+  parsePriceToken,
+  parseQtdText,
+  isPlausiblePrice,
+  shiftBoletaRois,
+  shouldRejectUnconfirmedOcrOpen,
+  type RgbaBuffer,
+} from './profitOcr.ts';
+import type { SensorRoiRect } from '../types/diario.ts';
+
+function makeSolidBuffer(width: number, height: number, r: number, g: number, b: number): RgbaBuffer {
+  const data = new Uint8ClampedArray(width * height * 4);
+  for (let i = 0; i < data.length; i += 4) {
+    data[i] = r;
+    data[i + 1] = g;
+    data[i + 2] = b;
+    data[i + 3] = 255;
+  }
+  return { data, width, height };
+}
+
+describe('profitOcr', () => {
+  it('normalizes rounded Profit Pro pill border noise around Qtd', () => {
+    assert.equal(normPosRaw('C1C'), '1C');
+    assert.equal(normPosRaw('C2V'), '2V');
+    assert.equal(normPosRaw('1C|'), '1C');
+    assert.equal(normPosRaw('1VI'), '1V');
+    assert.equal(normPosRaw('1CC'), '1C');
+    assert.equal(normPosRaw('IC'), '1C');
+    assert.equal(normPosRaw('IV'), '1V');
+    assert.equal(normPosRaw(' 3 v '), '3V');
+  });
+
+  it('parses Qtd states and restricts color-digit fallback strictly', () => {
+    assert.deepEqual(parseQtdText('C2C'), { state: 'COMPRA', qty: 2, normalized: '2C' });
+    assert.deepEqual(parseQtdText('5V|'), { state: 'VENDA', qty: 5, normalized: '5V' });
+    assert.deepEqual(parseQtdText('0C'), { state: 'ZERADO', qty: 0, normalized: '0C' });
+    assert.deepEqual(parseQtdText('-', { meanLuma: 40, p75: 35 }), { state: 'ZERADO', qty: 0, normalized: '-' });
+
+    // Color+digit fallback allowed ONLY when opening
+    const blocked = parseQtdText('2', { pillSide: 'COMPRA', allowColorDigit: false, diffRatio: 0.2, hasBaseline: true });
+    assert.equal(blocked.state, 'UNKNOWN');
+    const allowed = parseQtdText('2', { pillSide: 'COMPRA', allowColorDigit: true, diffRatio: 0.2, hasBaseline: true });
+    assert.deepEqual(allowed, { state: 'COMPRA', qty: 2, normalized: '2C*' });
+  });
+
+  it('detects pill color side and red negative P&L text', () => {
+    const green = makeSolidBuffer(10, 4, 25, 165, 65);
+    const red = makeSolidBuffer(10, 4, 200, 45, 50);
+    assert.equal(detectPillSide(green), 'COMPRA');
+    assert.equal(detectPillSide(red), 'VENDA');
+    assert.equal(detectRedText(red), true);
+    assert.equal(detectRedText(green), false);
+  });
+
+  it('detects boleta occlusion from left OR right white-window overlap while ignoring colored pills', () => {
+    const base = makeSolidBuffer(160, 24, 24, 28, 34);
+    const tradeOpen = makeSolidBuffer(160, 24, 24, 28, 34);
+    // Simulate colored pill changing ONLY on the right side (x >= 100)
+    for (let y = 0; y < 24; y++) {
+      for (let x = 100; x < 160; x++) {
+        const idx = (y * 160 + x) * 4;
+        tradeOpen.data[idx] = 20;
+        tradeOpen.data[idx + 1] = 170;
+        tradeOpen.data[idx + 2] = 70;
+      }
+    }
+    const openCheck = isBoletaRowOccludedBuffer(tradeOpen, base);
+    assert.equal(openCheck.occluded, false);
+    assert.ok(openCheck.leftDiff < 0.05);
+
+    // Simulate another window covering left 44%
+    const covered = makeSolidBuffer(160, 24, 220, 220, 220);
+    const covCheck = isBoletaRowOccludedBuffer(covered, base);
+    assert.equal(covCheck.occluded, true);
+    assert.ok(covCheck.leftDiff >= 0.38);
+
+    // Simulate a white Chrome window sliding ONLY over the right 25% of Qtd ROI (left "Qtd" stays untouched)
+    const rightChrome = makeSolidBuffer(160, 24, 24, 28, 34);
+    for (let y = 0; y < 24; y++) {
+      for (let x = 128; x < 160; x++) {
+        const idx = (y * 160 + x) * 4;
+        rightChrome.data[idx] = 248;
+        rightChrome.data[idx + 1] = 250;
+        rightChrome.data[idx + 2] = 252;
+      }
+    }
+    const rightCov = isBoletaRowOccludedBuffer(rightChrome, base);
+    assert.equal(rightCov.occluded, true);
+    assert.equal(rightCov.leftDiff, 0);
+  });
+
+  it('rejects unconfirmed flat->open reads when Médio is R$0/null and Res. Aberto is R$0/null', () => {
+    // Phantom open while flat (Médio=R$0,00 -> null, Res. Aberto=R$0,00 -> 0)
+    assert.equal(
+      shouldRejectUnconfirmedOcrOpen({
+        hasMedioRoi: true,
+        hasResAbertoRoi: true,
+        precoMedio: null,
+        resAberto: 0,
+      }),
+      true
+    );
+    // Phantom open when Chrome covers boleta (both null)
+    assert.equal(
+      shouldRejectUnconfirmedOcrOpen({
+        hasMedioRoi: true,
+        hasResAbertoRoi: true,
+        precoMedio: null,
+        resAberto: null,
+      }),
+      true
+    );
+    // Real open with valid Médio (even if RA=0 on zero-fee broker) -> allowed immediately
+    assert.equal(
+      shouldRejectUnconfirmedOcrOpen({
+        hasMedioRoi: true,
+        hasResAbertoRoi: true,
+        precoMedio: 5042.25,
+        resAberto: 0,
+      }),
+      false
+    );
+    // Real open with 1-frame Médio glitch but non-zero Res. Aberto (-R$19,55) -> allowed immediately
+    assert.equal(
+      shouldRejectUnconfirmedOcrOpen({
+        hasMedioRoi: true,
+        hasResAbertoRoi: true,
+        precoMedio: null,
+        resAberto: -19.55,
+      }),
+      false
+    );
+    // Minimal setup with only Qtd ROI calibrated -> never blocked
+    assert.equal(
+      shouldRejectUnconfirmedOcrOpen({
+        hasMedioRoi: false,
+        hasResAbertoRoi: false,
+        precoMedio: null,
+        resAberto: null,
+      }),
+      false
+    );
+  });
+
+  it('parses PT-BR monetary values and uses red-text fallback when minus is lost', () => {
+    assert.equal(parseMoneyOcr('R$ 87,73'), 87.73);
+    assert.equal(parseMoneyOcr('R$ -103,64'), -103.64);
+    assert.equal(parseMoneyOcr('R$ 1.245,50'), 1245.5);
+    assert.equal(parseMoneyOcr('R$ 42,50', true), -42.5);
+    assert.equal(parseMoneyOcr('R$ (18,00)'), -18);
+    assert.equal(parseMoneyOcr('US$ -12.75'), -12.75);
+    assert.equal(parseMoneyOcr('---'), null);
+  });
+
+  it('parses futures prices, guards plausibility, and splits Bid/Ask ranges', () => {
+    assert.equal(parsePriceToken('5.668,25'), 5668.25);
+    assert.equal(parsePriceToken('168.345'), 168345);
+    assert.equal(parsePriceOcr('R$ $.668,00'), 5668);
+    assert.equal(isPlausiblePrice(5.75, 'WDO'), false);
+    assert.equal(isPlausiblePrice(68.33, 'WDO'), false);
+    assert.equal(isPlausiblePrice(5668.5, 'WDO'), true);
+    assert.equal(isPlausiblePrice(168345, 'WIN'), true);
+
+    assert.deepEqual(parseBidAskText('Bid: 5.747,50  Ask: 5.748,00', 'WDO'), {
+      bid: 5747.5,
+      ask: 5748,
+    });
+  });
+
+  it('auto-shifts sibling boleta ROIs by (dx, dy) while keeping context/privacy ROIs pinned', () => {
+    const rois: SensorRoiRect[] = [
+      { id: 'q', label: 'Qtd', kind: 'qtd', x: 0.2, y: 0.4, w: 0.1, h: 0.02 },
+      { id: 'm', label: 'Médio', kind: 'medio', x: 0.2, y: 0.46, w: 0.1, h: 0.02 },
+      { id: 'ra', label: 'Res. Aberto', kind: 'res_aberto', x: 0.2, y: 0.42, w: 0.1, h: 0.02 },
+      { id: 'p', label: 'Privacidade', kind: 'privacidade', x: 0.5, y: 0.1, w: 0.1, h: 0.05 },
+    ];
+    const shifted = shiftBoletaRois(rois, 0.05, -0.1, 'q');
+    assert.equal(shifted[0].x, 0.2); // excluded anchor
+    assert.equal(shifted[1].x, 0.25);
+    assert.equal(shifted[1].y, 0.36);
+    assert.equal(shifted[2].x, 0.25);
+    assert.equal(shifted[2].y, 0.32);
+    assert.equal(shifted[3].x, 0.5); // privacy unchanged
+    assert.equal(shifted[3].y, 0.1);
+  });
+});

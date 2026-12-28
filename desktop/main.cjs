@@ -1,0 +1,646 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { Readable } = require('node:stream');
+const {
+  app,
+  BrowserWindow,
+  desktopCapturer,
+  ipcMain,
+  Menu,
+  protocol,
+  screen,
+  session,
+  shell,
+} = require('electron');
+
+let autoUpdater = null;
+try {
+  ({ autoUpdater } = require('electron-updater'));
+} catch {
+  autoUpdater = null;
+}
+
+const UPDATE_CHANNEL = 'desktop:update-status';
+const REPLAY_SCHEME = 'diario-replay';
+const VIDEO_EXT_RE = /\.(webm|mp4|mkv|mov)$/i;
+const SAFE_WS_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+
+// Must be registered before app.whenReady()
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: REPLAY_SCHEME,
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      stream: true,
+      corsEnabled: true,
+    },
+  },
+]);
+
+function loadDesktopConfig() {
+  const defaults = {
+    appUrl: 'https://ais-pre-hrtgqiatwd4nhfsky7klle-826293217569.us-east1.run.app',
+    allowedOrigins: [
+      'https://ais-pre-hrtgqiatwd4nhfsky7klle-826293217569.us-east1.run.app',
+      'https://ais-dev-hrtgqiatwd4nhfsky7klle-826293217569.us-east1.run.app',
+      'http://localhost:3000',
+      'http://127.0.0.1:3000',
+    ],
+    releasesUrl: '',
+  };
+  try {
+    const cfgPath = path.join(__dirname, 'desktop.config.json');
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      const appUrl = process.env.DIARIO_VIVO_APP_URL || parsed.appUrl || defaults.appUrl;
+      const origins = new Set(Array.isArray(parsed.allowedOrigins) ? parsed.allowedOrigins : defaults.allowedOrigins);
+      try {
+        origins.add(new URL(appUrl).origin);
+      } catch {
+        // Ignore invalid override URL
+      }
+      return {
+        appUrl,
+        allowedOrigins: Array.from(origins),
+        releasesUrl: typeof parsed.releasesUrl === 'string' ? parsed.releasesUrl : '',
+      };
+    }
+  } catch {
+    // Use defaults
+  }
+  return defaults;
+}
+
+const CONFIG = loadDesktopConfig();
+process.env.DIARIO_VIVO_APP_VERSION = app.getVersion();
+
+let mainWindow = null;
+let updateState = {
+  phase: 'idle',
+  currentVersion: app.getVersion(),
+};
+
+function sanitizeWorkspaceId(wsId) {
+  const raw = String(wsId || 'default').trim();
+  if (SAFE_WS_RE.test(raw)) return raw;
+  return raw.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 128) || 'default';
+}
+
+function sanitizeFileName(fileName) {
+  const base = path
+    .basename(String(fileName || 'replay.webm'))
+    .replace(/[<>:"/\\|?*\x00-\x1f]+/g, '_')
+    .replace(/\.{2,}/g, '.')
+    .trim();
+  return (base || 'replay.webm').slice(0, 180);
+}
+
+function getReplaysRootDir() {
+  const root = path.join(app.getPath('documents'), 'DiarioVivo', 'Replays');
+  fs.mkdirSync(root, { recursive: true });
+  return root;
+}
+
+function getWorkspaceReplaysDir(workspaceId) {
+  const root = getReplaysRootDir();
+  const safeWs = sanitizeWorkspaceId(workspaceId);
+  const dir = path.join(root, safeWs);
+  const resolved = path.resolve(dir);
+  if (!resolved.startsWith(path.resolve(root) + path.sep)) {
+    throw new Error('Diretório de workspace inválido.');
+  }
+  fs.mkdirSync(resolved, { recursive: true });
+  return resolved;
+}
+
+function isTrustedSenderUrl(urlStr) {
+  if (!urlStr) return false;
+  try {
+    const u = new URL(urlStr);
+    return CONFIG.allowedOrigins.includes(u.origin);
+  } catch {
+    return false;
+  }
+}
+
+function assertTrustedIpc(event) {
+  const senderUrl = event?.senderFrame?.url || event?.sender?.getURL?.() || '';
+  if (!isTrustedSenderUrl(senderUrl)) {
+    throw new Error('Origem não autorizada para IPC do Diário Vivo Desktop.');
+  }
+}
+
+function isAllowedAuthPopupUrl(urlStr) {
+  try {
+    const u = new URL(urlStr);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+    const h = u.hostname.toLowerCase();
+    return (
+      CONFIG.allowedOrigins.includes(u.origin) ||
+      h === 'accounts.google.com' ||
+      h === 'apis.google.com' ||
+      h.endsWith('.firebaseapp.com') ||
+      h.endsWith('.web.app') ||
+      h === 'appleid.apple.com'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function broadcastUpdateState(patch) {
+  updateState = {
+    ...updateState,
+    ...patch,
+    currentVersion: app.getVersion(),
+  };
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(UPDATE_CHANNEL, updateState);
+  }
+}
+
+function buildOfflineHtml(targetUrl, errText) {
+  const safeUrl = String(targetUrl || '').replace(/[<>"']/g, '');
+  const safeErr = String(errText || 'Sem conexão com a internet').replace(/[<>"']/g, '');
+  return `data:text/html;charset=utf-8,${encodeURIComponent(`<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <title>Diário Vivo — Sem Conexão</title>
+  <style>
+    body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0B0F14;color:#e2e8f0;font-family:system-ui,-apple-system,Segoe UI,sans-serif}
+    .card{max-width:420px;padding:28px;border-radius:14px;border:1px solid #1e293b;background:#11161E;text-align:center}
+    h1{font-size:18px;margin:0 0 10px}
+    p{font-size:13px;color:#94a3b8;line-height:1.5;margin:0 0 18px}
+    .err{font-size:11px;font-family:monospace;color:#f59e0b;margin-bottom:18px;word-break:break-word}
+    button{background:#10b981;color:#022c22;border:0;border-radius:8px;padding:10px 18px;font-weight:700;font-size:13px;cursor:pointer}
+    button:hover{opacity:.92}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Não foi possível conectar ao Diário Vivo</h1>
+    <p>Verifique sua conexão com a internet para validar sua conta e sincronizar seus workspaces na nuvem.</p>
+    <div class="err">${safeErr}</div>
+    <button onclick="location.href='${safeUrl}'">Tentar reconectar</button>
+  </div>
+</body>
+</html>`)}`;
+}
+
+function setupReplayProtocol() {
+  protocol.handle(REPLAY_SCHEME, async (request) => {
+    try {
+      const url = new URL(request.url);
+      // diario-replay://local/<workspaceId>/<fileName>
+      const parts = url.pathname.split('/').filter(Boolean).map((p) => decodeURIComponent(p));
+      if (parts.length < 2) {
+        return new Response('Arquivo não especificado', { status: 400 });
+      }
+      const wsDir = getWorkspaceReplaysDir(parts[0]);
+      const safeName = sanitizeFileName(parts[1]);
+      const fullPath = path.resolve(wsDir, safeName);
+      if (!fullPath.startsWith(wsDir + path.sep) || !fs.existsSync(fullPath)) {
+        return new Response('Replay não encontrado', { status: 404 });
+      }
+
+      const stat = fs.statSync(fullPath);
+      const totalSize = stat.size;
+      const ext = path.extname(fullPath).toLowerCase();
+      const contentType = ext === '.mp4' ? 'video/mp4' : ext === '.mov' ? 'video/quicktime' : 'video/webm';
+
+      const rangeHeader = request.headers.get('range');
+      if (rangeHeader) {
+        const m = /bytes=(\d*)-(\d*)/.exec(rangeHeader);
+        if (m) {
+          const start = m[1] ? Number(m[1]) : 0;
+          const end = m[2] ? Math.min(totalSize - 1, Number(m[2])) : totalSize - 1;
+          if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= totalSize) {
+            return new Response(null, {
+              status: 416,
+              headers: { 'Content-Range': `bytes */${totalSize}` },
+            });
+          }
+          const chunkSize = end - start + 1;
+          const nodeStream = fs.createReadStream(fullPath, { start, end });
+          return new Response(Readable.toWeb(nodeStream), {
+            status: 206,
+            headers: {
+              'Content-Type': contentType,
+              'Content-Length': String(chunkSize),
+              'Content-Range': `bytes ${start}-${end}/${totalSize}`,
+              'Accept-Ranges': 'bytes',
+              'Cache-Control': 'no-store',
+            },
+          });
+        }
+      }
+
+      const nodeStream = fs.createReadStream(fullPath);
+      return new Response(Readable.toWeb(nodeStream), {
+        status: 200,
+        headers: {
+          'Content-Type': contentType,
+          'Content-Length': String(totalSize),
+          'Accept-Ranges': 'bytes',
+          'Cache-Control': 'no-store',
+        },
+      });
+    } catch {
+      return new Response('Erro interno ao abrir replay', { status: 500 });
+    }
+  });
+}
+
+function setupAutoUpdater() {
+  if (!autoUpdater || !app.isPackaged) {
+    return;
+  }
+  // Critical for unsigned Windows builds (no digital code-signing certificate yet)
+  autoUpdater.autoDownload = true;
+  autoUpdater.autoInstallOnAppQuit = true;
+  autoUpdater.verifyUpdateCodeSignature = false;
+
+  autoUpdater.on('checking-for-update', () => {
+    broadcastUpdateState({ phase: 'checking', checkedAtMs: Date.now(), error: undefined });
+  });
+
+  autoUpdater.on('update-available', (info) => {
+    broadcastUpdateState({
+      phase: 'available',
+      latestVersion: info?.version || '',
+      releaseNotes: typeof info?.releaseNotes === 'string' ? info.releaseNotes : undefined,
+      checkedAtMs: Date.now(),
+      error: undefined,
+    });
+  });
+
+  autoUpdater.on('update-not-available', () => {
+    broadcastUpdateState({ phase: 'not-available', checkedAtMs: Date.now(), error: undefined });
+  });
+
+  autoUpdater.on('download-progress', (progress) => {
+    broadcastUpdateState({
+      phase: 'downloading',
+      percent: Math.round(Number(progress?.percent || 0)),
+    });
+  });
+
+  autoUpdater.on('update-downloaded', (info) => {
+    broadcastUpdateState({
+      phase: 'downloaded',
+      latestVersion: info?.version || updateState.latestVersion,
+      percent: 100,
+    });
+  });
+
+  autoUpdater.on('error', (err) => {
+    broadcastUpdateState({
+      phase: 'error',
+      error: err instanceof Error ? err.message : String(err || 'Erro ao verificar atualização'),
+      checkedAtMs: Date.now(),
+    });
+  });
+
+  // Check shortly after launch and every 4 hours while running
+  setTimeout(() => {
+    autoUpdater.checkForUpdates().catch(() => undefined);
+  }, 8000);
+
+  setInterval(() => {
+    autoUpdater.checkForUpdates().catch(() => undefined);
+  }, 4 * 60 * 60 * 1000);
+}
+
+function registerIpcHandlers() {
+  ipcMain.handle('desktop:get-info', (event) => {
+    assertTrustedIpc(event);
+    return {
+      isDesktop: true,
+      platform: process.platform,
+      appVersion: app.getVersion(),
+      replaysRootDir: getReplaysRootDir(),
+      autoUpdateConfigured: Boolean(autoUpdater && app.isPackaged),
+      releasesUrl: CONFIG.releasesUrl || '',
+    };
+  });
+
+  ipcMain.handle('desktop:list-displays', async (event) => {
+    assertTrustedIpc(event);
+    const displays = screen.getAllDisplays();
+    const primaryId = String(screen.getPrimaryDisplay().id);
+    const sources = await desktopCapturer.getSources({
+      types: ['screen'],
+      thumbnailSize: { width: 320, height: 180 },
+    });
+
+    return sources.map((src, idx) => {
+      const matched =
+        displays.find((d) => String(d.id) === String(src.display_id || '')) ||
+        displays[idx] ||
+        displays[0];
+      const dId = String(src.display_id || matched?.id || src.id);
+      const bounds = matched?.bounds || { x: 0, y: 0, width: 1920, height: 1080 };
+      const scaleFactor = Number(matched?.scaleFactor || 1);
+      const physWidth = Math.round(bounds.width * scaleFactor);
+      const physHeight = Math.round(bounds.height * scaleFactor);
+      const label =
+        matched && String(matched.id) === primaryId
+          ? `Monitor ${idx + 1} (Principal)`
+          : src.name && !/^entire screen$/i.test(src.name)
+            ? src.name
+            : `Monitor ${idx + 1}`;
+      return {
+        sourceId: src.id,
+        displayId: dId,
+        name: label,
+        width: physWidth,
+        height: physHeight,
+        x: Math.round(bounds.x * scaleFactor),
+        y: Math.round(bounds.y * scaleFactor),
+        scaleFactor,
+        isPrimary: Boolean(matched && String(matched.id) === primaryId),
+        thumbnailDataUrl: src.thumbnail && !src.thumbnail.isEmpty() ? src.thumbnail.toDataURL() : undefined,
+      };
+    });
+  });
+
+  ipcMain.handle('desktop:save-replay', async (event, input) => {
+    assertTrustedIpc(event);
+    try {
+      const wsId = sanitizeWorkspaceId(input?.workspaceId);
+      const safeName = sanitizeFileName(input?.fileName);
+      const dir = getWorkspaceReplaysDir(wsId);
+      const filePath = path.resolve(dir, safeName);
+      if (!filePath.startsWith(dir + path.sep)) {
+        return { ok: false, error: 'Nome de arquivo inválido.' };
+      }
+
+      const rawBytes = input?.bytes;
+      const buf = Buffer.isBuffer(rawBytes)
+        ? rawBytes
+        : rawBytes instanceof Uint8Array
+          ? Buffer.from(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength)
+          : Buffer.from(rawBytes || []);
+
+      if (buf.length === 0) {
+        return { ok: false, error: 'Arquivo de vídeo vazio.' };
+      }
+
+      await fs.promises.writeFile(filePath, buf);
+
+      const meta = {
+        opId: input?.opId ? String(input.opId).slice(0, 128) : null,
+        slot: Number(input?.slot || 1),
+        slotLabel: String(input?.slotLabel || `Tela ${input?.slot || 1}`).slice(0, 80),
+        isPrimary: Boolean(input?.isPrimary),
+        fileName: safeName,
+        sizeBytes: buf.length,
+        savedAt: Date.now(),
+        resolution: input?.resolution ? String(input.resolution).slice(0, 32) : undefined,
+        fps: Number.isFinite(Number(input?.fps)) ? Number(input.fps) : undefined,
+      };
+      await fs.promises.writeFile(`${filePath}.meta.json`, JSON.stringify(meta, null, 2), 'utf8');
+
+      const replayUrl = `${REPLAY_SCHEME}://local/${encodeURIComponent(wsId)}/${encodeURIComponent(safeName)}`;
+      return { ok: true, replayUrl, filePath };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Falha ao salvar replay local.' };
+    }
+  });
+
+  ipcMain.handle('desktop:list-replays', async (event, workspaceId) => {
+    assertTrustedIpc(event);
+    try {
+      const wsId = sanitizeWorkspaceId(workspaceId);
+      const dir = getWorkspaceReplaysDir(wsId);
+      const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+      const results = [];
+
+      for (const entry of entries) {
+        if (!entry.isFile() || !VIDEO_EXT_RE.test(entry.name)) continue;
+        const filePath = path.join(dir, entry.name);
+        const stat = await fs.promises.stat(filePath).catch(() => null);
+        if (!stat || stat.size <= 0) continue;
+
+        let meta = null;
+        try {
+          const rawMeta = await fs.promises.readFile(`${filePath}.meta.json`, 'utf8');
+          meta = JSON.parse(rawMeta);
+        } catch {
+          meta = null;
+        }
+
+        const replayUrl = `${REPLAY_SCHEME}://local/${encodeURIComponent(wsId)}/${encodeURIComponent(entry.name)}`;
+        results.push({
+          opId: meta?.opId ?? null,
+          slot: Number(meta?.slot ?? 1),
+          slotLabel: String(meta?.slotLabel ?? 'Tela 1'),
+          isPrimary: meta?.isPrimary !== false,
+          fileName: entry.name,
+          sizeBytes: stat.size,
+          savedAt: Number(meta?.savedAt ?? stat.mtimeMs),
+          resolution: meta?.resolution,
+          fps: meta?.fps,
+          replayUrl,
+        });
+      }
+
+      results.sort((a, b) => b.savedAt - a.savedAt);
+      return results;
+    } catch {
+      return [];
+    }
+  });
+
+  ipcMain.handle('desktop:delete-replay', async (event, workspaceId, opId) => {
+    assertTrustedIpc(event);
+    try {
+      const targetOp = String(opId || '').trim();
+      if (!targetOp) return { ok: false, deletedCount: 0 };
+      const wsId = sanitizeWorkspaceId(workspaceId);
+      const dir = getWorkspaceReplaysDir(wsId);
+      const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+      let deletedCount = 0;
+
+      for (const entry of entries) {
+        if (!entry.isFile() || !entry.name.endsWith('.meta.json')) continue;
+        const metaPath = path.join(dir, entry.name);
+        try {
+          const meta = JSON.parse(await fs.promises.readFile(metaPath, 'utf8'));
+          if (meta?.opId === targetOp) {
+            const videoPath = metaPath.slice(0, -'.meta.json'.length);
+            await fs.promises.unlink(videoPath).catch(() => undefined);
+            await fs.promises.unlink(metaPath).catch(() => undefined);
+            deletedCount += 1;
+          }
+        } catch {
+          // Skip unreadable metadata
+        }
+      }
+      return { ok: true, deletedCount };
+    } catch {
+      return { ok: false, deletedCount: 0 };
+    }
+  });
+
+  ipcMain.handle('desktop:open-replays-folder', async (event, workspaceId) => {
+    assertTrustedIpc(event);
+    const dir = workspaceId ? getWorkspaceReplaysDir(workspaceId) : getReplaysRootDir();
+    await shell.openPath(dir);
+    return true;
+  });
+
+  ipcMain.handle('desktop:get-update-status', (event) => {
+    assertTrustedIpc(event);
+    return updateState;
+  });
+
+  ipcMain.handle('desktop:check-updates', async (event) => {
+    assertTrustedIpc(event);
+    if (!autoUpdater || !app.isPackaged) {
+      broadcastUpdateState({ phase: 'not-available', checkedAtMs: Date.now() });
+      return updateState;
+    }
+    try {
+      await autoUpdater.checkForUpdates();
+    } catch (err) {
+      broadcastUpdateState({
+        phase: 'error',
+        error: err instanceof Error ? err.message : 'Falha ao buscar atualizações.',
+        checkedAtMs: Date.now(),
+      });
+    }
+    return updateState;
+  });
+
+  ipcMain.handle('desktop:download-update', async (event) => {
+    assertTrustedIpc(event);
+    if (autoUpdater && app.isPackaged) {
+      try {
+        await autoUpdater.downloadUpdate();
+      } catch (err) {
+        broadcastUpdateState({
+          phase: 'error',
+          error: err instanceof Error ? err.message : 'Falha ao baixar atualização.',
+        });
+      }
+    }
+    return updateState;
+  });
+
+  ipcMain.handle('desktop:install-update', (event) => {
+    assertTrustedIpc(event);
+    if (autoUpdater && app.isPackaged && updateState.phase === 'downloaded') {
+      setTimeout(() => {
+        autoUpdater.quitAndInstall(false, true);
+      }, 250);
+      return true;
+    }
+    return false;
+  });
+}
+
+function createMainWindow() {
+  // Strip Electron token from User-Agent so Google Sign-In works cleanly without 403 disallowed_useragent
+  const cleanUa = app.userAgentFallback
+    .replace(/\sElectron\/[^\s]+/g, '')
+    .replace(/\sdiario-vivo-desktop\/[^\s]+/gi, '');
+  app.userAgentFallback = cleanUa;
+
+  Menu.setApplicationMenu(null);
+
+  mainWindow = new BrowserWindow({
+    width: 1440,
+    height: 900,
+    minWidth: 1024,
+    minHeight: 680,
+    title: 'Diário Vivo',
+    backgroundColor: '#0B0F14',
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      backgroundThrottling: false,
+    },
+  });
+
+  // Auto-grant screen/microphone/notifications permissions only for trusted Diário Vivo origins
+  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
+    const allowed = new Set(['media', 'display-capture', 'audioCapture', 'notifications', 'clipboard-read']);
+    const url = webContents?.getURL?.() || '';
+    callback(isTrustedSenderUrl(url) && allowed.has(permission));
+  });
+
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (isAllowedAuthPopupUrl(url)) {
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          width: 520,
+          height: 680,
+          autoHideMenuBar: true,
+          webPreferences: {
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true,
+          },
+        },
+      };
+    }
+    if (/^https?:\/\//i.test(url)) {
+      void shell.openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+
+  mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDesc, validatedUrl, isMainFrame) => {
+    if (!isMainFrame || errorCode === -3) return;
+    if (validatedUrl && !validatedUrl.startsWith('data:')) {
+      void mainWindow.loadURL(buildOfflineHtml(CONFIG.appUrl, `${errorDesc} (${errorCode})`));
+    }
+  });
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
+
+  void mainWindow.loadURL(CONFIG.appUrl);
+}
+
+const gotSingleLock = app.requestSingleInstanceLock();
+if (!gotSingleLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+  });
+
+  app.whenReady().then(() => {
+    setupReplayProtocol();
+    registerIpcHandlers();
+    createMainWindow();
+    setupAutoUpdater();
+  });
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') {
+      app.quit();
+    }
+  });
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      createMainWindow();
+    }
+  });
+}

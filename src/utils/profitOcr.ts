@@ -1,0 +1,665 @@
+import type { SensorRoiKind, SensorRoiRect } from '../types/diario.ts';
+
+export type QtdReadState = 'ZERADO' | 'COMPRA' | 'VENDA' | 'OCCLUDED' | 'UNKNOWN';
+
+export interface RgbaBuffer {
+  data: Uint8ClampedArray | number[];
+  width: number;
+  height: number;
+}
+
+export const POS_RE = /^(\d{1,3})\s*([CV])$/i;
+export const ZERO_TOKENS = new Set(['', '-', '–', '—', '_', '0', '--']);
+const MONEY_DEC_RE = /([+\-–—])?\s*(\d{1,3}(?:\.\d{3})*,\d{2}|\d+[.,]\d{2})(?!\d)/g;
+const SMART_PRICE_RE = /(\d{1,3}(?:[.,]+\d{3})+[.,]+\d{1,4}|\d{1,3}[.,]+\d{3}(?![.,]?\d)|\d+[.,]+\d{1,4}|\d{4,7})/g;
+
+export const BOLETA_GROUP_KINDS: ReadonlySet<SensorRoiKind> = new Set([
+  'qtd',
+  'medio',
+  'bid_ask',
+  'res_aberto',
+  'res_dia',
+]);
+
+/**
+ * Normalizes OCR noise around Profit Pro's rounded position pill (e.g. 'C1C' -> '1C', '1C|' -> '1C', 'IC' -> '1C').
+ */
+export function normPosRaw(raw: string): string {
+  let s = (raw || '').toUpperCase().replace(/\s+/g, '').trim();
+  // Remove left rounded pill border misread as C, I, l or |
+  s = s.replace(/^[CIL|]+(?=\d+[CV])/, '');
+  // Remove right rounded pill border misread as I, l or |
+  s = s.replace(/(?<=[CV])[IL|]+$/, '');
+  // Duplicate trailing C/V border (e.g. '1CC' -> '1C')
+  s = s.replace(/^(\d{1,3}[CV])[CV]$/, '$1');
+  // Classic confusion: 'IC' -> '1C', 'IV' -> '1V'
+  if (/^[IL|][CV]$/.test(s)) {
+    s = `1${s[1]}`;
+  }
+  return s;
+}
+
+/**
+ * Detects trade side from Profit Pro's colored position pill (green/olive/blue = COMPRA, red/pink = VENDA).
+ */
+export function detectPillSide(buf: RgbaBuffer): 'COMPRA' | 'VENDA' | null {
+  const { data } = buf;
+  let redPx = 0;
+  let buyPx = 0;
+  for (let i = 0; i < data.length; i += 4) {
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
+    if (r > 95 && r - g > 28 && r - b > 22) {
+      redPx++;
+    } else if (
+      (g > 80 && g - r > 12) ||
+      (g > 90 && r > 70 && g - b > 25) ||
+      (b > 110 && b - r > 28)
+    ) {
+      buyPx++;
+    }
+  }
+  if (redPx >= 18 && redPx > buyPx * 1.4) return 'VENDA';
+  if (buyPx >= 18 && buyPx > redPx * 1.4) return 'COMPRA';
+  return null;
+}
+
+/**
+ * Detects red negative P&L text in Profit Pro in case OCR drops the thin minus sign.
+ */
+export function detectRedText(buf: RgbaBuffer): boolean {
+  const { data } = buf;
+  let redPx = 0;
+  let greenPx = 0;
+  for (let i = 0; i < data.length; i += 4) {
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
+    if (r > 120 && r - g > 38 && r - b > 38) redPx++;
+    if (g > 110 && g - r > 28) greenPx++;
+  }
+  return redPx >= 6 && redPx > greenPx * 2;
+}
+
+/**
+ * Computes luminance stats (mean, p75, pmax) for an RGBA buffer.
+ */
+export function computeLumaStats(buf: RgbaBuffer): { mean: number; p75: number; p84: number; pmax: number; pmin: number } {
+  const n = Math.max(1, Math.floor(buf.data.length / 4));
+  const lumas = new Float32Array(n);
+  let sum = 0;
+  let pmin = 255;
+  let pmax = 0;
+  for (let i = 0; i < n; i++) {
+    const o = i * 4;
+    const l = 0.299 * buf.data[o] + 0.587 * buf.data[o + 1] + 0.114 * buf.data[o + 2];
+    lumas[i] = l;
+    sum += l;
+    if (l < pmin) pmin = l;
+    if (l > pmax) pmax = l;
+  }
+  const sorted = Float32Array.from(lumas).sort();
+  const idx75 = Math.min(n - 1, Math.floor(n * 0.75));
+  const idx84 = Math.min(n - 1, Math.floor(n * 0.84));
+  return {
+    mean: sum / n,
+    p75: sorted[idx75],
+    p84: sorted[idx84],
+    pmax,
+    pmin,
+  };
+}
+
+export function isWideBoletaRow(width: number, height: number): boolean {
+  return width >= 115 && width >= height * 4.2;
+}
+
+/**
+ * Checks whether the boleta row is occluded/collapsed by comparing against the ZERADO baseline.
+ * - Left 44% catches windows sliding over the fixed "Qtd" label (diff >= 38%).
+ * - Right 56% / full bright-neutral check catches white/light-gray windows (Chrome, OS dialogs, toasts)
+ *   overlapping the right side of a dark boleta while leaving the left "Qtd" label exposed.
+ */
+export function isBoletaRowOccludedBuffer(
+  current: RgbaBuffer,
+  baseline: RgbaBuffer | null
+): { occluded: boolean; ratioFull: number; leftDiff: number } {
+  if (!baseline || current.width !== baseline.width || current.height !== baseline.height) {
+    return { occluded: false, ratioFull: 0, leftDiff: 0 };
+  }
+  const { width, height, data } = current;
+  const bData = baseline.data;
+  const totalPx = Math.max(1, width * height);
+  const wide = isWideBoletaRow(width, height);
+  const cutL = wide ? Math.max(24, Math.round(width * 0.44)) : 0;
+
+  let diffAll = 0;
+  let diffLeft = 0;
+  let lumaSum = 0;
+  let baseLumaSum = 0;
+  let leftTotal = 0;
+  let rightTotal = 0;
+  let rightLumaSum = 0;
+  let baseRightLumaSum = 0;
+  let rightBrightNeutralNew = 0;
+  let fullBrightNeutralNew = 0;
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = (y * width + x) * 4;
+      const r = data[idx];
+      const g = data[idx + 1];
+      const b = data[idx + 2];
+      const br = bData[idx];
+      const bg = bData[idx + 1];
+      const bb = bData[idx + 2];
+      const dr = Math.abs(r - br);
+      const dg = Math.abs(g - bg);
+      const db = Math.abs(b - bb);
+      const changed = dr > 28 || dg > 28 || db > 28;
+      if (changed) diffAll++;
+
+      const cLuma = 0.299 * r + 0.587 * g + 0.114 * b;
+      const bLuma = 0.299 * br + 0.587 * bg + 0.114 * bb;
+      const sat = Math.max(r, g, b) - Math.min(r, g, b);
+      const isNewBrightNeutral = bLuma < 105 && cLuma >= 155 && sat <= 35;
+
+      lumaSum += cLuma;
+      baseLumaSum += bLuma;
+      if (isNewBrightNeutral) fullBrightNeutralNew++;
+
+      if (wide) {
+        if (x < cutL) {
+          leftTotal++;
+          if (changed) diffLeft++;
+        } else {
+          rightTotal++;
+          rightLumaSum += cLuma;
+          baseRightLumaSum += bLuma;
+          if (isNewBrightNeutral) rightBrightNeutralNew++;
+        }
+      }
+    }
+  }
+
+  const ratioFull = diffAll / totalPx;
+  const leftDiff = leftTotal > 0 ? diffLeft / leftTotal : 0;
+  const baseMeanLuma = baseLumaSum / totalPx;
+  if (wide) {
+    const rightBrightRatio = rightTotal > 0 ? rightBrightNeutralNew / rightTotal : 0;
+    const rightMeanLuma = rightTotal > 0 ? rightLumaSum / rightTotal : 0;
+    const baseRightMeanLuma = rightTotal > 0 ? baseRightLumaSum / rightTotal : 0;
+    const rightWindowCovered =
+      baseMeanLuma < 105 &&
+      (rightBrightRatio >= 0.16 || (baseRightMeanLuma < 85 && rightMeanLuma >= 145));
+    return { occluded: leftDiff >= 0.38 || rightWindowCovered, ratioFull, leftDiff };
+  }
+  const meanLuma = lumaSum / totalPx;
+  const fullBrightRatio = fullBrightNeutralNew / totalPx;
+  const occluded =
+    (ratioFull >= 0.82 && meanLuma > 125) || (baseMeanLuma < 105 && fullBrightRatio >= 0.2);
+  return { occluded, ratioFull, leftDiff: ratioFull };
+}
+
+/**
+ * Cross-ROI confirmation guard when transitioning from ZERADO -> OPEN.
+ * Prevents phantom trades (e.g. when a browser window grazes the edge of Qtd while Profit Pro
+ * is actually flat with Médio = R$ 0,00 and Res. Aberto = R$ 0,00, or when sibling ROIs are covered).
+ */
+export function shouldRejectUnconfirmedOcrOpen(params: {
+  hasMedioRoi: boolean;
+  hasResAbertoRoi: boolean;
+  precoMedio: number | null;
+  resAberto: number | null;
+}): boolean {
+  const { hasMedioRoi, hasResAbertoRoi, precoMedio, resAberto } = params;
+  const hasValidMedio = precoMedio != null && Number.isFinite(precoMedio) && precoMedio > 0;
+  const hasNonZeroRa = resAberto != null && Number.isFinite(resAberto) && Math.abs(resAberto) >= 0.05;
+  if (hasMedioRoi) {
+    return !hasValidMedio && !hasNonZeroRa;
+  }
+  if (hasResAbertoRoi) {
+    return resAberto == null;
+  }
+  return false;
+}
+
+/**
+ * Classifies OCR text returned for the Qtd pill row.
+ */
+export function parseQtdText(
+  rawText: string,
+  options?: {
+    meanLuma?: number;
+    p75?: number;
+    pillSide?: 'COMPRA' | 'VENDA' | null;
+    allowColorDigit?: boolean;
+    diffRatio?: number;
+    hasBaseline?: boolean;
+    isWide?: boolean;
+  }
+): { state: QtdReadState; qty: number | null; normalized: string } {
+  const normalized = normPosRaw(rawText);
+  const m = normalized.match(POS_RE);
+  if (m) {
+    const qty = Number(m[1]);
+    const side: QtdReadState = m[2].toUpperCase() === 'C' ? 'COMPRA' : 'VENDA';
+    return qty === 0 ? { state: 'ZERADO', qty: 0, normalized } : { state: side, qty, normalized };
+  }
+
+  const meanL = options?.meanLuma ?? 80;
+  const p75 = options?.p75 ?? 60;
+  const pillSide = options?.pillSide ?? null;
+  const allowColorDigit = Boolean(options?.allowColorDigit);
+  const ratio = options?.diffRatio ?? 1;
+  const hasBaseline = Boolean(options?.hasBaseline);
+  const isWide = Boolean(options?.isWide);
+
+  // Color + digit fallback ONLY when explicitly allowed (flat -> opening; NEVER mid-trade!)
+  if (
+    allowColorDigit &&
+    /^\d+$/.test(normalized) &&
+    Number(normalized) >= 1 &&
+    Number(normalized) <= 99 &&
+    (ratio >= 0.05 || !hasBaseline) &&
+    pillSide
+  ) {
+    const q = Number(normalized);
+    return { state: pillSide, qty: q, normalized: `${q}${pillSide[0]}*` };
+  }
+
+  if (['-', '–', '—', '--', '0'].includes(normalized) && meanL < 120) {
+    return { state: 'ZERADO', qty: 0, normalized };
+  }
+
+  if (pillSide === null && p75 < 68 && meanL < 78) {
+    return { state: 'ZERADO', qty: 0, normalized: '-' };
+  }
+
+  if (ZERO_TOKENS.has(normalized)) {
+    if (!isWide && hasBaseline && ratio > 0.75) {
+      return { state: 'OCCLUDED', qty: null, normalized: 'OCCLUDED' };
+    }
+    if (meanL < 115 && pillSide === null) {
+      return { state: 'ZERADO', qty: 0, normalized: normalized || '-' };
+    }
+    return { state: 'UNKNOWN', qty: null, normalized: normalized || 'OCCLUDED' };
+  }
+
+  if (!isWide && hasBaseline && ratio > 0.78) {
+    return { state: 'OCCLUDED', qty: null, normalized: 'OCCLUDED' };
+  }
+
+  return { state: 'UNKNOWN', qty: null, normalized };
+}
+
+/**
+ * Parses PT-BR / US monetary values from OCR text of Res. Aberto / Res. do Dia.
+ */
+export function parseMoneyOcr(raw: string, isRed = false): number | null {
+  const s = (raw || '').trim().replace(/O/g, '0').replace(/o/g, '0');
+  if (!s || !/\d/.test(s)) return null;
+
+  const sClean = s.replace(/(?:US|R)[$S58]\s*/gi, '');
+  let matches = [...sClean.matchAll(MONEY_DEC_RE)];
+  let targetStr = sClean;
+  if (matches.length === 0) {
+    matches = [...s.matchAll(MONEY_DEC_RE)];
+    targetStr = s;
+  }
+  if (matches.length === 0) return null;
+
+  const m = matches[matches.length - 1];
+  const mIndex = m.index ?? 0;
+  const negSign = m[1] && ['-', '–', '—'].includes(m[1]);
+  const priorHasNeg = /[-–—(]/.test(targetStr.slice(0, mIndex + 1));
+  const neg = Boolean(negSign || priorHasNeg);
+
+  let num = m[2];
+  if (num.includes(',') && num.includes('.')) {
+    num = num.lastIndexOf(',') > num.lastIndexOf('.') ? num.replace(/\./g, '').replace(',', '.') : num.replace(/,/g, '');
+  } else if (num.includes(',')) {
+    num = num.replace(',', '.');
+  }
+  const v = Number(num);
+  if (!Number.isFinite(v)) return null;
+  const signed = v > 0 && (neg || isRed) ? -Math.abs(v) : v;
+  return Number(signed.toFixed(2));
+}
+
+export function normPriceOcrText(raw: string): string {
+  let s = (raw || '').trim().replace(/O/g, '0').replace(/o/g, '0');
+  s = s.replace(/(?:US|R)\s*[$S]?\s*/gi, ' ');
+  s = s.replace(/[$S](?=[.,]\d{3}\b)/g, '5');
+  return s;
+}
+
+export function parsePriceToken(tok: string): number | null {
+  const t = (tok || '').trim().replace(/[.,]{2,}/g, '.');
+  if (!t) return null;
+  const seps = t.match(/[.,]/g) ?? [];
+  let v: number;
+  if (seps.length >= 2) {
+    const parts = t.split(/[.,]/);
+    v = Number(`${parts.slice(0, -1).join('')}.${parts[parts.length - 1]}`);
+  } else if (seps.length === 1) {
+    const [pInt, pDec] = t.split(/[.,]/, 2);
+    // PT-BR futures formatting: exactly 3 digits after '.' or ',' with <= 3 int digits is thousands separator (e.g. 168.345 WIN or 5,668 WDO)
+    if (pDec.length === 3 && pInt.length <= 3) {
+      v = Number(`${pInt}${pDec}`);
+    } else {
+      v = Number(`${pInt}.${pDec}`);
+    }
+  } else {
+    v = Number(t);
+  }
+  if (!Number.isFinite(v) || v <= 0) return null;
+  return Number(v.toFixed(4));
+}
+
+/**
+ * Guards against truncated/noisy OCR prices (e.g. 5.75 or 68.33 never pass as WDO ~5668).
+ */
+export function isPlausiblePrice(val: number | null | undefined, ativoBase = 'WDO', refPx?: number | null): boolean {
+  if (val == null || !Number.isFinite(val) || val <= 0) return false;
+  const b = (ativoBase || '').toUpperCase().trim();
+  if (b === 'WDO' || b === 'DOL') {
+    if (val < 1500 || val > 20000) return false;
+  } else if (b === 'WIN' || b === 'IND') {
+    if (val < 30000 || val > 500000) return false;
+  }
+  if (refPx != null && Number.isFinite(refPx) && refPx > 0) {
+    if ((b === 'WDO' || b === 'DOL') && (refPx < 1500 || refPx > 20000)) return true;
+    if ((b === 'WIN' || b === 'IND') && (refPx < 30000 || refPx > 500000)) return true;
+    if (Math.abs(val - refPx) > Math.max(120, refPx * 0.04)) return false;
+  }
+  return true;
+}
+
+export function parsePriceOcr(raw: string): number | null {
+  const s = normPriceOcrText(raw);
+  const vals: number[] = [];
+  for (const m of s.matchAll(SMART_PRICE_RE)) {
+    const v = parsePriceToken(m[1]);
+    if (v != null) vals.push(v);
+  }
+  if (vals.length === 0) return null;
+  const big = vals.filter((v) => v >= 1000);
+  return big.length > 0 ? big[big.length - 1] : vals[vals.length - 1];
+}
+
+export function parseAllPrices(raw: string, ativoBase = ''): number[] {
+  const s = normPriceOcrText(raw);
+  const vals: number[] = [];
+  for (const m of s.matchAll(SMART_PRICE_RE)) {
+    const v = parsePriceToken(m[1]);
+    if (v != null && v > 0 && (!ativoBase || isPlausiblePrice(v, ativoBase))) {
+      vals.push(v);
+    }
+  }
+  return vals;
+}
+
+export function parseBidAskText(
+  raw: string,
+  ativoBase = ''
+): { bid: number | null; ask: number | null } {
+  const vals = parseAllPrices(raw, ativoBase);
+  if (vals.length >= 2) {
+    const p1 = vals[0];
+    const p2 = vals[1];
+    if (Math.abs(p2 - p1) <= Math.max(50, Math.min(p1, p2) * 0.02)) {
+      return { bid: Number(Math.min(p1, p2).toFixed(4)), ask: Number(Math.max(p1, p2).toFixed(4)) };
+    }
+    return { bid: Number(p1.toFixed(4)), ask: Number(p1.toFixed(4)) };
+  }
+  if (vals.length === 1) {
+    return { bid: Number(vals[0].toFixed(4)), ask: Number(vals[0].toFixed(4)) };
+  }
+  return { bid: null, ask: null };
+}
+
+/**
+ * Auto-shifts all sibling boleta ROIs (medio, bid_ask, res_aberto, res_dia) by (dx, dy)
+ * when the trader moves or recalibrates the Qtd anchor row.
+ */
+export function shiftBoletaRois(
+  rois: SensorRoiRect[],
+  dx: number,
+  dy: number,
+  excludeId?: string
+): SensorRoiRect[] {
+  const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+  return rois.map((r) => {
+    if (!BOLETA_GROUP_KINDS.has(r.kind) || (excludeId && r.id === excludeId)) {
+      return r;
+    }
+    const nx = clamp(r.x + dx, 0, Math.max(0, 1 - r.w));
+    const ny = clamp(r.y + dy, 0, Math.max(0, 1 - r.h));
+    return {
+      ...r,
+      x: Number(nx.toFixed(4)),
+      y: Number(ny.toFixed(4)),
+    };
+  });
+}
+
+// ---- Browser Canvas Helpers (only called in the browser) ----
+
+export type OcrFrameSource = HTMLVideoElement | HTMLCanvasElement;
+
+/**
+ * Freezes a single synchronized frame from a live video stream into a reusable canvas (<2ms).
+ * Ensures Qtd, Res. Aberto, Médio, Bid/Ask, and Res. do Dia are all cropped from the exact same millisecond.
+ */
+export function captureVideoFrameSnapshot(
+  video: HTMLVideoElement,
+  reuseCanvas?: HTMLCanvasElement | null
+): HTMLCanvasElement | null {
+  if (!video || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) return null;
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  const canvas = reuseCanvas ?? document.createElement('canvas');
+  if (canvas.width !== vw || canvas.height !== vh) {
+    canvas.width = vw;
+    canvas.height = vh;
+  }
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return null;
+  ctx.drawImage(video, 0, 0, vw, vh);
+  return canvas;
+}
+
+export function extractVideoRoiImageData(
+  source: OcrFrameSource,
+  roi: SensorRoiRect,
+  subCrop?: { xFrac: number; wFrac?: number }
+): { canvas: HTMLCanvasElement; imageData: ImageData; width: number; height: number } | null {
+  if (!source) return null;
+  let vw = 0;
+  let vh = 0;
+  if (typeof HTMLVideoElement !== 'undefined' && source instanceof HTMLVideoElement) {
+    if (source.readyState < 2 || source.videoWidth <= 0 || source.videoHeight <= 0) return null;
+    vw = source.videoWidth;
+    vh = source.videoHeight;
+  } else {
+    const c = source as HTMLCanvasElement;
+    if (c.width <= 0 || c.height <= 0) return null;
+    vw = c.width;
+    vh = c.height;
+  }
+  const fullSx = Math.max(0, Math.floor(roi.x * vw));
+  const fullSy = Math.max(0, Math.floor(roi.y * vh));
+  const fullSw = Math.max(8, Math.min(vw - fullSx, Math.ceil(roi.w * vw)));
+  const fullSh = Math.max(8, Math.min(vh - fullSy, Math.ceil(roi.h * vh)));
+
+  const sx = subCrop ? fullSx + Math.round(fullSw * subCrop.xFrac) : fullSx;
+  const sw = subCrop
+    ? Math.max(8, Math.min(vw - sx, Math.round(fullSw * (subCrop.wFrac ?? 1 - subCrop.xFrac))))
+    : fullSw;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = sw;
+  canvas.height = fullSh;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return null;
+  ctx.drawImage(source, sx, fullSy, sw, fullSh, 0, 0, sw, fullSh);
+  const imageData = ctx.getImageData(0, 0, sw, fullSh);
+  return { canvas, imageData, width: sw, height: fullSh };
+}
+
+/**
+ * Prepares a bright-text-on-dark/colored-pill ROI into crisp black-on-white PNG canvas
+ * using 4x bicubic luminance upscale BEFORE adaptive thresholding (POC primary pass).
+ */
+export function buildGlyphOcrCanvas(srcCanvas: HTMLCanvasElement, imageData: ImageData): HTMLCanvasElement {
+  const { width, height, data } = imageData;
+  const stats = computeLumaStats(imageData);
+  const thr = Math.max(135, stats.p75 + 0.45 * (stats.pmax - stats.p75));
+
+  // Build grayscale source canvas
+  const gray = document.createElement('canvas');
+  gray.width = width;
+  gray.height = height;
+  const gCtx = gray.getContext('2d');
+  if (!gCtx) return srcCanvas;
+  const gImg = gCtx.createImageData(width, height);
+  for (let i = 0; i < data.length; i += 4) {
+    const l = Math.min(255, Math.max(0, Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2])));
+    gImg.data[i] = l;
+    gImg.data[i + 1] = l;
+    gImg.data[i + 2] = l;
+    gImg.data[i + 3] = 255;
+  }
+  gCtx.putImageData(gImg, 0, 0);
+
+  const scale = height < 48 ? 4 : 2;
+  const border = 16;
+  const out = document.createElement('canvas');
+  out.width = width * scale + border * 2;
+  out.height = height * scale + border * 2;
+  const oCtx = out.getContext('2d', { willReadFrequently: true });
+  if (!oCtx) return srcCanvas;
+  oCtx.fillStyle = '#FFFFFF';
+  oCtx.fillRect(0, 0, out.width, out.height);
+  oCtx.imageSmoothingEnabled = true;
+  oCtx.imageSmoothingQuality = 'high';
+  oCtx.drawImage(gray, 0, 0, width, height, border, border, width * scale, height * scale);
+
+  const up = oCtx.getImageData(border, border, width * scale, height * scale);
+  for (let i = 0; i < up.data.length; i += 4) {
+    const v = up.data[i] >= thr ? 0 : 255;
+    up.data[i] = v;
+    up.data[i + 1] = v;
+    up.data[i + 2] = v;
+    up.data[i + 3] = 255;
+  }
+  oCtx.putImageData(up, border, border);
+  return out;
+}
+
+/**
+ * Standard high-contrast dark-on-white preprocessing (for prices, money, and fallback Qtd pass).
+ */
+export function buildStandardOcrCanvas(imageData: ImageData): HTMLCanvasElement {
+  const { width, height, data } = imageData;
+  const stats = computeLumaStats(imageData);
+  const invert = stats.mean < 128;
+  const span = stats.pmax - stats.pmin;
+
+  const prep = document.createElement('canvas');
+  prep.width = width;
+  prep.height = height;
+  const pCtx = prep.getContext('2d');
+  if (!pCtx) return prep;
+  const pImg = pCtx.createImageData(width, height);
+
+  for (let i = 0; i < data.length; i += 4) {
+    let l = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+    if (invert) l = 255 - l;
+    if (span > 15) {
+      const lo = invert ? 255 - stats.pmax : stats.pmin;
+      const hi = invert ? 255 - stats.pmin : stats.pmax;
+      const s = Math.max(1, hi - lo);
+      l = Math.max(0, Math.min(255, ((l - lo) * 255) / s));
+    }
+    const v = l > 180 ? 255 : Math.round(l);
+    pImg.data[i] = v;
+    pImg.data[i + 1] = v;
+    pImg.data[i + 2] = v;
+    pImg.data[i + 3] = 255;
+  }
+  pCtx.putImageData(pImg, 0, 0);
+
+  const scale = height < 48 ? 4 : 2;
+  const border = 16;
+  const out = document.createElement('canvas');
+  out.width = width * scale + border * 2;
+  out.height = height * scale + border * 2;
+  const oCtx = out.getContext('2d');
+  if (!oCtx) return prep;
+  oCtx.fillStyle = '#FFFFFF';
+  oCtx.fillRect(0, 0, out.width, out.height);
+  oCtx.imageSmoothingEnabled = true;
+  oCtx.imageSmoothingQuality = 'high';
+  oCtx.drawImage(prep, 0, 0, width, height, border, border, width * scale, height * scale);
+  return out;
+}
+
+/**
+ * Isolates bright glyphs inside a colored pill (p84 threshold, nearest-neighbor upscale).
+ */
+export function buildPillOcrCanvas(imageData: ImageData): HTMLCanvasElement {
+  const { width, height, data } = imageData;
+  const stats = computeLumaStats(imageData);
+  const thr = Math.max(115, stats.p84);
+
+  const prep = document.createElement('canvas');
+  prep.width = width;
+  prep.height = height;
+  const pCtx = prep.getContext('2d');
+  if (!pCtx) return prep;
+  const pImg = pCtx.createImageData(width, height);
+  for (let i = 0; i < data.length; i += 4) {
+    const l = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+    const v = l >= thr ? 0 : 255;
+    pImg.data[i] = v;
+    pImg.data[i + 1] = v;
+    pImg.data[i + 2] = v;
+    pImg.data[i + 3] = 255;
+  }
+  pCtx.putImageData(pImg, 0, 0);
+
+  const scale = height < 48 ? 4 : 2;
+  const border = 16;
+  const out = document.createElement('canvas');
+  out.width = width * scale + border * 2;
+  out.height = height * scale + border * 2;
+  const oCtx = out.getContext('2d');
+  if (!oCtx) return prep;
+  oCtx.fillStyle = '#FFFFFF';
+  oCtx.fillRect(0, 0, out.width, out.height);
+  oCtx.imageSmoothingEnabled = false;
+  oCtx.drawImage(prep, 0, 0, width, height, border, border, width * scale, height * scale);
+  return out;
+}
+
+/**
+ * Slices a horizontal sub-region out of an existing canvas (e.g. right 44% for Qtd, right 64% for money/price).
+ */
+export function sliceCanvasRight(
+  src: HTMLCanvasElement,
+  startXFrac: number
+): { canvas: HTMLCanvasElement; imageData: ImageData } | null {
+  const cutX = Math.round(src.width * startXFrac);
+  const w = src.width - cutX;
+  if (w < 8) return null;
+  const out = document.createElement('canvas');
+  out.width = w;
+  out.height = src.height;
+  const ctx = out.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return null;
+  ctx.drawImage(src, cutX, 0, w, src.height, 0, 0, w, src.height);
+  return { canvas: out, imageData: ctx.getImageData(0, 0, w, src.height) };
+}

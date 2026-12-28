@@ -1,0 +1,13 @@
+.aistudio/
+.playwright-cli/
+.git/
+node_modules/
+coverage/
+public/assets/aistudio/
+*.log
+*.mp4
+*.webm
+.DS_Store
+.env*
+!.env.example
+src/**/*.test.ts
