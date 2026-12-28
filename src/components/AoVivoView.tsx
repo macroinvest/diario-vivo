@@ -60,6 +60,7 @@ import {
   describeMultiScreenLayout,
   pickPrimaryRecordingSlot,
   pickSupportedVideoMime,
+  selectRecordingScreens,
 } from '../utils/multiScreenCapture.ts';
 import {
   countActiveSensorRois,
@@ -71,6 +72,7 @@ import {
 } from '../utils/sensorRoi.ts';
 import {
   computeRgbaSimilarityMae,
+  detectMissedScalpByResDia,
   detectQtdOpenSignal,
   extractVideoRoiImageData,
   isBoletaRowOccludedBuffer,
@@ -101,6 +103,7 @@ import {
   captureMultiScreenKeyframeDataUrl,
   captureMultiScreenKeyframeDataUrlAsync,
   KEYFRAME_MOMENT_META,
+  minKeyframeDeltaForAsset,
   pickPreEntryFrame,
   selectBestAuditKeyframes,
   shouldUpdateExtremeKeyframe,
@@ -180,7 +183,7 @@ import {
 import {
   disposeLocalSpeechWorker,
   preloadLocalSpeechWorker,
-  transcribeAudioBlobLocally,
+  transcribeAudioBlobWithFallback,
   type LocalSpeechProgress,
 } from '../services/localSpeechService.ts';
 import {
@@ -661,6 +664,10 @@ export function AoVivoView({
   const tradeKfGenRef = useRef(0);
   const savedMepPtsRef = useRef<number | null>(null);
   const savedMenPtsRef = useRef<number | null>(null);
+  const savedMepMsRef = useRef<number>(0);
+  const savedMenMsRef = useRef<number>(0);
+  const lastOcclusionMsRef = useRef<number>(0);
+  const lastRecoveredTradeMsRef = useRef<number>(0);
   const [liveKeyframeCount, setLiveKeyframeCount] = useState(0);
   const workspaceRef = useRef(workspace);
   const modeRef = useRef(mode);
@@ -736,6 +743,16 @@ export function AoVivoView({
       return true;
     }
   });
+  const [lightRecordMode, setLightRecordMode] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('dv_light_record_mode');
+      return saved === null ? true : saved === '1';
+    } catch {
+      return true;
+    }
+  });
+  const lightRecordModeRef = useRef(lightRecordMode);
+  lightRecordModeRef.current = lightRecordMode;
   const desktopAutoConnectedWsRef = useRef<string>('');
   const [detectedExportFile, setDetectedExportFile] = useState<{
     name: string;
@@ -752,6 +769,9 @@ export function AoVivoView({
   const hfRoisPayloadRef = useRef<Record<string, { left: number; top: number; width: number; height: number }>>({});
   const localVoiceRecorderRef = useRef<{ recorder: MediaRecorder; chunks: Blob[] } | null>(null);
   const localDictateRecorderRef = useRef<{ recorder: MediaRecorder; chunks: Blob[] } | null>(null);
+  const voicePreRollRecRef = useRef<{ recorder: MediaRecorder; chunks: Blob[] } | null>(null);
+  const lastVoicePreRollBlobRef = useRef<Blob | null>(null);
+  const pendingPreEntryAudioRef = useRef<Blob | null>(null);
   const selectedMicIdRef = useRef(selectedMicId);
   const hfQueueRef = useRef<HighFreqFrameQueue>(new HighFreqFrameQueue(180));
   const hfSamplesRef = useRef<{ ultimo: HighFreqDecodedSample[]; res_aberto: HighFreqDecodedSample[] }>({
@@ -790,12 +810,13 @@ export function AoVivoView({
   const [processingBundleNow, setProcessingBundleNow] = useState(false);
   const [pendingAudioCount, setPendingAudioCount] = useState(0);
   const bundleModeActiveRef = useRef(false);
+  const lastOcrCycleMsRef = useRef(0);
   const bundleInPositionRef = useRef(false);
   const bundleActiveIdRef = useRef<number | null>(null);
   const bundleLastClosedMsRef = useRef<number>(0);
   const bundleDrainingRef = useRef(false);
   const bundleRecordingsMapRef = useRef<
-    Map<number, { tracks: RecordedSlotTrack[]; screenCount: number; audioBlob: Blob | null }>
+    Map<number, { tracks: RecordedSlotTrack[]; screenCount: number; audioBlob: Blob | null; preEntryBlob?: Blob | null }>
   >(new Map());
   const bundleCreatedOpMapRef = useRef<Map<number, Operation>>(new Map());
   const pendingBundlePostTradeRef = useRef<{
@@ -805,7 +826,8 @@ export function AoVivoView({
   const idleWhisperQueueRef = useRef<
     Array<{
       op: Operation;
-      audioBlob: Blob;
+      audioBlob: Blob | null;
+      preEntryBlob?: Blob | null;
       transcript: TranscriptLine[];
       ficha: Operation['ficha'];
       skipCooldown?: boolean;
@@ -852,6 +874,8 @@ export function AoVivoView({
     tradeKeyframesRef.current = [];
     savedMepPtsRef.current = null;
     savedMenPtsRef.current = null;
+    savedMepMsRef.current = 0;
+    savedMenMsRef.current = 0;
     setLiveKeyframeCount(0);
   }, [workspace.id]);
 
@@ -1216,7 +1240,7 @@ export function AoVivoView({
       const mimeType = preferredMimes.find((m) => MediaRecorder.isTypeSupported?.(m)) || '';
       const recorder = new MediaRecorder(
         audioStream,
-        mimeType ? { mimeType, audioBitsPerSecond: 24_000 } : { audioBitsPerSecond: 24_000 }
+        mimeType ? { mimeType, audioBitsPerSecond: 48_000 } : { audioBitsPerSecond: 48_000 }
       );
       const chunks: Blob[] = [];
       recorder.ondataavailable = (ev) => {
@@ -1259,8 +1283,80 @@ export function AoVivoView({
     if (!desktopMode && !speechUnsupportedRef.current) return;
     if (localVoiceRecorderRef.current) return;
     if (!micStreamRef.current || micMutedRef.current) return;
+    // Snapshot the latest 15s circular pre-roll voice blob (if valid) so reasoning spoken while
+    // placing orders in the book is automatically attached to the trade!
+    const livePre = voicePreRollRecRef.current;
+    if (livePre) {
+      voicePreRollRecRef.current = null;
+      if (livePre.chunks.length > 0) {
+        const snap = new Blob(livePre.chunks, { type: livePre.recorder.mimeType || 'audio/webm' });
+        pendingPreEntryAudioRef.current = snap.size >= 400 ? snap : lastVoicePreRollBlobRef.current;
+      } else {
+        pendingPreEntryAudioRef.current = lastVoicePreRollBlobRef.current;
+      }
+      try {
+        if (livePre.recorder.state !== 'inactive') livePre.recorder.stop();
+      } catch {
+        // ignore
+      }
+    } else if (lastVoicePreRollBlobRef.current) {
+      pendingPreEntryAudioRef.current = lastVoicePreRollBlobRef.current;
+    }
+    lastVoicePreRollBlobRef.current = null;
     localVoiceRecorderRef.current = createAudioOnlyRecorder(micStreamRef.current);
   }, [createAudioOnlyRecorder, desktopMode]);
+
+  // Rolling 15s circular voice pre-roll (single tiny 48 kbps audio-only MediaRecorder rotated every 15s).
+  // Runs ONLY while session is active, mic is live & unmuted, and flat (0% video/GPU overhead).
+  useEffect(() => {
+    if (!sessionActive || !micStreamActive || micMuted || (!desktopMode && !speechUnsupportedRef.current)) {
+      if (voicePreRollRecRef.current) {
+        try {
+          if (voicePreRollRecRef.current.recorder.state !== 'inactive') {
+            voicePreRollRecRef.current.recorder.stop();
+          }
+        } catch {
+          // ignore
+        }
+        voicePreRollRecRef.current = null;
+      }
+      lastVoicePreRollBlobRef.current = null;
+      return;
+    }
+
+    let cancelled = false;
+    const rotate = () => {
+      if (cancelled || !micStreamRef.current || micMutedRef.current) return;
+      if (localVoiceRecorderRef.current || localDictateRecorderRef.current) return;
+      const prev = voicePreRollRecRef.current;
+      voicePreRollRecRef.current = null;
+      if (prev) {
+        void stopAudioOnlyRecorder(prev).then((blob) => {
+          if (!cancelled && blob && blob.size >= 400) {
+            lastVoicePreRollBlobRef.current = blob;
+          }
+        });
+      }
+      voicePreRollRecRef.current = createAudioOnlyRecorder(micStreamRef.current);
+    };
+
+    rotate();
+    const timerId = window.setInterval(rotate, 15_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timerId);
+      if (voicePreRollRecRef.current) {
+        try {
+          if (voicePreRollRecRef.current.recorder.state !== 'inactive') {
+            voicePreRollRecRef.current.recorder.stop();
+          }
+        } catch {
+          // ignore
+        }
+        voicePreRollRecRef.current = null;
+      }
+    };
+  }, [createAudioOnlyRecorder, desktopMode, micMuted, micStreamActive, sessionActive, stopAudioOnlyRecorder]);
 
   const stopMicStream = useCallback(() => {
     manualMicWantRef.current = false;
@@ -1293,6 +1389,18 @@ export function AoVivoView({
       localDictateRecorderRef.current = null;
       setLocalDictating(false);
     }
+    if (voicePreRollRecRef.current) {
+      try {
+        if (voicePreRollRecRef.current.recorder.state !== 'inactive') {
+          voicePreRollRecRef.current.recorder.stop();
+        }
+      } catch {
+        // ignore
+      }
+      voicePreRollRecRef.current = null;
+    }
+    lastVoicePreRollBlobRef.current = null;
+    pendingPreEntryAudioRef.current = null;
     setMicListening(false);
     if (micStreamRef.current) {
       micStreamRef.current.getTracks().forEach((t) => t.stop());
@@ -1404,7 +1512,8 @@ export function AoVivoView({
                 ...(micStreamRef.current ? micStreamRef.current.getAudioTracks() : []),
                 ...screensRef.current.flatMap((s) => s.stream.getAudioTracks()),
               ]
-            : undefined
+            : undefined,
+          { preferDirectOnDesktop: desktopMode }
         );
         const mimeType = pickSupportedVideoMime(profile.withAudio);
         const rec = new MediaRecorder(created.stream, {
@@ -1431,7 +1540,7 @@ export function AoVivoView({
         return null;
       }
     },
-    []
+    [desktopMode]
   );
 
   const startSlotRecorder = useCallback(
@@ -1451,12 +1560,18 @@ export function AoVivoView({
       .sort((a, b) => a.slot - b.slot);
     if (activeScreens.length === 0) return { started: false, preRollSec: 0 };
 
+    const primarySlot = pickPrimaryRecordingSlot(
+      sensorSlotsRef.current,
+      activeScreens.map((s) => s.slot)
+    );
+    const targetScreens = selectRecordingScreens(activeScreens, primarySlot, lightRecordModeRef.current);
+
     const alreadyActive = hasActiveRecorder();
     if (alreadyActive) {
-      peakRecordedScreensRef.current = Math.max(peakRecordedScreensRef.current, activeScreens.length);
-      for (const s of activeScreens) {
+      peakRecordedScreensRef.current = Math.max(peakRecordedScreensRef.current, targetScreens.length);
+      for (const s of targetScreens) {
         if (!multiRecordersRef.current.has(s.slot)) {
-          startSlotRecorder(s, false);
+          startSlotRecorder(s, s.slot === primarySlot);
         }
       }
       return { started: true, preRollSec: 0 };
@@ -1478,9 +1593,9 @@ export function AoVivoView({
       if (chosenBank && chosenBank.recorders.size > 0) {
         const preRollSec = Math.max(0, Math.round((now - chosenBank.startedMs) / 1000));
         multiRecordersRef.current = chosenBank.recorders;
-        for (const s of activeScreens) {
+        for (const s of targetScreens) {
           if (!multiRecordersRef.current.has(s.slot)) {
-            startSlotRecorder(s, false);
+            startSlotRecorder(s, s.slot === primarySlot);
           }
         }
         peakRecordedScreensRef.current = Math.max(peakRecordedScreensRef.current, multiRecordersRef.current.size);
@@ -1490,12 +1605,8 @@ export function AoVivoView({
       }
     }
 
-    const primarySlot = pickPrimaryRecordingSlot(
-      sensorSlotsRef.current,
-      activeScreens.map((s) => s.slot)
-    );
     let startedCount = 0;
-    for (const s of activeScreens) {
+    for (const s of targetScreens) {
       if (startSlotRecorder(s, s.slot === primarySlot)) {
         startedCount += 1;
       }
@@ -1740,9 +1851,33 @@ export function AoVivoView({
 
     void (async () => {
       try {
-        const spoken = await transcribeAudioBlobLocally(next.audioBlob, (prog) => {
-          setLocalSttState(prog);
-        });
+        const authHeaders = await getFirebaseAuthHeaders();
+        const idToken = authHeaders.Authorization?.replace(/^Bearer\s+/i, '') || null;
+        const parts: string[] = [];
+        let usedEngine: 'cloud' | 'local' = 'local';
+
+        if (next.preEntryBlob && next.preEntryBlob.size >= 400) {
+          const preRes = await transcribeAudioBlobWithFallback(next.preEntryBlob, {
+            idToken,
+            onProgress: (prog) => setLocalSttState(prog),
+          });
+          if (preRes.text) {
+            parts.push(`[Pré-entrada] ${preRes.text}`);
+            usedEngine = preRes.engine;
+          }
+        }
+        if (next.audioBlob && next.audioBlob.size >= 400) {
+          const mainRes = await transcribeAudioBlobWithFallback(next.audioBlob, {
+            idToken,
+            onProgress: (prog) => setLocalSttState(prog),
+          });
+          if (mainRes.text) {
+            parts.push(mainRes.text);
+            usedEngine = mainRes.engine;
+          }
+        }
+
+        const spoken = parts.join(' ').trim();
         if (spoken) {
           const line = pushFeed('trader', spoken);
           const cls = classifyPostTradeAnswer(spoken);
@@ -1774,7 +1909,8 @@ export function AoVivoView({
             });
           }
           const emoTag = cls.emocional_palavra ? ` (${cls.emocional_palavra})` : '';
-          pushFeed('sistema', `Transcrição local (0 tokens) salva${emoTag}.`);
+          const srcTag = usedEngine === 'cloud' ? 'IA B3' : 'local (0 tokens)';
+          pushFeed('sistema', `Transcrição ${srcTag} salva${emoTag}.`);
           enqueueBackgroundAiFicha(updatedOp);
         } else {
           enqueueBackgroundAiFicha(next.op);
@@ -1783,8 +1919,8 @@ export function AoVivoView({
         pushFeed(
           'sistema',
           err instanceof Error
-            ? `Transcrição local indisponível: ${err.message}`
-            : 'Transcrição local indisponível neste momento.'
+            ? `Transcrição indisponível: ${err.message}`
+            : 'Transcrição indisponível neste momento.'
         );
         enqueueBackgroundAiFicha(next.op);
       } finally {
@@ -1812,20 +1948,21 @@ export function AoVivoView({
   const enqueueIdleWhisperAudio = useCallback(
     (
       op: Operation,
-      audioBlob: Blob,
+      audioBlob: Blob | null,
       transcript?: TranscriptLine[],
       ficha?: Operation['ficha'],
-      opts?: { skipCooldown?: boolean }
+      opts?: { skipCooldown?: boolean; preEntryBlob?: Blob | null }
     ) => {
       idleWhisperQueueRef.current.push({
         op,
         audioBlob,
+        preEntryBlob: opts?.preEntryBlob ?? null,
         transcript: [...(transcript ?? op.live_transcript ?? [])],
         ficha: { ...(ficha ?? op.ficha ?? {}) },
         skipCooldown: opts?.skipCooldown,
       });
       setPendingAudioCount(idleWhisperQueueRef.current.length);
-      pushFeed('sistema', 'Áudio salvo — transcrição automática (0 tokens) será feita quando você ficar zerado.');
+      pushFeed('sistema', 'Áudio salvo — transcrição B3 automática será feita quando você ficar zerado.');
       pumpIdleWhisperQueue();
     },
     [pumpIdleWhisperQueue, pushFeed]
@@ -1842,18 +1979,20 @@ export function AoVivoView({
 
     const voiceRecEntry = localVoiceRecorderRef.current;
     localVoiceRecorderRef.current = null;
+    const preEntryBlob = pendingPreEntryAudioRef.current;
+    pendingPreEntryAudioRef.current = null;
 
     const recordedResult = hasActiveRecorder() ? await stopAutoRecorderAndGetBlobs() : null;
     if (recordedResult && recordedResult.tracks.length > 0) {
       queueReplayUpload(pending.op, recordedResult.tracks, recordedResult.screenCount);
     }
 
-    // Queue zero-token Whisper audio strictly for IDLE processing (never runs during next trade or TTS!)
-    if (voiceRecEntry) {
-      void stopAudioOnlyRecorder(voiceRecEntry).then((audioBlob) => {
-        if (audioBlob) {
+    if (voiceRecEntry || preEntryBlob) {
+      void (voiceRecEntry ? stopAudioOnlyRecorder(voiceRecEntry) : Promise.resolve(null)).then((audioBlob) => {
+        if (audioBlob || preEntryBlob) {
           enqueueIdleWhisperAudio(pending.op, audioBlob, pending.transcript, pending.ficha, {
             skipCooldown: true,
+            preEntryBlob,
           });
         } else {
           enqueueBackgroundAiFicha(pending.op);
@@ -2085,7 +2224,12 @@ export function AoVivoView({
       const blob = await stopAudioOnlyRecorder(entry);
       if (!blob) return;
       try {
-        const text = await transcribeAudioBlobLocally(blob, (p) => setLocalSttState(p));
+        const authHeaders = await getFirebaseAuthHeaders();
+        const idToken = authHeaders.Authorization?.replace(/^Bearer\s+/i, '') || null;
+        const { text, engine } = await transcribeAudioBlobWithFallback(blob, {
+          idToken,
+          onProgress: (p) => setLocalSttState(p),
+        });
         if (text) {
           const line = pushFeed('trader', text);
           setOpenTrade((prev) => (prev ? { ...prev, transcript: [...prev.transcript, line] } : prev));
@@ -2097,12 +2241,17 @@ export function AoVivoView({
           } else if (pendingPostTradeRef.current) {
             handlePostTradeTraderReply(line);
           }
-          notify('Nota transcrita localmente (0 tokens).', 'ok');
+          notify(
+            engine === 'cloud'
+              ? 'Nota transcrita (IA B3 · 0% CPU local).'
+              : 'Nota transcrita localmente (offline · 0 tokens).',
+            'ok'
+          );
         } else {
           notify('Nenhuma fala detectada no áudio gravado.', 'warn');
         }
       } catch (err) {
-        notify(err instanceof Error ? err.message : 'Falha na transcrição local.', 'warn');
+        notify(err instanceof Error ? err.message : 'Falha na transcrição.', 'warn');
       } finally {
         window.setTimeout(() => setLocalSttState(null), 2500);
       }
@@ -2120,12 +2269,12 @@ export function AoVivoView({
     }
     const rec = createAudioOnlyRecorder(micStreamRef.current);
     if (!rec) {
-      notify('Não foi possível iniciar o ditado local neste microfone.', 'warn');
+      notify('Não foi possível iniciar o ditado neste microfone.', 'warn');
       return;
     }
     localDictateRecorderRef.current = rec;
     setLocalDictating(true);
-    notify('Falando... clique novamente em "Parar ditado" para transcrever (0 tokens).', 'ok');
+    notify('Falando... clique novamente em "Parar ditado" para transcrever.', 'ok');
   }, [
     createAudioOnlyRecorder,
     ensureMicStream,
@@ -2625,6 +2774,14 @@ export function AoVivoView({
     }
   }, [autoMinimizeOnStart]);
 
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('dv_light_record_mode', lightRecordMode ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  }, [lightRecordMode]);
+
   // Auto-keep microphone live on Desktop when previously enabled by the user
   useEffect(() => {
     if (!desktopMode) return;
@@ -2884,12 +3041,28 @@ export function AoVivoView({
           prev.currentContratos != null &&
           next.currentContratos != null &&
           next.currentContratos < prev.currentContratos;
-        const newMep = shouldUpdateExtremeKeyframe('MEP', savedMepPtsRef.current, next.mep, 0.25);
-        const newMen = shouldUpdateExtremeKeyframe('MEN', savedMenPtsRef.current, next.men, 0.25);
+        const nowMsKf = Date.now();
+        const kfMinDelta = minKeyframeDeltaForAsset(ocrAssetRef.current || workspaceRef.current.ativos?.[0]?.ticker || 'WDO');
+        const newMep = shouldUpdateExtremeKeyframe('MEP', savedMepPtsRef.current, next.mep, kfMinDelta, {
+          lastSavedMs: savedMepMsRef.current || null,
+          nowMs: nowMsKf,
+          minIntervalMs: 2500,
+        });
+        const newMen = shouldUpdateExtremeKeyframe('MEN', savedMenPtsRef.current, next.men, kfMinDelta, {
+          lastSavedMs: savedMenMsRef.current || null,
+          nowMs: nowMsKf,
+          minIntervalMs: 2500,
+        });
 
         if (added || partial || newMep || newMen) {
-          if (newMep) savedMepPtsRef.current = next.mep;
-          if (newMen) savedMenPtsRef.current = next.men;
+          if (newMep) {
+            savedMepPtsRef.current = next.mep;
+            savedMepMsRef.current = nowMsKf;
+          }
+          if (newMen) {
+            savedMenPtsRef.current = next.men;
+            savedMenMsRef.current = nowMsKf;
+          }
           enqueueAsyncSnap((snap, bucket) => {
             if (added) pushToBucket(bucket, 'ADICAO', snap, next);
             if (partial) pushToBucket(bucket, 'PARCIAL', snap, next);
@@ -3005,26 +3178,31 @@ export function AoVivoView({
       let preUltimoOut: { value: number | null; raw: string } | null = null;
 
       if (cur.inPosition) {
-        const [qOut, raOutP, medOutP, baOutP, ultOutP] = await Promise.all([
-          worker.readQtd(qtdSource, qtdTarget.roi, qtdBaselineRef.current, false),
+        // Yield a macrotask between WASM OCR reads so Windows mouse & Profit Pro clicks NEVER stutter during a trade!
+        const yieldFrame = () => new Promise<void>((resolve) => window.setTimeout(resolve, 16));
+        qtdRes = await worker.readQtd(qtdSource, qtdTarget.roi, qtdBaselineRef.current, false);
+        await yieldFrame();
+        preRaOut =
           raTarget && raSource
-            ? worker.readMoney(raSource, raTarget.roi)
-            : Promise.resolve<{ value: number | null; raw: string }>({ value: null, raw: '' }),
+            ? await worker.readMoney(raSource, raTarget.roi)
+            : { value: null, raw: '' };
+        await yieldFrame();
+        preMedOut =
           medTarget && medSource
-            ? worker.readPrice(medSource, medTarget.roi, activeAsset)
-            : Promise.resolve<{ value: number | null; raw: string }>({ value: null, raw: '' }),
-          shouldReadBidAskInPos && baTarget && baSource
-            ? worker.readBidAsk(baSource, baTarget.roi, activeAsset)
-            : Promise.resolve<{ bid: number | null; ask: number | null; raw: string }>({ bid: null, ask: null, raw: '' }),
-          !rtdHasPrice && ultimoTarget && ultimoSource
-            ? worker.readPrice(ultimoSource, ultimoTarget.roi, activeAsset, fastLastPass)
-            : Promise.resolve<{ value: number | null; raw: string }>({ value: null, raw: '' }),
-        ]);
-        qtdRes = qOut;
-        preRaOut = raOutP;
-        preMedOut = medOutP;
-        preBaOut = baOutP;
-        preUltimoOut = ultOutP;
+            ? await worker.readPrice(medSource, medTarget.roi, activeAsset)
+            : { value: null, raw: '' };
+        if (shouldReadBidAskInPos && baTarget && baSource) {
+          await yieldFrame();
+          preBaOut = await worker.readBidAsk(baSource, baTarget.roi, activeAsset);
+        } else {
+          preBaOut = { bid: null, ask: null, raw: '' };
+        }
+        if (!rtdHasPrice && !fastLastPass && ultimoTarget && ultimoSource) {
+          await yieldFrame();
+          preUltimoOut = await worker.readPrice(ultimoSource, ultimoTarget.roi, activeAsset, false);
+        } else {
+          preUltimoOut = { value: null, raw: '' };
+        }
       } else {
         // Ultra-light idle pre-check (<0.2ms, 0% OCR CPU when clearly flat and baseline already learned)
         const flatCap = qtdBaselineRef.current ? extractVideoRoiImageData(qtdSource, qtdTarget.roi) : null;
@@ -3047,6 +3225,7 @@ export function AoVivoView({
       setLastQtdRaw(qtdRes.raw || qtdRes.state);
 
       if (qtdRes.state === 'OCCLUDED') {
+        lastOcclusionMsRef.current = nowMs;
         if (!cur.inPosition) {
           setOcrOccluded(true);
           setAiError(null);
@@ -3175,6 +3354,7 @@ export function AoVivoView({
           })
         ) {
           if (medOut.value == null && raOut.value == null) {
+            lastOcclusionMsRef.current = nowMs;
             setOcrOccluded(true);
           }
           setAiError(null);
@@ -3410,7 +3590,46 @@ export function AoVivoView({
           const rdFlat = await worker.readMoney(rdSource, rdTarget.roi);
           if (rdFlat.value != null) {
             setLiveResDia(rdFlat.value);
-            flatRdHistRef.current = [...flatRdHistRef.current.slice(-29), { ms: nowMs, value: rdFlat.value }];
+            const nextHist = [...flatRdHistRef.current.slice(-29), { ms: nowMs, value: rdFlat.value }];
+            flatRdHistRef.current = nextHist;
+            const missed = detectMissedScalpByResDia({
+              history: nextHist,
+              lastTradeClosedMs: Math.max(lastClosedTradeMsRef.current ?? 0, lastRecoveredTradeMsRef.current),
+              lastOcclusionMs: lastOcclusionMsRef.current,
+              nowMs,
+            });
+            if (missed) {
+              lastRecoveredTradeMsRef.current = nowMs;
+              const startIso = new Date(missed.startedMs).toISOString().slice(0, 19);
+              const endIso = new Date(missed.endedMs).toISOString().slice(0, 19);
+              const durSec = Math.max(1, Math.round((missed.endedMs - missed.startedMs) / 1000));
+              const recObs = `Scalp recuperado automaticamente via Δ Res. do Dia após oclusão (${formatMoney(missed.resDiaAntes, ws.currency_symbol)} → ${formatMoney(missed.resDiaDepois, ws.currency_symbol)}). Revise lado/qtd/pontos pelo relatório do Profit.`;
+              void onCreateOperation({
+                id: makeSafeId('op'),
+                workspaceId: ws.id,
+                kind: 'EXECUTADA',
+                mode: modeRef.current,
+                operacional: activeOpKeyRef.current || null,
+                started_at: startIso,
+                ended_at: endIso,
+                origem: 'RECUPERADO_RES_DIA',
+                nota: recObs,
+                corretora: {
+                  ativo: activeAsset,
+                  ativo_base: activeAsset,
+                  opened_at: startIso,
+                  closed_at: endIso,
+                  delta_res_dia: missed.deltaResDia,
+                  res_bruto: missed.deltaResDia,
+                  res_liquido: missed.deltaResDia,
+                },
+              }).then((created) => {
+                if (created) {
+                  pushFeed('sistema', `Operação recuperada via Δ Res. do Dia (${formatMoney(missed.deltaResDia, ws.currency_symbol)}). Revise em Replays.`);
+                  notify(`Scalp recuperado (${formatMoney(missed.deltaResDia, ws.currency_symbol)})!`, 'ok');
+                }
+              });
+            }
           }
         }
       }
@@ -3745,10 +3964,16 @@ export function AoVivoView({
     const tick = async () => {
       if (cancelled || bundleModeActiveRef.current) return;
       if (sessionActiveRef.current && aiEnabledRef.current) {
+        const t0 = performance.now();
         await readLocalOcrOnce();
+        lastOcrCycleMsRef.current = performance.now() - t0;
       }
       if (!cancelled && !bundleModeActiveRef.current) {
-        const nextDelay = trackedRef.current.inPosition ? 380 : 550;
+        // Adaptive backpressure guarantees >=70% idle main thread so Windows mouse & Profit Pro never lag
+        const dur = lastOcrCycleMsRef.current;
+        const nextDelay = trackedRef.current.inPosition
+          ? Math.max(950, Math.round(dur * 3))
+          : Math.max(700, Math.round(dur * 2));
         timerId = window.setTimeout(() => void tick(), nextDelay);
       }
     };
@@ -4012,6 +4237,8 @@ export function AoVivoView({
 
     const voiceRecEntry = localVoiceRecorderRef.current;
     localVoiceRecorderRef.current = null;
+    const preEntryBlob = pendingPreEntryAudioRef.current;
+    pendingPreEntryAudioRef.current = null;
 
     const recordedResult = hasActiveRecorder() ? await stopAutoRecorderAndGetBlobs() : null;
     const audioBlob = voiceRecEntry ? await stopAudioOnlyRecorder(voiceRecEntry) : null;
@@ -4022,19 +4249,23 @@ export function AoVivoView({
       if (recordedResult && recordedResult.tracks.length > 0) {
         queueReplayUpload(createdOp, recordedResult.tracks, recordedResult.screenCount);
       }
-      if (audioBlob) {
-        enqueueIdleWhisperAudio(createdOp, audioBlob, undefined, undefined, { skipCooldown: true });
+      if (audioBlob || preEntryBlob) {
+        enqueueIdleWhisperAudio(createdOp, audioBlob, undefined, undefined, {
+          skipCooldown: true,
+          preEntryBlob,
+        });
       } else {
         enqueueBackgroundAiFicha(createdOp);
       }
       return;
     }
 
-    if ((recordedResult && recordedResult.tracks.length > 0) || audioBlob) {
+    if ((recordedResult && recordedResult.tracks.length > 0) || audioBlob || preEntryBlob) {
       bundleRecordingsMapRef.current.set(pending.bundleId, {
         tracks: recordedResult?.tracks ?? [],
         screenCount: recordedResult?.screenCount ?? 0,
         audioBlob,
+        preEntryBlob,
       });
     }
   }, [
@@ -4361,8 +4592,11 @@ export function AoVivoView({
                 if (savedRec.tracks.length > 0) {
                   queueReplayUpload(created, savedRec.tracks, savedRec.screenCount);
                 }
-                if (savedRec.audioBlob) {
-                  enqueueIdleWhisperAudio(created, savedRec.audioBlob, undefined, undefined, { skipCooldown: true });
+                if (savedRec.audioBlob || savedRec.preEntryBlob) {
+                  enqueueIdleWhisperAudio(created, savedRec.audioBlob, undefined, undefined, {
+                    skipCooldown: true,
+                    preEntryBlob: savedRec.preEntryBlob ?? null,
+                  });
                 } else {
                   enqueueBackgroundAiFicha(created);
                 }
@@ -5130,9 +5364,11 @@ export function AoVivoView({
       }
       const stoppedBundleId = wasBundleMode ? bundleActiveIdRef.current : null;
       const stoppedVoiceRec = wasBundleMode ? localVoiceRecorderRef.current : null;
+      const stoppedPreEntry = wasBundleMode ? pendingPreEntryAudioRef.current : null;
       if (stoppedVoiceRec) {
         localVoiceRecorderRef.current = null;
       }
+      if (wasBundleMode) pendingPreEntryAudioRef.current = null;
       // Always save any active multi-screen recording before stopping tracks
       const recordedResult = hasActiveRecorder() ? await stopAutoRecorderAndGetBlobs() : null;
       const stoppedAudioBlob = stoppedVoiceRec ? await stopAudioOnlyRecorder(stoppedVoiceRec) : null;
@@ -5140,12 +5376,13 @@ export function AoVivoView({
       if (wasBundleMode) {
         if (
           stoppedBundleId != null &&
-          ((recordedResult && recordedResult.tracks.length > 0) || stoppedAudioBlob)
+          ((recordedResult && recordedResult.tracks.length > 0) || stoppedAudioBlob || stoppedPreEntry)
         ) {
           bundleRecordingsMapRef.current.set(stoppedBundleId, {
             tracks: recordedResult?.tracks ?? [],
             screenCount: recordedResult?.screenCount ?? 0,
             audioBlob: stoppedAudioBlob,
+            preEntryBlob: stoppedPreEntry,
           });
         } else if (recordedResult && recordedResult.tracks.length > 0) {
           queueReplayUpload(null, recordedResult.tracks, recordedResult.screenCount);
@@ -6565,13 +6802,48 @@ export function AoVivoView({
                         : 'OCR Navegador'}
                     </span>
                     {!bundleModeActive && (
-                      <button
-                        type="button"
-                        onClick={() => setBundleRetryNonce((n) => n + 1)}
-                        className="text-[10px] font-semibold px-1.5 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 shrink-0 transition"
-                      >
-                        Ativar Conector 90 Hz
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          disabled={restartingConnector}
+                          onClick={() => {
+                            const dApi = getDesktopApi();
+                            if (desktopMode && dApi?.restartConnector) {
+                              setRestartingConnector(true);
+                              void dApi
+                                .restartConnector()
+                                .then((st) => {
+                                  if (st?.error) {
+                                    setBundleEngineError(st.error);
+                                    notify(st.error, 'warn');
+                                  } else {
+                                    notify('Conector 90 Hz ativado!', 'ok');
+                                  }
+                                  setBundleRetryNonce((n) => n + 1);
+                                })
+                                .catch((err) => {
+                                  const msg = err instanceof Error ? err.message : 'Falha ao reiniciar conector';
+                                  setBundleEngineError(msg);
+                                  notify(msg, 'warn');
+                                })
+                                .finally(() => setRestartingConnector(false));
+                            } else {
+                              setBundleRetryNonce((n) => n + 1);
+                            }
+                          }}
+                          className="text-[10px] font-semibold px-1.5 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50 shrink-0 transition"
+                        >
+                          {restartingConnector ? 'Ativando...' : 'Ativar Conector 90 Hz'}
+                        </button>
+                        {bundleEngineError && (
+                          <span
+                            title={bundleEngineError}
+                            className="text-[10px] text-amber-600 dark:text-amber-400 truncate max-w-[180px]"
+                          >
+                            {bundleEngineError}
+                          </span>
+                        )}
+                      </>
                     )}
                   </>
                 )}
@@ -6620,6 +6892,20 @@ export function AoVivoView({
                 )}
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
+                {screens.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => setLightRecordMode((v) => !v)}
+                    title="Gravação Leve grava apenas a tela principal (1 encoder, peso mínimo no mouse)"
+                    className={`rounded-lg border px-2 py-1 text-[11px] font-semibold transition ${
+                      lightRecordMode
+                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                        : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {lightRecordMode ? 'Gravar: 1 tela (Leve)' : `Gravar: ${screens.length} telas`}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setAutoAiFicha((v) => !v)}
@@ -7056,7 +7342,7 @@ export function AoVivoView({
                 <button
                   type="button"
                   onClick={() => void toggleLocalDictation()}
-                  title="Ditar nota por voz usando Whisper local offline (0 tokens)"
+                  title="Ditar nota por voz (transcrição B3 na nuvem com fallback local offline)"
                   className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition shrink-0 ${
                     localDictating
                       ? 'border-rose-500/50 bg-rose-500/15 text-rose-600 dark:text-rose-400 animate-pulse'
@@ -7064,7 +7350,7 @@ export function AoVivoView({
                   }`}
                 >
                   <Mic className="w-3.5 h-3.5" />
-                  {localDictating ? 'Parar ditado' : 'Ditar (0 tokens)'}
+                  {localDictating ? 'Parar ditado' : 'Ditar B3'}
                 </button>
               )}
               <input

@@ -7,6 +7,7 @@ import {
   detectPillSide,
   detectQtdOpenSignal,
   detectRedText,
+  detectMissedScalpByResDia,
   isBoletaRowOccludedBuffer,
   isLikelyWhiteOccludedFrame,
   normPosRaw,
@@ -103,6 +104,84 @@ describe('profitOcr', () => {
     const rightCov = isBoletaRowOccludedBuffer(rightChrome, base);
     assert.equal(rightCov.occluded, true);
     assert.equal(rightCov.leftDiff, 0);
+
+    // Neighbor window grazing ONLY the outermost 12% right edge (x >= 142) must NOT freeze the boleta
+    const edgeGraze = makeSolidBuffer(160, 24, 24, 28, 34);
+    for (let y = 0; y < 24; y++) {
+      for (let x = 142; x < 160; x++) {
+        const idx = (y * 160 + x) * 4;
+        edgeGraze.data[idx] = 250;
+        edgeGraze.data[idx + 1] = 250;
+        edgeGraze.data[idx + 2] = 250;
+      }
+    }
+    assert.equal(isBoletaRowOccludedBuffer(edgeGraze, base).occluded, false);
+  });
+
+  it('recovers missed scalp from stable Δ Res. do Dia only after recent occlusion with no trade closed in between', () => {
+    const recovered = detectMissedScalpByResDia({
+      history: [
+        { ms: 10_000, value: 0 },
+        { ms: 13_000, value: 0 },
+        { ms: 20_000, value: 177.28 },
+        { ms: 23_000, value: 177.28 },
+      ],
+      lastTradeClosedMs: 5_000,
+      lastOcclusionMs: 16_000,
+      nowMs: 24_000,
+    });
+    assert.ok(recovered);
+    assert.equal(recovered?.resDiaAntes, 0);
+    assert.equal(recovered?.resDiaDepois, 177.28);
+    assert.equal(recovered?.deltaResDia, 177.28);
+
+    // Rejected if no occlusion occurred
+    assert.equal(
+      detectMissedScalpByResDia({
+        history: [
+          { ms: 10_000, value: 0 },
+          { ms: 13_000, value: 0 },
+          { ms: 20_000, value: 177.28 },
+          { ms: 23_000, value: 177.28 },
+        ],
+        lastTradeClosedMs: 5_000,
+        lastOcclusionMs: 0,
+        nowMs: 24_000,
+      }),
+      null
+    );
+
+    // Rejected if a trade was already closed after the pre-jump baseline
+    assert.equal(
+      detectMissedScalpByResDia({
+        history: [
+          { ms: 10_000, value: 0 },
+          { ms: 13_000, value: 0 },
+          { ms: 20_000, value: 177.28 },
+          { ms: 23_000, value: 177.28 },
+        ],
+        lastTradeClosedMs: 15_000,
+        lastOcclusionMs: 16_000,
+        nowMs: 24_000,
+      }),
+      null
+    );
+
+    // Rejected on noisy unstable OCR readings
+    assert.equal(
+      detectMissedScalpByResDia({
+        history: [
+          { ms: 10_000, value: 0 },
+          { ms: 13_000, value: 0 },
+          { ms: 20_000, value: 177.28 },
+          { ms: 23_000, value: 120.0 },
+        ],
+        lastTradeClosedMs: 5_000,
+        lastOcclusionMs: 16_000,
+        nowMs: 24_000,
+      }),
+      null
+    );
   });
 
   it('rejects unconfirmed flat->open reads when Médio is R$0/null and Res. Aberto is R$0/null', () => {

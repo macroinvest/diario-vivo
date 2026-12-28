@@ -311,6 +311,9 @@ export function isBoletaRowOccludedBuffer(
   const totalPx = Math.max(1, width * height);
   const wide = isWideBoletaRow(width, height);
   const cutL = wide ? Math.max(24, Math.round(width * 0.44)) : 0;
+  // Ignore the outermost 12% on the right edge so a neighboring white window grazing the border
+  // never falsely freezes a live Profit boleta as OCCLUDED.
+  const rightEnd = wide ? Math.max(cutL + 1, Math.round(width * 0.88)) : width;
 
   let diffAll = 0;
   let diffLeft = 0;
@@ -351,7 +354,7 @@ export function isBoletaRowOccludedBuffer(
         if (x < cutL) {
           leftTotal++;
           if (changed) diffLeft++;
-        } else {
+        } else if (x < rightEnd) {
           rightTotal++;
           rightLumaSum += cLuma;
           baseRightLumaSum += bLuma;
@@ -370,7 +373,7 @@ export function isBoletaRowOccludedBuffer(
     const baseRightMeanLuma = rightTotal > 0 ? baseRightLumaSum / rightTotal : 0;
     const rightWindowCovered =
       baseMeanLuma < 105 &&
-      (rightBrightRatio >= 0.28 || (baseRightMeanLuma < 85 && rightMeanLuma >= 158));
+      (rightBrightRatio >= 0.16 || (baseRightMeanLuma < 85 && rightMeanLuma >= 158));
     return { occluded: leftDiff >= 0.45 || rightWindowCovered, ratioFull, leftDiff };
   }
   const meanLuma = lumaSum / totalPx;
@@ -378,6 +381,61 @@ export function isBoletaRowOccludedBuffer(
   const occluded =
     (ratioFull >= 0.82 && meanLuma > 125) || (baseMeanLuma < 105 && fullBrightRatio >= 0.2);
   return { occluded, ratioFull, leftDiff: ratioFull };
+}
+
+/**
+ * Safety net for ultra-fast scalps missed during temporary boleta occlusion.
+ * Requires >= 2 stable flat Res. do Dia readings before AND >= 2 stable readings after,
+ * recent occlusion, no trade closed in between, and |delta| >= minDeltaMoney.
+ */
+export function detectMissedScalpByResDia(params: {
+  history: Array<{ ms: number; value: number }>;
+  lastTradeClosedMs: number;
+  lastOcclusionMs: number;
+  nowMs: number;
+  minDeltaMoney?: number;
+  occlusionWindowMs?: number;
+}): {
+  resDiaAntes: number;
+  resDiaDepois: number;
+  deltaResDia: number;
+  startedMs: number;
+  endedMs: number;
+} | null {
+  const {
+    history,
+    lastTradeClosedMs,
+    lastOcclusionMs,
+    nowMs,
+    minDeltaMoney = 1.0,
+    occlusionWindowMs = 60_000,
+  } = params;
+  if (!history || history.length < 4) return null;
+  if (lastOcclusionMs <= 0 || nowMs - lastOcclusionMs > occlusionWindowMs) return null;
+
+  const after = history.slice(-2);
+  if (Math.abs(after[1].value - after[0].value) > 0.5) return null;
+  const currVal = after[1].value;
+
+  // Walk backward to find the latest stable pair matching a different value BEFORE the jump
+  for (let i = history.length - 3; i >= 1; i--) {
+    const p1 = history[i - 1];
+    const p2 = history[i];
+    if (Math.abs(p2.value - p1.value) > 0.5) continue;
+    const prevVal = p2.value;
+    const delta = Math.round((currVal - prevVal) * 100) / 100;
+    if (Math.abs(delta) < minDeltaMoney) return null;
+    if (lastTradeClosedMs >= p2.ms) return null;
+    if (lastOcclusionMs < p2.ms - 5000 || lastOcclusionMs > after[1].ms + 5000) return null;
+    return {
+      resDiaAntes: prevVal,
+      resDiaDepois: currVal,
+      deltaResDia: delta,
+      startedMs: p2.ms,
+      endedMs: after[1].ms,
+    };
+  }
+  return null;
 }
 
 /**

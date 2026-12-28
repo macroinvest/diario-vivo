@@ -15,6 +15,7 @@ import {
   pickPrimaryRecordingSlot,
   PRIMARY_RECORD_BITRATE,
   PRIMARY_RECORD_FPS,
+  selectRecordingScreens,
   shouldUseDirectTrackForRecording,
 } from './multiScreenCapture.ts';
 import { makeSlotVideoKey, parseSlotVideoKey } from '../services/videoStore.ts';
@@ -160,5 +161,62 @@ describe('multiScreenCapture', () => {
       }),
       true
     );
+  });
+
+  it('allows direct track cloning on Electron when frameRate is unset and selects 1 screen in light mode', () => {
+    assert.equal(
+      shouldUseDirectTrackForRecording({
+        hasPrivacy: false,
+        trackReady: true,
+        srcW: 1920,
+        srcH: 1080,
+        maxWidth: 1920,
+        maxHeight: 1080,
+        trackFps: null,
+        targetFps: 10,
+        preferDirectOnDesktop: true,
+      }),
+      true
+    );
+    assert.equal(
+      shouldUseDirectTrackForRecording({
+        hasPrivacy: false,
+        trackReady: true,
+        srcW: 1920,
+        srcH: 1080,
+        maxWidth: 1920,
+        maxHeight: 1080,
+        trackFps: 60,
+        targetFps: 10,
+        preferDirectOnDesktop: true,
+      }),
+      false
+    );
+    assert.equal(
+      shouldUseDirectTrackForRecording({
+        hasPrivacy: true,
+        trackReady: true,
+        srcW: 1920,
+        srcH: 1080,
+        maxWidth: 1920,
+        maxHeight: 1080,
+        trackFps: null,
+        targetFps: 10,
+        preferDirectOnDesktop: true,
+      }),
+      false
+    );
+
+    const four = [
+      { slot: 1 as const, id: 's1' },
+      { slot: 2 as const, id: 's2' },
+      { slot: 3 as const, id: 's3' },
+      { slot: 4 as const, id: 's4' },
+    ];
+    assert.deepEqual(
+      selectRecordingScreens(four, 2, true),
+      [{ slot: 2, id: 's2' }]
+    );
+    assert.equal(selectRecordingScreens(four, 2, false).length, 4);
   });
 });

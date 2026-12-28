@@ -801,12 +801,18 @@ export class LocalOcrWorker {
     if (!cap) return { state: 'UNKNOWN', qty: null, raw: 'NO_VIDEO', diffRatio: 0, pillSide: null };
 
     const wide = isWideBoletaRow(cap.width, cap.height);
+    const rightSlice =
+      wide && cap.width - Math.round(cap.width * 0.56) >= 44 ? sliceCanvasRight(cap.canvas, 0.56) : null;
+    const rCanvas = rightSlice ? rightSlice.canvas : cap.canvas;
+    const rData = rightSlice ? rightSlice.imageData : cap.imageData;
+    const pillSide = detectPillSide(rData);
+
     const occ = isBoletaRowOccludedBuffer(cap.imageData, baseline);
-    if (occ.occluded) {
+    if (occ.occluded && pillSide === null) {
       return { state: 'OCCLUDED', qty: null, raw: 'OCCLUDED', diffRatio: occ.ratioFull, pillSide: null };
     }
     // Fast-path: pixel-diff < 0.6% against ZERADO baseline -> instant ZERADO with ZERO OCR CPU!
-    if (baseline && occ.ratioFull < 0.006) {
+    if (baseline && occ.ratioFull < 0.006 && pillSide === null) {
       return { state: 'ZERADO', qty: 0, raw: '-', diffRatio: occ.ratioFull, pillSide: null };
     }
 
@@ -817,13 +823,7 @@ export class LocalOcrWorker {
       return { ...cached, diffRatio: occ.ratioFull };
     }
 
-    const rightSlice =
-      wide && cap.width - Math.round(cap.width * 0.56) >= 44 ? sliceCanvasRight(cap.canvas, 0.56) : null;
-    const rCanvas = rightSlice ? rightSlice.canvas : cap.canvas;
-    const rData = rightSlice ? rightSlice.imageData : cap.imageData;
-
     const stats = computeLumaStats(rData);
-    const pillSide = detectPillSide(rData);
 
     if (pillSide === null && stats.pmax < 105 && stats.mean < 75) {
       const zeroRes: QtdOcrReading = { state: 'ZERADO', qty: 0, raw: '-', diffRatio: occ.ratioFull, pillSide };

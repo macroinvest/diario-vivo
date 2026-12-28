@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   estimateKeyframeAuditTokens,
+  minKeyframeDeltaForAsset,
   pickPreEntryFrame,
   selectBestAuditKeyframes,
   shouldUpdateExtremeKeyframe,
@@ -38,7 +39,7 @@ describe('tradeKeyframes', () => {
     assert.equal(pickPreEntryFrame([], 11000, 4000), null);
   });
 
-  it('updates MEP/MEN extremes only when meaningful delta is reached', () => {
+  it('updates MEP/MEN extremes only when meaningful delta and cooldown interval are reached', () => {
     assert.equal(shouldUpdateExtremeKeyframe('MEP', null, 0.5), true);
     assert.equal(shouldUpdateExtremeKeyframe('MEP', null, 0), false);
     assert.equal(shouldUpdateExtremeKeyframe('MEP', 1.0, 1.1), false);
@@ -48,6 +49,19 @@ describe('tradeKeyframes', () => {
     assert.equal(shouldUpdateExtremeKeyframe('MEN', null, 0), false);
     assert.equal(shouldUpdateExtremeKeyframe('MEN', -1.0, -1.1), false);
     assert.equal(shouldUpdateExtremeKeyframe('MEN', -1.0, -1.5), true);
+
+    assert.equal(minKeyframeDeltaForAsset('WDOFUT'), 1.5);
+    assert.equal(minKeyframeDeltaForAsset('WINFUT'), 30);
+    // Blocked inside 2500ms cooldown even with large delta
+    assert.equal(
+      shouldUpdateExtremeKeyframe('MEP', 1.5, 4.0, 1.5, { lastSavedMs: 10_000, nowMs: 11_800, minIntervalMs: 2500 }),
+      false
+    );
+    // Allowed once cooldown elapses and delta >= 1.5
+    assert.equal(
+      shouldUpdateExtremeKeyframe('MEP', 1.5, 3.0, 1.5, { lastSavedMs: 10_000, nowMs: 12_600, minIntervalMs: 2500 }),
+      true
+    );
   });
 
   it('deduplicates moments, keeps strongest extremes, caps at 6, and sorts chronologically', () => {

@@ -50,6 +50,26 @@ function getAiClient(): GoogleGenAI {
   return _aiClient;
 }
 
+let _audioAiClient: GoogleGenAI | null = null;
+let _audioAiClientKey: string | null = null;
+
+// Pre-recorded audio transcription (gemini-3.5-transcribe) requires v1beta on @google/genai >= 3.0.
+function getAudioAiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY não está configurada no ambiente do servidor.');
+  }
+  if (!_audioAiClient || _audioAiClientKey !== apiKey) {
+    _audioAiClient = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+    _audioAiClientKey = apiKey;
+  }
+  return _audioAiClient;
+}
+
 const GOOGLE_CERTS_URL =
   'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
 let _certsCache: Record<string, string> | null = null;
@@ -1095,6 +1115,69 @@ app.post('/api/ai/read-profit-report-row', async (req: Request, res: Response) =
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Falha na leitura visual do relatório do Profit.';
+    res.status(500).json({ error: message });
+  }
+});
+
+const ALLOWED_AUDIO_MIMES = new Set([
+  'audio/webm',
+  'audio/ogg',
+  'audio/wav',
+  'audio/mp3',
+  'audio/mpeg',
+  'audio/mp4',
+  'audio/m4a',
+  'audio/aac',
+]);
+
+const B3_TRANSCRIBE_PROMPT = `Transcreva exatamente o que foi falado em português brasileiro (PT-BR).
+O áudio é o relato operacional de um trader de mini dólar / mini índice na B3.
+Considere corretamente jargões de pregão quando falados: WDO, WIN, DOL, IND, exaustão, lotão, escora, absorção, VAP, VWAP, ajuste, PTEC, parcial, stop, alvo, caixote, na pedra, zerado, compra, venda, médio, MEP, MEN, fluxo, agressão, times and trades, book, pullback, rompimento, falsa quebra, gatilho, contexto, viés, defesa.
+Retorne APENAS o texto transcrito, sem comentários, sem aspas, sem prefixos. Se houver apenas silêncio ou ruído sem fala clara, retorne string vazia.`;
+
+// 8. Low-CPU Cloud Audio Transcription (gemini-3.5-transcribe, v1beta) with B3 PT-BR glossary
+app.post('/api/ai/transcribe-audio', async (req: Request, res: Response) => {
+  try {
+    const body = (req.body ?? {}) as { audioBase64?: unknown; mimeType?: unknown };
+    const rawBase64 = typeof body.audioBase64 === 'string' ? body.audioBase64.trim() : '';
+    const rawMime = typeof body.mimeType === 'string' ? body.mimeType.split(';')[0].trim().toLowerCase() : 'audio/webm';
+
+    if (!rawBase64 || rawBase64.length < 200) {
+      res.status(400).json({ error: 'Áudio não enviado ou vazio.' });
+      return;
+    }
+    // Cap decoded size at ~6 MB (well above 90s @ 48 kbps Opus = ~540 KB)
+    if (rawBase64.length > 8_200_000 || !/^[A-Za-z0-9+/=\r\n]+$/.test(rawBase64)) {
+      res.status(400).json({ error: 'Formato ou tamanho de áudio inválido.' });
+      return;
+    }
+    if (!ALLOWED_AUDIO_MIMES.has(rawMime)) {
+      res.status(400).json({ error: 'Formato de áudio não suportado.' });
+      return;
+    }
+
+    const cleanBase64 = rawBase64.replace(/\s+/g, '');
+    const audioAi = getAudioAiClient();
+    const interaction = await audioAi.interactions.create({
+      model: 'gemini-3.5-transcribe',
+      input: [
+        {
+          type: 'audio',
+          data: cleanBase64,
+          mime_type: rawMime,
+        },
+        {
+          type: 'text',
+          text: B3_TRANSCRIBE_PROMPT,
+        },
+      ],
+      store: false,
+    });
+
+    const text = String(interaction.output_text ?? '').trim();
+    res.json({ text, model: 'gemini-3.5-transcribe' });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Falha ao transcrever áudio.';
     res.status(500).json({ error: message });
   }
 });

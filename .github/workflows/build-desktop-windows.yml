@@ -9,7 +9,7 @@ on:
       app_version:
         description: 'Versão do instalador (ex: 1.0.0, 1.0.1 — deixe vazio para usar a do package.json)'
         required: false
-        default: '1.0.13'
+        default: '1.0.14'
         type: string
       publish_release:
         description: 'Publicar Release no GitHub para ativar Auto-Update?'

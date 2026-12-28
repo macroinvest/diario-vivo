@@ -257,6 +257,20 @@ export function captureFrameAsJpegAsync(
   });
 }
 
+/**
+ * Selects which active screens should be recorded. In light mode, records strictly the primary
+ * operational screen so entering a trade runs 1 encoder instead of up to 4 simultaneous encoders.
+ */
+export function selectRecordingScreens<T extends { slot: 1 | 2 | 3 | 4 }>(
+  activeScreens: T[],
+  primarySlot: 1 | 2 | 3 | 4,
+  lightMode: boolean
+): T[] {
+  if (!lightMode || activeScreens.length <= 1) return activeScreens;
+  const primary = activeScreens.find((s) => s.slot === primarySlot);
+  return [primary ?? activeScreens[0]];
+}
+
 export function shouldUseDirectTrackForRecording(params: {
   hasPrivacy: boolean;
   trackReady: boolean;
@@ -266,18 +280,34 @@ export function shouldUseDirectTrackForRecording(params: {
   maxHeight: number;
   trackFps?: number | null;
   targetFps: number;
+  preferDirectOnDesktop?: boolean;
 }): boolean {
-  const { hasPrivacy, trackReady, srcW, srcH, maxWidth, maxHeight, trackFps, targetFps } = params;
+  const {
+    hasPrivacy,
+    trackReady,
+    srcW,
+    srcH,
+    maxWidth,
+    maxHeight,
+    trackFps,
+    targetFps,
+    preferDirectOnDesktop = false,
+  } = params;
   if (hasPrivacy || !trackReady) return false;
   if (srcW > maxWidth || srcH > maxHeight) return false;
-  // Only bypass FPS throttling if the OS capture track is confirmed to be within targetFps (+3 headroom).
-  // Otherwise Windows WGC 30-60 FPS tracks would multiply 4-screen Full HD encoder load by 4-7x!
-  return typeof trackFps === 'number' && Number.isFinite(trackFps) && trackFps > 0 && trackFps <= targetFps + 3;
+  const hasValidFps = typeof trackFps === 'number' && Number.isFinite(trackFps) && trackFps > 0;
+  if (preferDirectOnDesktop) {
+    // Electron desktopCapturer already applies resolution & FPS constraints in native C++.
+    // Allow direct track clone whenever frameRate is unset/null; reject only if explicitly far above target.
+    return !hasValidFps || trackFps <= targetFps + 10;
+  }
+  // Browser tab/screen capture: only bypass FPS throttling when confirmed within targetFps (+3 headroom).
+  return hasValidFps && trackFps <= targetFps + 3;
 }
 
 /**
  * Creates a crisp, dedicated MediaStream for a SINGLE monitor at its target
- * resolution and FPS (e.g. 1920x1080 @ 16fps for boleta, 1920x1080 @ 8fps for aux).
+ * resolution and FPS (e.g. 1920x1080 @ 10fps for boleta, 1280x720 @ 4fps for aux).
  * Applies privacy masks strictly when configured for that slot.
  * Attaches mixed mic/system audio ONLY when profile.withAudio is true.
  */
@@ -286,7 +316,8 @@ export function createSingleScreenRecordingStream(
   rawStream: MediaStream,
   rois: SensorRoiRect[],
   profile: ScreenRecordingProfile,
-  getAudioTracks?: () => MediaStreamTrack[]
+  getAudioTracks?: () => MediaStreamTrack[],
+  options?: { preferDirectOnDesktop?: boolean }
 ): { stream: MediaStream; resolution: string; syncAudioTracks: () => void; cleanup: () => void } {
   const hasPrivacy = rois.some((r) => r.kind === 'privacidade');
   const videoTrack = rawStream.getVideoTracks()[0];
@@ -306,6 +337,7 @@ export function createSingleScreenRecordingStream(
     maxHeight: profile.maxHeight,
     trackFps: typeof settings.frameRate === 'number' ? settings.frameRate : null,
     targetFps: profile.fps,
+    preferDirectOnDesktop: Boolean(options?.preferDirectOnDesktop),
   });
 
   let cleanupCanvas: () => void = () => undefined;

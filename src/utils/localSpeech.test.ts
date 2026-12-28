@@ -5,6 +5,7 @@ import {
   computeAudioRms,
   formatMicDeviceLabel,
   hasAudibleSpeech,
+  normalizePcmForWhisper,
   pickPreferredMicDeviceId,
 } from './localSpeech.ts';
 
@@ -47,5 +48,30 @@ describe('localSpeech', () => {
     assert.equal(pickPreferredMicDeviceId(devices, null), '');
     assert.equal(formatMicDeviceLabel('', 0), 'Microfone 1');
     assert.equal(formatMicDeviceLabel('Headset HyperX Cloud', 1), 'Headset HyperX Cloud');
+  });
+
+  it('normalizes quiet PCM speech for Whisper while capping gain on noise and stripping DC offset', () => {
+    const quiet = new Float32Array(16_000);
+    for (let i = 0; i < quiet.length; i++) {
+      quiet[i] = 0.25 + Math.sin(i * 0.15) * 0.12; // heavy DC offset + quiet voice
+    }
+    const norm = normalizePcmForWhisper(quiet);
+    let peak = 0;
+    let sum = 0;
+    for (let i = 2000; i < norm.length; i++) {
+      peak = Math.max(peak, Math.abs(norm[i]));
+      sum += norm[i];
+    }
+    const mean = sum / (norm.length - 2000);
+    assert.ok(Math.abs(mean) < 0.02, `expected DC offset removed, got mean=${mean}`);
+    assert.ok(peak > 0.7 && peak <= 1.0, `expected normalized peak near 0.85, got ${peak}`);
+
+    // Pure ultra-quiet noise must not explode above 8x gain
+    const tiny = new Float32Array(1600);
+    for (let i = 0; i < tiny.length; i++) tiny[i] = Math.sin(i * 0.2) * 0.005;
+    const normTiny = normalizePcmForWhisper(tiny);
+    let tinyPeak = 0;
+    for (let i = 0; i < normTiny.length; i++) tinyPeak = Math.max(tinyPeak, Math.abs(normTiny[i]));
+    assert.ok(tinyPeak <= 0.05, `expected capped gain on tiny noise, got ${tinyPeak}`);
   });
 });

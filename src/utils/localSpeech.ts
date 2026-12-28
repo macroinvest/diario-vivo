@@ -74,6 +74,56 @@ export function hasAudibleSpeech(
 }
 
 /**
+ * Prepares mono 16 kHz PCM for Whisper inference:
+ *  1. Applies a gentle 1-pole high-pass filter (~80 Hz) to cut DC offset and desk/fan rumble.
+ *  2. Normalizes quiet microphone clips up to targetPeak (default 0.85) with gain capped at maxGain (8x)
+ *     so low-volume speech is clear without amplifying background silence.
+ */
+export function normalizePcmForWhisper(
+  samples: Float32Array,
+  options?: { sampleRate?: number; targetPeak?: number; maxGain?: number }
+): Float32Array {
+  const n = samples?.length ?? 0;
+  if (n === 0) return new Float32Array(0);
+
+  const sampleRate = options?.sampleRate ?? WHISPER_TARGET_SAMPLE_RATE;
+  const targetPeak = options?.targetPeak ?? 0.85;
+  const maxGain = options?.maxGain ?? 8.0;
+
+  // 1-pole high-pass filter (~80 Hz cutoff)
+  const rc = 1 / (2 * Math.PI * 80);
+  const dt = 1 / Math.max(1000, sampleRate);
+  const alpha = rc / (rc + dt);
+
+  const out = new Float32Array(n);
+  let prevX = samples[0] || 0;
+  let prevY = 0;
+  let peak = 0;
+
+  for (let i = 0; i < n; i++) {
+    const x = Number.isFinite(samples[i]) ? samples[i] : 0;
+    const y = alpha * (prevY + x - prevX);
+    prevX = x;
+    prevY = y;
+    out[i] = y;
+    const absY = Math.abs(y);
+    if (absY > peak) peak = absY;
+  }
+
+  if (peak < 1e-4) return out;
+  const gain = Math.min(maxGain, targetPeak / peak);
+  if (gain <= 0.99 || gain >= 1.01) {
+    for (let i = 0; i < n; i++) {
+      let v = out[i] * gain;
+      if (v > 1) v = 1;
+      else if (v < -1) v = -1;
+      out[i] = v;
+    }
+  }
+  return out;
+}
+
+/**
  * Cleans common Whisper tiny/base silence hallucinations and redundant whitespace.
  */
 export function cleanWhisperTranscript(raw: string): string {

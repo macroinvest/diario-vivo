@@ -154,16 +154,50 @@ function probeLocalConnectorPort(timeoutMs = 700) {
   });
 }
 
-function killStaleConnectorExecutables() {
-  if (process.platform !== 'win32') return;
+function appendConnectorLog(message) {
   try {
-    execFile('taskkill', ['/IM', 'diario-vivo-connector.exe', '/T', '/F'], {
-      windowsHide: true,
-      timeout: 3000,
-    }, () => undefined);
+    const logPath = path.join(app.getPath('userData'), 'connector.log');
+    const line = `[${new Date().toISOString()}] ${String(message || '').trim()}\n`;
+    fs.appendFile(logPath, line, 'utf8', () => undefined);
   } catch {
-    // None running or already exited
+    // ignore logging failure
   }
+}
+
+function killStaleConnectorExecutables() {
+  if (process.platform !== 'win32') return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    };
+    const timer = setTimeout(finish, 2600);
+    try {
+      execFile('taskkill', ['/IM', 'diario-vivo-connector.exe', '/T', '/F'], {
+        windowsHide: true,
+        timeout: 2500,
+      }, () => {
+        clearTimeout(timer);
+        finish();
+      });
+    } catch {
+      clearTimeout(timer);
+      finish();
+    }
+  });
+}
+
+async function waitForConnectorPortFree(timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const p = await probeLocalConnectorPort(220);
+    if (!p.alive) return true;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  return false;
 }
 
 function stopNativeConnector() {
@@ -213,6 +247,11 @@ async function startNativeConnector(isManualRestart = false) {
   if (isManualRestart) {
     stopNativeConnector();
     connectorRestartCount = 0;
+    await killStaleConnectorExecutables();
+    const freed = await waitForConnectorPortFree(2000);
+    if (!freed) {
+      appendConnectorLog(`Warning: port ${CONNECTOR_PORT} still busy after manual restart wait`);
+    }
   }
 
   connectorStopping = false;
@@ -239,8 +278,12 @@ async function startNativeConnector(isManualRestart = false) {
       return connectorState;
     }
     // Stale connector from an earlier Desktop version is still hogging port 8765 — replace it cleanly!
-    killStaleConnectorExecutables();
-    await new Promise((r) => setTimeout(r, 350));
+    appendConnectorLog(`Replacing stale connector v${probe.connectorVersion || '?'} with v${expectedVer}`);
+    await killStaleConnectorExecutables();
+    const freed = await waitForConnectorPortFree(2200);
+    if (!freed) {
+      appendConnectorLog(`Warning: port ${CONNECTOR_PORT} still busy after replacing stale v${probe.connectorVersion || '?'}`);
+    }
   }
 
   if (!binPath) {
@@ -279,24 +322,30 @@ async function startNativeConnector(isManualRestart = false) {
       error: null,
     };
 
+    appendConnectorLog(`Spawned connector v${expectedVer} pid=${child.pid ?? '?'} path=${binPath}`);
+
     child.on('error', (err) => {
       if (connectorProc === child) connectorProc = null;
+      const errMsg = err instanceof Error ? err.message : 'Falha ao iniciar conector nativo.';
+      appendConnectorLog(`Spawn error: ${errMsg}`);
       connectorState = {
         ...connectorState,
         running: false,
         pid: null,
-        error: err instanceof Error ? err.message : 'Falha ao iniciar conector nativo.',
+        error: errMsg,
       };
     });
 
     child.on('exit', (code) => {
       if (connectorProc === child) connectorProc = null;
       if (connectorStopping) return;
+      const errMsg = stderrTail.trim() || (code != null ? `Conector encerrou (código ${code}).` : 'Conector encerrado.');
+      appendConnectorLog(`Connector exited code=${code ?? 'null'} msg=${errMsg}`);
       connectorState = {
         ...connectorState,
         running: false,
         pid: null,
-        error: stderrTail.trim() || (code != null ? `Conector encerrou (código ${code}).` : 'Conector encerrado.'),
+        error: errMsg,
       };
       if (connectorRestartCount < 2) {
         connectorRestartCount += 1;
@@ -306,11 +355,13 @@ async function startNativeConnector(isManualRestart = false) {
       }
     });
   } catch (err) {
+    const errMsg = err instanceof Error ? err.message : 'Erro ao executar conector nativo.';
+    appendConnectorLog(`Catch error: ${errMsg}`);
     connectorState = {
       ...connectorState,
       running: false,
       pid: null,
-      error: err instanceof Error ? err.message : 'Erro ao executar conector nativo.',
+      error: errMsg,
     };
   }
   return connectorState;
@@ -875,7 +926,6 @@ function registerIpcHandlers() {
 
   ipcMain.handle('desktop:restart-connector', async (event) => {
     assertTrustedIpc(event);
-    killStaleConnectorExecutables();
     return startNativeConnector(true);
   });
 

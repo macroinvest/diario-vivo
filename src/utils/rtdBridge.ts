@@ -15,7 +15,7 @@ export const DEFAULT_BUNDLE_POP_URL = 'http://127.0.0.1:8765/bundle-pop';
 export const DEFAULT_BUNDLE_PROBE_URL = 'http://127.0.0.1:8765/bundle-probe';
 export const TURBO_IDLE_HZ = 30;
 export const TURBO_IN_POSITION_HZ = 90;
-export const CONNECTOR_VERSION = '1.0.13';
+export const CONNECTOR_VERSION = '1.0.14';
 
 export function computeTurboTargetHz(inPosition: boolean): number {
   return inPosition ? TURBO_IN_POSITION_HZ : TURBO_IDLE_HZ;
@@ -619,11 +619,33 @@ import struct
 import sys
 import threading
 import time
+import traceback
 import unicodedata
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+
+class _NullStream:
+    def write(self, _s):
+        return 0
+    def flush(self):
+        pass
+
+if sys.stdout is None:
+    sys.stdout = _NullStream()
+elif hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+if sys.stderr is None:
+    sys.stderr = _NullStream()
+elif hasattr(sys.stderr, "reconfigure"):
+    try:
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 try:
     import comtypes
@@ -3109,7 +3131,18 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        try:
+            err_dir = Path.home() / "Documents" / "DiarioVivo"
+            err_dir.mkdir(parents=True, exist_ok=True)
+            with open(err_dir / "connector-error.log", "a", encoding="utf-8") as ef:
+                ef.write(f"\\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] Fatal error v{CONNECTOR_VERSION}:\\n")
+                ef.write(traceback.format_exc())
+        except Exception:
+            pass
+        raise
 `;
 }
 

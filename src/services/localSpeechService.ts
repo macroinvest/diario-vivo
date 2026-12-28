@@ -8,6 +8,7 @@
 import {
   cleanWhisperTranscript,
   hasAudibleSpeech,
+  normalizePcmForWhisper,
   WHISPER_MAX_CLIP_SECONDS,
   WHISPER_TARGET_SAMPLE_RATE,
 } from '../utils/localSpeech';
@@ -35,7 +36,7 @@ async function getTranscriber(reportProgress) {
         mod.env.allowLocalModels = false;
         mod.env.useBrowserCache = true;
       }
-      return mod.pipeline('automatic-speech-recognition', 'Xenova/whisper-tiny', {
+      return mod.pipeline('automatic-speech-recognition', 'Xenova/whisper-base', {
         dtype: 'q8',
         device: 'wasm',
         progress_callback: (info) => {
@@ -81,6 +82,10 @@ self.onmessage = async (event) => {
     const output = await asr(pcm, {
       language: 'portuguese',
       task: 'transcribe',
+      temperature: 0,
+      condition_on_previous_text: false,
+      repetition_penalty: 1.1,
+      no_repeat_ngram_size: 3,
       chunk_length_s: 25,
       stride_length_s: 4,
       return_timestamps: false,
@@ -234,12 +239,9 @@ async function decodeBlobToPcm16k(blob: Blob): Promise<Float32Array | null> {
   if (!AudioCtx || typeof OfflineAudioContext === 'undefined') return null;
 
   const arrayBuffer = await blob.arrayBuffer();
-  let ctx: AudioContext;
-  try {
-    ctx = new AudioCtx({ sampleRate: WHISPER_TARGET_SAMPLE_RATE });
-  } catch {
-    ctx = new AudioCtx();
-  }
+  // Always decode at the device's native sample rate to avoid aliasing/distortion on 48 kHz Windows headsets;
+  // OfflineAudioContext handles clean bandlimited resampling to 16 kHz mono for Whisper.
+  const ctx = new AudioCtx();
   try {
     const decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
     const clampedDuration = Math.min(decoded.duration, WHISPER_MAX_CLIP_SECONDS);
@@ -254,7 +256,9 @@ async function decodeBlobToPcm16k(blob: Blob): Promise<Float32Array | null> {
     const offsetSec = Math.max(0, decoded.duration - clampedDuration);
     src.start(0, offsetSec, clampedDuration);
     const rendered = await offline.startRendering();
-    return new Float32Array(rendered.getChannelData(0));
+    const raw = new Float32Array(rendered.getChannelData(0));
+    if (!hasAudibleSpeech(raw)) return null;
+    return normalizePcmForWhisper(raw, { sampleRate: WHISPER_TARGET_SAMPLE_RATE });
   } catch {
     return null;
   } finally {
@@ -303,4 +307,81 @@ export async function transcribeAudioBlobLocally(
 
     worker.postMessage({ id, pcm }, [pcm.buffer]);
   });
+}
+
+function blobToBase64Payload(blob: Blob): Promise<{ base64: string; mimeType: string }> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = result.indexOf(',');
+      if (commaIdx < 0) {
+        reject(new Error('Falha ao codificar áudio.'));
+        return;
+      }
+      const rawMime = (blob.type || 'audio/webm').split(';')[0].trim().toLowerCase();
+      resolve({
+        base64: result.slice(commaIdx + 1),
+        mimeType: rawMime || 'audio/webm',
+      });
+    };
+    reader.onerror = () => reject(new Error('Falha ao ler áudio gravado.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+export interface SmartTranscribeResult {
+  text: string | null;
+  engine: 'cloud' | 'local';
+}
+
+/**
+ * Transcribes PT-BR trading audio using /api/ai/transcribe-audio (gemini-3.5-transcribe with B3 glossary,
+ * 0% local CPU/WASM). Falls back seamlessly to local whisper-base when offline or if the server route fails.
+ */
+export async function transcribeAudioBlobWithFallback(
+  blob: Blob,
+  options?: {
+    idToken?: string | null;
+    onProgress?: (p: LocalSpeechProgress) => void;
+    preferLocal?: boolean;
+  }
+): Promise<SmartTranscribeResult> {
+  if (!blob || blob.size < 400) {
+    return { text: null, engine: 'local' };
+  }
+
+  if (!options?.preferLocal && typeof navigator !== 'undefined' && navigator.onLine !== false) {
+    try {
+      options?.onProgress?.({ status: 'transcribing' });
+      const { base64, mimeType } = await blobToBase64Payload(blob);
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (options?.idToken) {
+        headers.Authorization = `Bearer ${options.idToken}`;
+      }
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 18_000);
+      try {
+        const resp = await fetch('/api/ai/transcribe-audio', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ audioBase64: base64, mimeType }),
+          signal: controller.signal,
+        });
+        if (resp.ok) {
+          const data = (await resp.json()) as { text?: string };
+          const cleaned = cleanWhisperTranscript(data.text || '');
+          options?.onProgress?.({ status: 'ready' });
+          return { text: cleaned || null, engine: 'cloud' };
+        }
+      } finally {
+        window.clearTimeout(timeoutId);
+      }
+    } catch {
+      // Offline / transient network error -> seamlessly fall back to local Whisper base
+    }
+  }
+
+  const localText = await transcribeAudioBlobLocally(blob, options?.onProgress);
+  return { text: localText, engine: 'local' };
 }

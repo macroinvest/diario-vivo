@@ -100,16 +100,37 @@ export function pickPreEntryFrame(
 }
 
 /**
+ * Returns the minimum favorable/adverse point delta required before refreshing an MEP/MEN keyframe
+ * so fast ticks never trigger continuous 4-screen canvas composites during active trading.
+ */
+export function minKeyframeDeltaForAsset(asset: string | null | undefined): number {
+  const norm = String(asset || '').toUpperCase();
+  if (norm.startsWith('WIN') || norm.startsWith('IND')) return 30;
+  return 1.5;
+}
+
+/**
  * Returns whether the new MEP/MEN extreme justifies replacing the saved keyframe
- * (avoids churn on sub-tick noise).
+ * (avoids churn on sub-tick noise and enforces an optional minimum time interval).
  */
 export function shouldUpdateExtremeKeyframe(
   kind: 'MEP' | 'MEN',
   prevSavedPts: number | null | undefined,
   currentPts: number | null | undefined,
-  minDeltaPts = 0.25
+  minDeltaPts = 0.25,
+  options?: { lastSavedMs?: number | null; nowMs?: number; minIntervalMs?: number }
 ): boolean {
   if (currentPts == null || !Number.isFinite(currentPts)) return false;
+  if (
+    options?.minIntervalMs &&
+    options.minIntervalMs > 0 &&
+    options.lastSavedMs != null &&
+    Number.isFinite(options.lastSavedMs) &&
+    options.nowMs != null &&
+    options.nowMs - options.lastSavedMs < options.minIntervalMs
+  ) {
+    return false;
+  }
   if (kind === 'MEP') {
     if (currentPts <= 0) return false;
     if (prevSavedPts == null || !Number.isFinite(prevSavedPts)) return true;
