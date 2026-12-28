@@ -84,11 +84,31 @@ self.onmessage = async (event) => {
 };
 `;
 
+const WHISPER_IDLE_DISPOSE_MS = 5 * 60_000;
 let workerInstance: Worker | null = null;
 let workerBlobUrl: string | null = null;
+let idleDisposeTimer: number | null = null;
 let modelLoadedOnce = false;
 let reqSeq = 0;
 const pendingMap = new Map<number, WorkerPending>();
+
+function clearIdleDisposeTimer(): void {
+  if (idleDisposeTimer !== null) {
+    window.clearTimeout(idleDisposeTimer);
+    idleDisposeTimer = null;
+  }
+}
+
+function scheduleIdleDispose(): void {
+  clearIdleDisposeTimer();
+  if (typeof window === 'undefined' || pendingMap.size > 0 || !workerInstance) return;
+  idleDisposeTimer = window.setTimeout(() => {
+    idleDisposeTimer = null;
+    if (pendingMap.size === 0) {
+      disposeLocalSpeechWorker();
+    }
+  }, WHISPER_IDLE_DISPOSE_MS);
+}
 
 function getOrCreateWorker(): Worker {
   if (workerInstance) return workerInstance;
@@ -143,6 +163,7 @@ export function isLocalWhisperReady(): boolean {
 }
 
 export function disposeLocalSpeechWorker(): void {
+  clearIdleDisposeTimer();
   if (workerInstance) {
     try {
       workerInstance.terminate();
@@ -171,7 +192,12 @@ async function decodeBlobToPcm16k(blob: Blob): Promise<Float32Array | null> {
   if (!AudioCtx || typeof OfflineAudioContext === 'undefined') return null;
 
   const arrayBuffer = await blob.arrayBuffer();
-  const ctx = new AudioCtx();
+  let ctx: AudioContext;
+  try {
+    ctx = new AudioCtx({ sampleRate: WHISPER_TARGET_SAMPLE_RATE });
+  } catch {
+    ctx = new AudioCtx();
+  }
   try {
     const decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
     const clampedDuration = Math.min(decoded.duration, WHISPER_MAX_CLIP_SECONDS);
@@ -207,12 +233,14 @@ export async function transcribeAudioBlobLocally(
     return null;
   }
 
+  clearIdleDisposeTimer();
   const worker = getOrCreateWorker();
   const id = ++reqSeq;
   return new Promise<string | null>((resolve, reject) => {
     const timeout = window.setTimeout(() => {
       if (pendingMap.has(id)) {
         pendingMap.delete(id);
+        scheduleIdleDispose();
         reject(new Error('Tempo esgotado na transcrição local.'));
       }
     }, 90_000);
@@ -221,10 +249,12 @@ export async function transcribeAudioBlobLocally(
       onProgress,
       resolve: (text) => {
         window.clearTimeout(timeout);
+        scheduleIdleDispose();
         resolve(text || null);
       },
       reject: (err) => {
         window.clearTimeout(timeout);
+        scheduleIdleDispose();
         reject(err);
       },
     });

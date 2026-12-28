@@ -99,6 +99,7 @@ import {
 } from '../services/videoStore.ts';
 import {
   captureMultiScreenKeyframeDataUrl,
+  captureMultiScreenKeyframeDataUrlAsync,
   KEYFRAME_MOMENT_META,
   pickPreEntryFrame,
   selectBestAuditKeyframes,
@@ -128,7 +129,7 @@ import {
   PRE_ROLL_TARGET_MS,
   shortenLiveQuestion,
 } from '../utils/postTradeWorkflow.ts';
-import { formatDuration, formatMoney, getTickSize, makeSafeId, parseProfitText, roundHalfUp } from '../utils/tradingMath.ts';
+import { formatDuration, formatMoney, getTickSize, makeSafeId, parseProfitText, resolveBaseTicker, roundHalfUp } from '../utils/tradingMath.ts';
 import {
   captureDesktopDisplayStream,
   formatDesktopDisplayLabel,
@@ -169,6 +170,7 @@ import {
   type WindowsHfFramesPayload,
   type WindowsHfMonitor,
   type WindowsHfMonitorsPayload,
+  type WindowsSealedBundlePayload,
 } from '../utils/rtdBridge.ts';
 import {
   formatMicDeviceLabel,
@@ -192,16 +194,20 @@ import {
   filterPlausibleHighFreqPrices,
   HighFreqFrameQueue,
   mapSlotRoiToWindowsRect,
+  parseDvbdBundleArrayBuffer,
   pickMatchingWindowsMonitor,
   type HighFreqDecodedSample,
   type HighFreqRoiKind,
 } from '../utils/highFreqCapture.ts';
 import {
+  extractMatchedRtdUltimoSamples,
   reconstructTradeFromBundle,
   selectBundleDecodeIndices,
+  selectMedioIndicesForQtdTransitions,
   type DecodedNumericPoint,
   type DecodedQtdPoint,
 } from '../utils/tradeBundleProcessor.ts';
+import { getFirebaseAuthHeaders } from '../firebase.ts';
 import { RoiEditorModal } from './RoiEditorModal.tsx';
 import { QtdZoomPreview } from './QtdZoomPreview.tsx';
 
@@ -647,6 +653,8 @@ export function AoVivoView({
   const priorFeeCtRef = useRef<number | null>(null);
   const preEntryBufRef = useRef<PreEntryBufferItem[]>([]);
   const tradeKeyframesRef = useRef<TradeKeyframe[]>([]);
+  const pendingKfEncodesRef = useRef<Array<Promise<void>>>([]);
+  const tradeKfGenRef = useRef(0);
   const savedMepPtsRef = useRef<number | null>(null);
   const savedMenPtsRef = useRef<number | null>(null);
   const [liveKeyframeCount, setLiveKeyframeCount] = useState(0);
@@ -2648,9 +2656,10 @@ export function AoVivoView({
         if (!afterCrop) break;
 
         try {
+          const authHeaders = await getFirebaseAuthHeaders();
           const resp = await fetch('/api/ai/read-profit-report-row', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...authHeaders },
             body: JSON.stringify({
               beforeImageDataUrl: beforeCrop,
               afterImageDataUrl: afterCrop,
@@ -2722,6 +2731,20 @@ export function AoVivoView({
     return captureMultiScreenKeyframeDataUrl(sources, 1280, 0.72);
   }, []);
 
+  const captureCompositeFrameAsync = useCallback((): Promise<string | null> => {
+    const active = screensRef.current.slice().sort((a, b) => a.slot - b.slot);
+    if (active.length === 0) return Promise.resolve(null);
+    const sources = active.map((s) => {
+      const slotCfg = sensorSlotsRef.current.find((sl) => sl.slot === s.slot);
+      return {
+        label: slotCfg ? `T${s.slot} ${slotCfg.name}` : s.label,
+        video: videoRefs.current.get(s.id) ?? null,
+        rois: slotCfg?.rois ?? [],
+      };
+    });
+    return captureMultiScreenKeyframeDataUrlAsync(sources, 1280, 0.72);
+  }, []);
+
   const captureLiveKeyframesForStep = useCallback(
     (
       prev: TrackedTradeState,
@@ -2746,6 +2769,41 @@ export function AoVivoView({
         setLiveKeyframeCount(selectBestAuditKeyframes(tradeKeyframesRef.current, 6).length);
       };
 
+      const enqueueAsyncSnap = (
+        onSnap: (dataUrl: string, bucket: TradeKeyframe[]) => void
+      ) => {
+        const targetBucket = tradeKeyframesRef.current;
+        const p = captureCompositeFrameAsync().then((dataUrl) => {
+          if (!dataUrl) return;
+          onSnap(dataUrl, targetBucket);
+        });
+        pendingKfEncodesRef.current.push(p);
+      };
+
+      const pushToBucket = (
+        bucket: TradeKeyframe[],
+        moment: KeyframeMoment,
+        imageDataUrl: string,
+        st: TrackedTradeState,
+        capturedMs = nowMs,
+        capturedAt = iso
+      ) => {
+        bucket.push({
+          id: makeSafeId('kf'),
+          moment,
+          label: KEYFRAME_MOMENT_META[moment].label,
+          capturedAt,
+          capturedMs,
+          elapsedSec: st.elapsedSec,
+          pontos: st.lastPontos,
+          resultadoAberto: st.lastResultadoAberto,
+          imageDataUrl,
+        });
+        if (tradeKeyframesRef.current === bucket) {
+          setLiveKeyframeCount(selectBestAuditKeyframes(bucket, 6).length);
+        }
+      };
+
       // Skip periodic full-screen 1280px JPEG captures while flat to save CPU/RAM during live trading
       if (!prev.inPosition && !next.inPosition) {
         return;
@@ -2753,26 +2811,26 @@ export function AoVivoView({
 
       // Transition Flat -> Open: save PRE_ENTRADA + ENTRADA
       if (opened) {
+        tradeKfGenRef.current += 1;
         tradeKeyframesRef.current = [];
+        pendingKfEncodesRef.current = [];
         savedMepPtsRef.current = null;
         savedMenPtsRef.current = null;
         const pre = pickPreEntryFrame(preEntryBufRef.current, nowMs, 4000);
         if (pre) {
           pushFrame('PRE_ENTRADA', pre.imageDataUrl, next, pre.ms, pre.capturedAt);
         }
-        const ent = captureCompositeFrameNow();
-        if (ent) {
-          pushFrame('ENTRADA', ent, next);
-        }
+        enqueueAsyncSnap((ent, bucket) => {
+          pushToBucket(bucket, 'ENTRADA', ent, next);
+        });
         return;
       }
 
       // Transition Open -> Closed: save SAIDA
       if (closed) {
-        const sai = captureCompositeFrameNow();
-        if (sai) {
-          pushFrame('SAIDA', sai, prev);
-        }
+        enqueueAsyncSnap((sai, bucket) => {
+          pushToBucket(bucket, 'SAIDA', sai, prev);
+        });
         return;
       }
 
@@ -2790,23 +2848,18 @@ export function AoVivoView({
         const newMen = shouldUpdateExtremeKeyframe('MEN', savedMenPtsRef.current, next.men, 0.25);
 
         if (added || partial || newMep || newMen) {
-          const snap = captureCompositeFrameNow();
-          if (snap) {
-            if (added) pushFrame('ADICAO', snap, next);
-            if (partial) pushFrame('PARCIAL', snap, next);
-            if (newMep) {
-              savedMepPtsRef.current = next.mep;
-              pushFrame('MEP', snap, next);
-            }
-            if (newMen) {
-              savedMenPtsRef.current = next.men;
-              pushFrame('MEN', snap, next);
-            }
-          }
+          if (newMep) savedMepPtsRef.current = next.mep;
+          if (newMen) savedMenPtsRef.current = next.men;
+          enqueueAsyncSnap((snap, bucket) => {
+            if (added) pushToBucket(bucket, 'ADICAO', snap, next);
+            if (partial) pushToBucket(bucket, 'PARCIAL', snap, next);
+            if (newMep) pushToBucket(bucket, 'MEP', snap, next);
+            if (newMen) pushToBucket(bucket, 'MEN', snap, next);
+          });
         }
       }
     },
-    [captureCompositeFrameNow]
+    [captureCompositeFrameAsync]
   );
 
   const captureQtdBaseline = useCallback(() => {
@@ -3566,8 +3619,11 @@ export function AoVivoView({
           priorFeeCtRef.current = Number((detCost / detQtd).toFixed(4));
         }
 
-        const framesToSave = selectBestAuditKeyframes(tradeKeyframesRef.current, 6);
+        const closedBucket = tradeKeyframesRef.current;
+        const closedPending = pendingKfEncodesRef.current.slice();
+        tradeKfGenRef.current += 1;
         tradeKeyframesRef.current = [];
+        pendingKfEncodesRef.current = [];
         savedMepPtsRef.current = null;
         savedMenPtsRef.current = null;
         setLiveKeyframeCount(0);
@@ -3581,6 +3637,10 @@ export function AoVivoView({
         // the live OCR sensor from catching a back-to-back trade opening 1-2s later!
         void (async () => {
           try {
+            if (closedPending.length > 0) {
+              await Promise.allSettled(closedPending);
+            }
+            const framesToSave = selectBestAuditKeyframes(closedBucket, 6);
             const created = await onCreateOperation(draftToSave);
             if (created && framesToSave.length > 0) {
               void saveTradeKeyframes(created.id, framesToSave);
@@ -3953,31 +4013,104 @@ export function AoVivoView({
 
       const waitIfTrading = async () => {
         while (!forceNow && bundleInPositionRef.current && sessionActiveRef.current) {
+          getOrCreateOcrWorker().setOfflineDrainMode(false);
           await new Promise((r) => window.setTimeout(r, 400));
         }
       };
       const yieldUiFrame = () => new Promise<void>((r) => window.setTimeout(r, 4));
 
+      type UnifiedFrame = { tsMs: number; hash: string; width: number; height: number; buf: RgbaBuffer | null };
+
+      let workerRef: ReturnType<typeof getOrCreateOcrWorker> | null = null;
       try {
         const worker = getOrCreateOcrWorker();
+        workerRef = worker;
         await worker.ensureReady();
+        worker.setOfflineDrainMode(true);
 
         while (true) {
           await waitIfTrading();
           const resp = await fetch(DEFAULT_BUNDLE_POP_URL, { method: 'GET', cache: 'no-store' });
-          if (!resp.ok) break;
-          const data = (await resp.json()) as WindowsBundlePopResponse;
-          if (!data.ok || !data.bundle) {
+          if (resp.status === 204) {
             setPendingBundlesCount(0);
             break;
           }
-          setPendingBundlesCount(data.remaining);
-          const b = data.bundle;
+          if (!resp.ok) break;
+
+          const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+          let bundleId = 0;
+          let side: 'COMPRA' | 'VENDA' = 'COMPRA';
+          let startedMs = 0;
+          let closedMs = 0;
+          let remaining = 0;
+          let rtdTicksBySym: WindowsSealedBundlePayload['rtdTicksBySym'] = {};
+          let rtdEntrySnapshot: WindowsSealedBundlePayload['rtdEntrySnapshot'] = {};
+          let rdBeforeFrames: UnifiedFrame[] = [];
+          let rdAfterFrames: UnifiedFrame[] = [];
+          let qtdFrames: UnifiedFrame[] = [];
+          let medioFrames: UnifiedFrame[] = [];
+          let resAbertoFrames: UnifiedFrame[] = [];
+          let ultimoFrames: UnifiedFrame[] = [];
+
+          if (contentType.includes('application/octet-stream')) {
+            remaining = Number(resp.headers.get('x-bundle-remaining') || '0') || 0;
+            const rawArr = await resp.arrayBuffer();
+            const dvbd = await parseDvbdBundleArrayBuffer(rawArr);
+            if (!dvbd) {
+              setPendingBundlesCount(remaining);
+              break;
+            }
+            bundleId = dvbd.bundleId;
+            side = dvbd.side;
+            startedMs = dvbd.startedMs;
+            closedMs = dvbd.closedMs;
+            rtdTicksBySym = dvbd.rtdTicksBySym;
+            rtdEntrySnapshot = dvbd.rtdEntrySnapshot;
+            const mapDvbd = (arr: typeof dvbd.rdBefore): UnifiedFrame[] =>
+              arr.map((f) => ({ tsMs: f.tsMs, hash: f.hash, width: f.width, height: f.height, buf: f.buffer }));
+            rdBeforeFrames = mapDvbd(dvbd.rdBefore);
+            rdAfterFrames = mapDvbd(dvbd.rdAfter);
+            qtdFrames = mapDvbd(dvbd.frames.qtd);
+            medioFrames = mapDvbd(dvbd.frames.medio);
+            resAbertoFrames = mapDvbd(dvbd.frames.res_aberto);
+            ultimoFrames = mapDvbd(dvbd.frames.ultimo);
+          } else {
+            const data = (await resp.json()) as WindowsBundlePopResponse;
+            if (!data.ok || !data.bundle) {
+              setPendingBundlesCount(0);
+              break;
+            }
+            remaining = data.remaining;
+            const b = data.bundle;
+            bundleId = b.bundleId;
+            side = b.side;
+            startedMs = b.startedMs;
+            closedMs = b.closedMs;
+            rtdTicksBySym = b.rtdTicksBySym ?? {};
+            rtdEntrySnapshot = b.rtdEntrySnapshot ?? {};
+            const mapJson = (arr: typeof b.rdBefore): UnifiedFrame[] =>
+              arr.map((f) => ({
+                tsMs: f.tsMs,
+                hash: f.hash,
+                width: f.width,
+                height: f.height,
+                buf: decodeBase64RgbaBuffer(f.rgbaB64, f.width, f.height),
+              }));
+            rdBeforeFrames = mapJson(b.rdBefore);
+            rdAfterFrames = mapJson(b.rdAfter);
+            qtdFrames = mapJson(b.frames.qtd);
+            medioFrames = mapJson(b.frames.medio);
+            resAbertoFrames = mapJson(b.frames.res_aberto);
+            ultimoFrames = mapJson(b.frames.ultimo);
+          }
+
+          setPendingBundlesCount(remaining);
           const activeAsset = (
             ocrAssetRef.current ||
             workspaceRef.current.ativos?.[0]?.ticker ||
             'WDO'
           ).trim();
+          const activeAssetBase = resolveBaseTicker(workspaceRef.current, activeAsset) || activeAsset.toUpperCase();
 
           let ocrOpsSinceYield = 0;
           const maybeYield = async () => {
@@ -3989,11 +4122,11 @@ export function AoVivoView({
           };
 
           const rdBeforeValues: number[] = [];
-          for (const fr of b.rdBefore.slice(-3)) {
+          for (const fr of rdBeforeFrames.slice(-3)) {
             await waitIfTrading();
-            const buf = decodeBase64RgbaBuffer(fr.rgbaB64, fr.width, fr.height);
-            if (!buf) continue;
-            const res = await worker.readMoneyFromBuffer(buf, fr.hash, 'res_dia');
+            if (!fr.buf) continue;
+            const res = await worker.readMoneyFromBuffer(fr.buf, fr.hash, 'res_dia');
+            fr.buf = null;
             if (res.value != null && Number.isFinite(res.value)) {
               rdBeforeValues.push(res.value);
             }
@@ -4001,11 +4134,11 @@ export function AoVivoView({
           }
 
           const rdAfterValues: number[] = [];
-          for (const fr of b.rdAfter.slice(0, 3)) {
+          for (const fr of rdAfterFrames.slice(0, 3)) {
             await waitIfTrading();
-            const buf = decodeBase64RgbaBuffer(fr.rgbaB64, fr.width, fr.height);
-            if (!buf) continue;
-            const res = await worker.readMoneyFromBuffer(buf, fr.hash, 'res_dia');
+            if (!fr.buf) continue;
+            const res = await worker.readMoneyFromBuffer(fr.buf, fr.hash, 'res_dia');
+            fr.buf = null;
             if (res.value != null && Number.isFinite(res.value)) {
               rdAfterValues.push(res.value);
             }
@@ -4013,12 +4146,12 @@ export function AoVivoView({
           }
 
           const qtdSamples: DecodedQtdPoint[] = [];
-          for (const idx of selectBundleDecodeIndices(b.frames.qtd, 18)) {
-            const fr = b.frames.qtd[idx];
+          for (const idx of selectBundleDecodeIndices(qtdFrames, 18)) {
+            const fr = qtdFrames[idx];
             await waitIfTrading();
-            const buf = decodeBase64RgbaBuffer(fr.rgbaB64, fr.width, fr.height);
-            if (!buf) continue;
-            const res = await worker.readQtdFromBuffer(buf, true, fr.hash);
+            if (!fr.buf) continue;
+            const res = await worker.readQtdFromBuffer(fr.buf, true, fr.hash);
+            fr.buf = null;
             if ((res.state === 'COMPRA' || res.state === 'VENDA') && res.qty != null && res.qty > 0) {
               const explicitSide = res.raw && !res.raw.endsWith('*') ? res.state : null;
               qtdSamples.push({ tsMs: fr.tsMs, qty: res.qty, side: explicitSide });
@@ -4026,39 +4159,35 @@ export function AoVivoView({
             await maybeYield();
           }
 
+          // Align Médio OCR picks directly to Qtd transitions (+140ms repaint lag)
           const medioSamples: DecodedNumericPoint[] = [];
-          for (const idx of selectBundleDecodeIndices(b.frames.medio, 10)) {
-            const fr = b.frames.medio[idx];
+          for (const idx of selectMedioIndicesForQtdTransitions(medioFrames, qtdSamples, 12)) {
+            const fr = medioFrames[idx];
             await waitIfTrading();
-            const buf = decodeBase64RgbaBuffer(fr.rgbaB64, fr.width, fr.height);
-            if (!buf) continue;
-            const res = await worker.readPriceFromBuffer(buf, activeAsset, fr.hash, 'medio');
+            if (!fr.buf) continue;
+            const res = await worker.readPriceFromBuffer(fr.buf, activeAsset, fr.hash, 'medio');
+            fr.buf = null;
             if (res.value != null && res.value > 0) {
               medioSamples.push({ tsMs: fr.tsMs, value: res.value });
             }
             await maybeYield();
           }
 
-          // Two-phase 90 Hz decoding for Res. Aberto & Ultimo:
-          // Phase 1 (<0.3ms): tryFastDecodeBuffer on all frames
-          // Phase 2: capped keyframe Tesseract pass (<=24 frames, also trains FastDigitReader)
-          // Phase 3 (<0.3ms): re-try FastDigitReader on skipped frames
+          // Two-phase 90 Hz decoding with immediate buffer release after Phase 1/2
           const decodeHighFreqStream = async (
-            frames: typeof b.frames.res_aberto,
+            frames: UnifiedFrame[],
             kind: 'res_aberto' | 'ultimo'
           ): Promise<DecodedNumericPoint[]> => {
             const decodedMap = new Map<number, DecodedNumericPoint>();
-            const decodedBufs: Array<RgbaBuffer | null> = new Array(frames.length).fill(null);
             const unresolved: Array<{ idx: number; hash: string }> = [];
 
             for (let i = 0; i < frames.length; i++) {
               const fr = frames[i];
-              const buf = decodeBase64RgbaBuffer(fr.rgbaB64, fr.width, fr.height);
-              decodedBufs[i] = buf;
-              if (!buf) continue;
-              const fast = worker.tryFastDecodeBuffer(kind, buf, fr.hash);
+              if (!fr.buf) continue;
+              const fast = worker.tryFastDecodeBuffer(kind, fr.buf, fr.hash);
               if (fast) {
                 decodedMap.set(i, { tsMs: fr.tsMs, value: fast.value });
+                fr.buf = null;
               } else {
                 unresolved.push({ idx: i, hash: fr.hash });
               }
@@ -4071,35 +4200,36 @@ export function AoVivoView({
                 const origIdx = unresolved[pos].idx;
                 trainedSet.add(origIdx);
                 const fr = frames[origIdx];
-                const buf = decodedBufs[origIdx];
-                if (!buf) continue;
+                if (!fr.buf) continue;
                 await waitIfTrading();
                 if (kind === 'res_aberto') {
-                  const res = await worker.readMoneyFromBuffer(buf, fr.hash, 'res_aberto');
+                  const res = await worker.readMoneyFromBuffer(fr.buf, fr.hash, 'res_aberto');
                   if (res.value != null && Number.isFinite(res.value)) {
                     decodedMap.set(origIdx, { tsMs: fr.tsMs, value: res.value });
                   }
                 } else {
-                  const res = await worker.readPriceFromBuffer(buf, activeAsset, fr.hash, 'ultimo');
+                  const res = await worker.readPriceFromBuffer(fr.buf, activeAsset, fr.hash, 'ultimo');
                   if (res.value != null && res.value > 0) {
                     decodedMap.set(origIdx, { tsMs: fr.tsMs, value: res.value });
                   }
                 }
+                fr.buf = null;
                 await maybeYield();
               }
 
-              // Phase 3: fast pass on any remaining frames now that FastDigitReader learned digits
               for (const item of unresolved) {
                 if (trainedSet.has(item.idx)) continue;
-                const buf = decodedBufs[item.idx];
                 const fr = frames[item.idx];
-                if (!buf) continue;
-                const fast = worker.tryFastDecodeBuffer(kind, buf, fr.hash);
+                if (!fr.buf) continue;
+                const fast = worker.tryFastDecodeBuffer(kind, fr.buf, fr.hash);
+                fr.buf = null;
                 if (fast) {
                   decodedMap.set(item.idx, { tsMs: fr.tsMs, value: fast.value });
                 }
               }
             }
+
+            for (let i = 0; i < frames.length; i++) frames[i].buf = null;
 
             const out: DecodedNumericPoint[] = [];
             for (let i = 0; i < frames.length; i++) {
@@ -4109,23 +4239,44 @@ export function AoVivoView({
             return out;
           };
 
-          const resAbertoSamples = await decodeHighFreqStream(b.frames.res_aberto, 'res_aberto');
-          const ultimoSamples = await decodeHighFreqStream(b.frames.ultimo, 'ultimo');
+          const resAbertoSamples = await decodeHighFreqStream(resAbertoFrames, 'res_aberto');
+
+          // Zero OCR on 'ultimo' when exact in-process RTD ticks already cover this asset
+          const preferReplay = modeRef.current === 'TREINO';
+          const matchedRtd = extractMatchedRtdUltimoSamples({
+            rtdTicksBySym,
+            rtdEntrySnapshot,
+            ativoBase: activeAssetBase,
+            preferReplay,
+            startedMs,
+            closedMs,
+          });
+          let ultimoSamples: DecodedNumericPoint[];
+          if (matchedRtd && matchedRtd.samples.length >= 2) {
+            ultimoSamples = [];
+            for (let i = 0; i < ultimoFrames.length; i++) ultimoFrames[i].buf = null;
+          } else {
+            ultimoSamples = await decodeHighFreqStream(ultimoFrames, 'ultimo');
+          }
 
           const curOpKey = activeOpKeyRef.current || null;
           const curOpObj = curOpKey ? workspaceRef.current.operacionais?.[curOpKey] ?? null : null;
           const reconstructed = reconstructTradeFromBundle({
-            bundleId: b.bundleId,
-            side: b.side,
-            startedMs: b.startedMs,
-            closedMs: b.closedMs,
+            bundleId,
+            side,
+            startedMs,
+            closedMs,
             ativo: activeAsset,
+            ativoBase: activeAssetBase,
             rdBeforeValues,
             rdAfterValues,
             qtdSamples,
             medioSamples,
             resAbertoSamples,
             ultimoSamples,
+            rtdTicksBySym,
+            rtdEntrySnapshot,
+            preferReplay,
             workspace: workspaceRef.current,
             mode: modeRef.current,
             activeOpKey: curOpKey,
@@ -4149,12 +4300,12 @@ export function AoVivoView({
               const menTxt = created.ficha?.men != null ? ` / MEN ${created.ficha.men}` : '';
               pushFeed(
                 'sistema',
-                `Operação #${b.bundleId} reconstruída com precisão: ${created.corretora?.lado || b.side} ${created.corretora?.qtd ?? 1} ${created.corretora?.ativo_base || activeAsset} ${ptsTxt}${mepTxt}${menTxt}`
+                `Operação #${bundleId} reconstruída com precisão: ${created.corretora?.lado || side} ${created.corretora?.qtd ?? 1} ${created.corretora?.ativo_base || activeAsset} ${ptsTxt}${mepTxt}${menTxt}`
               );
 
-              const savedRec = bundleRecordingsMapRef.current.get(b.bundleId);
+              const savedRec = bundleRecordingsMapRef.current.get(bundleId);
               if (savedRec) {
-                bundleRecordingsMapRef.current.delete(b.bundleId);
+                bundleRecordingsMapRef.current.delete(bundleId);
                 if (savedRec.tracks.length > 0) {
                   queueReplayUpload(created, savedRec.tracks, savedRec.screenCount);
                 }
@@ -4163,22 +4314,23 @@ export function AoVivoView({
                 } else {
                   enqueueBackgroundAiFicha(created);
                 }
-              } else if (pendingBundlePostTradeRef.current?.bundleId === b.bundleId) {
-                bundleCreatedOpMapRef.current.set(b.bundleId, created);
+              } else if (pendingBundlePostTradeRef.current?.bundleId === bundleId) {
+                bundleCreatedOpMapRef.current.set(bundleId, created);
               } else {
                 enqueueBackgroundAiFicha(created);
               }
             }
           } else {
-            pushFeed('sistema', `Aviso: pacote #${b.bundleId} sem dados suficientes para criar registro.`);
+            pushFeed('sistema', `Aviso: pacote #${bundleId} sem dados suficientes para criar registro.`);
           }
 
-          if (data.remaining === 0) break;
+          if (remaining === 0) break;
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'erro inesperado';
         pushFeed('sistema', `Aviso ao processar operação em fila (${msg}).`);
       } finally {
+        if (workerRef) workerRef.setOfflineDrainMode(false);
         bundleDrainingRef.current = false;
         setProcessingBundleNow(false);
         pumpIdleWhisperQueue();

@@ -242,21 +242,35 @@ describe('rtdBridge', () => {
     assert.doesNotMatch(py, /flip_candidate_side/);
   });
 
-  it('tracks connector version 1.0.11, tolerates transient localhost failures, exposes pill diagnostics, and eliminates DWM/CPU stalls', () => {
-    assert.equal(CONNECTOR_VERSION, '1.0.11');
+  it('tracks connector version 1.0.12, tolerates transient localhost failures, exposes pill diagnostics, and eliminates DWM/CPU stalls', () => {
+    assert.equal(CONNECTOR_VERSION, '1.0.12');
     assert.equal(shouldMarkBridgeUnreachable(1), false);
     assert.equal(shouldMarkBridgeUnreachable(2), false);
     assert.equal(shouldMarkBridgeUnreachable(3), true);
 
     const py = buildWindowsRtdBridgeScript(8765);
-    assert.match(py, /CONNECTOR_VERSION = "1\.0\.11"/);
-    assert.match(py, /POLL_INTERVAL_SEC = 0\.20/);
+    assert.match(py, /CONNECTOR_VERSION = "1\.0\.12"/);
+    assert.match(py, /POLL_INTERVAL_IDLE_SEC = 0\.20/);
+    assert.match(py, /POLL_INTERVAL_ACTIVE_SEC = 0\.025/);
+    assert.match(py, /MsgWaitForMultipleObjects/);
     assert.match(py, /def _inspect_pill_metrics\(/);
     assert.match(py, /def _get_tls_gdi_cache\(/);
+    assert.match(py, /CreateDCW/);
+    assert.match(py, /def _virtual_screen_sig\(/);
+    assert.match(py, /def capture_rect_raw_bgra\(/);
+    assert.match(py, /zlib\.crc32/);
+    assert.match(py, /class _UniqueBitmapTimeline/);
+    assert.match(py, /uniqueBitmaps/);
+    assert.match(py, /for _ in range\(1024\):/);
+    assert.match(py, /def _pack_sealed_bundle_dvbd\(/);
+    assert.match(py, /dvbd-zlib/);
+    assert.match(py, /rtd_fusion_lock/);
+    assert.match(py, /rtdTicksBySym/);
+    assert.match(py, /rtdEntrySnapshot/);
+    assert.match(py, /Access-Control-Expose-Headers/);
     assert.match(py, /skip_if_hash/);
     assert.match(py, /return_digest/);
     assert.match(py, /return_unchanged/);
-    assert.match(py, /alpha_fill/);
     assert.match(py, /last_qtd_digest/);
     assert.match(py, /cached_pill_metrics/);
     assert.match(py, /bundle_idle_event/);

@@ -1,14 +1,19 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { deflateSync } from 'node:zlib';
 import {
   computeRoiChangeHash,
+  convertBgraSliceToRgbaBuffer,
   decodeBase64RgbaBuffer,
   FastDigitReader,
   filterPlausibleHighFreqMoney,
+  filterPlausibleHighFreqMoneyItems,
+  filterPlausibleHighFreqPriceItems,
   filterPlausibleHighFreqPrices,
   HighFreqFrameQueue,
   mapSlotRoiToWindowsRect,
   mergeHighFreqExcursionsIntoOperation,
+  parseDvbdBundleArrayBuffer,
   pickMatchingWindowsMonitor,
   RoiValueCache,
 } from './highFreqCapture.ts';
@@ -302,5 +307,133 @@ describe('highFreqCapture (60-200 Hz zero-drop LAST + Res. Aberto engine)', () =
     assert.ok(patch);
     assert.equal(patch.ficha?.mep, 0);
     assert.equal(patch.ficha?.men, -5);
+  });
+
+  it('persists FastDigitReader prototypes via serialize()/hydrate() and swaps BGRA->RGBA losslessly', async () => {
+    const reader = new FastDigitReader();
+    assert.equal(reader.learn(renderSyntheticTextBuffer('1.234,50'), '1.234,50'), true);
+    assert.equal(reader.learn(renderSyntheticTextBuffer('-6.789,00'), '-6.789,00'), true);
+    const snapshot = JSON.parse(JSON.stringify(reader.serialize()));
+    const restored = new FastDigitReader();
+    assert.equal(restored.hydrate(snapshot), true);
+    assert.equal(restored.learnedDigitCount(), 10);
+    assert.equal(restored.decode(renderSyntheticTextBuffer('5.042,50'))?.text, '5.042,50');
+
+    // Exact BGRA [B=10, G=20, R=200, A=0] -> RGBA [R=200, G=20, B=10, A=255]
+    const bgra = new Uint8Array([10, 20, 200, 0, 55, 66, 77, 128]);
+    const rgba = convertBgraSliceToRgbaBuffer(bgra, 0, 2, 1, true);
+    assert.ok(rgba);
+    assert.deepEqual(Array.from(rgba.data), [200, 20, 10, 255, 77, 66, 55, 255]);
+
+    // DVBD v1 binary bundle round-trip with zlib deflate
+    const metaJson = JSON.stringify({
+      bundleId: 42,
+      side: 'VENDA',
+      startedMs: 1000,
+      closedMs: 2500,
+      pixelFormat: 'BGRA',
+      rtdTicksBySym: { WDOFUT_G_0: [{ tsMs: 1100, ult: 5036.5 }] },
+      rtdEntrySnapshot: { WDOFUT_G_0: { isReplay: true } },
+      rdBefore: [],
+      rdAfter: [],
+      frames: {
+        qtd: [{ tsMs: 1050, hash: 'q1', width: 2, height: 1, offset: 0, bgra: true }],
+        medio: [],
+        res_aberto: [],
+        ultimo: [],
+      },
+    });
+    const metaBytes = Buffer.from(metaJson, 'utf8');
+    const pad = (4 - (metaBytes.length % 4)) % 4;
+    const raw = Buffer.alloc(12 + metaBytes.length + pad + bgra.byteLength);
+    raw.write('DVBD', 0, 'ascii');
+    raw.writeUInt32LE(1, 4);
+    raw.writeUInt32LE(metaBytes.length, 8);
+    metaBytes.copy(raw, 12);
+    Buffer.from(bgra).copy(raw, 12 + metaBytes.length + pad);
+    const compressed = deflateSync(raw);
+    const arrBuf = compressed.buffer.slice(compressed.byteOffset, compressed.byteOffset + compressed.byteLength);
+    const parsed = await parseDvbdBundleArrayBuffer(arrBuf);
+    assert.ok(parsed);
+    assert.equal(parsed.bundleId, 42);
+    assert.equal(parsed.side, 'VENDA');
+    assert.equal(parsed.rtdTicksBySym.WDOFUT_G_0[0].ult, 5036.5);
+    assert.equal(parsed.frames.qtd.length, 1);
+    assert.deepEqual(Array.from(parsed.frames.qtd[0].buffer.data), [200, 20, 10, 255, 77, 66, 55, 255]);
+
+    // DVBD v2 uniqueBitmaps + timeline round-trip (3 oscillations referencing 2 unique bitmaps)
+    const metaV2 = JSON.stringify({
+      bundleId: 43,
+      side: 'COMPRA',
+      startedMs: 2000,
+      closedMs: 4000,
+      pixelFormat: 'BGRA',
+      rtdTicksBySym: {},
+      rtdEntrySnapshot: {},
+      rdBefore: [],
+      rdAfter: [],
+      uniqueBitmaps: {
+        ultimo: {
+          hA: { width: 2, height: 1, offset: 0, bgra: true },
+          hB: { width: 2, height: 1, offset: 0, bgra: true },
+        },
+      },
+      timeline: {
+        ultimo: [
+          [2010, 'hA'],
+          [2050, 'hB'],
+          [2090, 'hA'],
+          [2130, 'hA'],
+        ],
+      },
+    });
+    const m2Bytes = Buffer.from(metaV2, 'utf8');
+    const pad2 = (4 - (m2Bytes.length % 4)) % 4;
+    const raw2 = Buffer.alloc(12 + m2Bytes.length + pad2 + bgra.byteLength);
+    raw2.write('DVBD', 0, 'ascii');
+    raw2.writeUInt32LE(2, 4);
+    raw2.writeUInt32LE(m2Bytes.length, 8);
+    m2Bytes.copy(raw2, 12);
+    Buffer.from(bgra).copy(raw2, 12 + m2Bytes.length + pad2);
+    const comp2 = deflateSync(raw2);
+    const parsed2 = await parseDvbdBundleArrayBuffer(
+      comp2.buffer.slice(comp2.byteOffset, comp2.byteOffset + comp2.byteLength)
+    );
+    assert.ok(parsed2);
+    assert.equal(parsed2.bundleId, 43);
+    assert.equal(parsed2.frames.ultimo.length, 4);
+    assert.equal(parsed2.frames.ultimo[0].hash, 'hA');
+    assert.equal(parsed2.frames.ultimo[1].hash, 'hB');
+    // Both timeline entries referencing hA must share the exact same decoded RgbaBuffer instance
+    assert.equal(parsed2.frames.ultimo[0].buffer, parsed2.frames.ultimo[2].buffer);
+  });
+
+  it('preserves exact timestamps when filtering isolated duplicate-value OCR spikes', () => {
+    const priceItems = filterPlausibleHighFreqPriceItems({
+      samples: [
+        { tsMs: 100, value: 5036.0 },
+        { tsMs: 200, value: 5099.0 }, // isolated spike
+        { tsMs: 300, value: 5036.5 },
+        { tsMs: 400, value: 5036.0 },
+      ],
+      ativoBase: 'WDO',
+      refPrice: 5036.0,
+      workspace: wsWdo,
+    });
+    assert.deepEqual(priceItems.map((p) => p.tsMs), [100, 300, 400]);
+
+    const moneyItems = filterPlausibleHighFreqMoneyItems({
+      samples: [
+        { tsMs: 100, value: -30 },
+        { tsMs: 200, value: 40 }, // isolated sign flip
+        { tsMs: 300, value: -50 },
+        { tsMs: 400, value: -20 },
+      ],
+      maxContratos: 1,
+      ativoBase: 'WDO',
+      workspace: wsWdo,
+      refMoney: -20,
+    });
+    assert.deepEqual(moneyItems.map((m) => m.tsMs), [100, 300, 400]);
   });
 });

@@ -18,6 +18,7 @@ import {
   resolveBaseTicker,
   roundHalfUp,
 } from '../utils/tradingMath.ts';
+import { getFirebaseAuthHeaders } from '../firebase.ts';
 
 function ModalFrame({
   open,
@@ -175,9 +176,10 @@ export function ImportModal({
     setOcrStatus('Lendo print com IA no servidor...');
     setResultMsg(null);
     try {
+      const authHeaders = await getFirebaseAuthHeaders();
       const resp = await fetch('/api/ai/ocr-profit-print', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ imageDataUrl: imgDataUrl, workspace }),
       });
       const data = (await resp.json()) as {

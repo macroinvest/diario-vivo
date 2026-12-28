@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  computeLumaStats,
+  computeNormalizedGlyphMaskHash,
   computeRgbaSimilarityMae,
   detectPillSide,
   detectQtdOpenSignal,
@@ -266,5 +268,50 @@ describe('profitOcr', () => {
     assert.equal(isLikelyWhiteOccludedFrame(null), true);
     assert.equal(isLikelyWhiteOccludedFrame(whiteOverlay), true);
     assert.equal(isLikelyWhiteOccludedFrame(darkBoleta), false);
+  });
+
+  it('computes O(n) histogram luma stats accurately and hashes glyph shapes identically on green vs red pills', () => {
+    const buf = makeSolidBuffer(10, 10, 20, 20, 20);
+    // Top 20% bright white (255), rest dark (20)
+    for (let i = 0; i < 20 * 4; i += 4) {
+      buf.data[i] = 255;
+      buf.data[i + 1] = 255;
+      buf.data[i + 2] = 255;
+    }
+    const stats = computeLumaStats(buf);
+    assert.equal(stats.pmin, 20);
+    assert.equal(stats.pmax, 255);
+    assert.equal(stats.p75, 20);
+    assert.equal(stats.p84, 255);
+    assert.ok(Math.abs(stats.mean - 67) <= 1);
+
+    const drawShape = (bgR: number, bgG: number, bgB: number, altShape: boolean): RgbaBuffer => {
+      const b = makeSolidBuffer(40, 18, bgR, bgG, bgB);
+      for (let y = 4; y < 14; y++) {
+        for (let x = 10; x < 15; x++) {
+          const idx = (y * 40 + x) * 4;
+          b.data[idx] = 248;
+          b.data[idx + 1] = 248;
+          b.data[idx + 2] = 248;
+        }
+      }
+      if (altShape) {
+        for (let y = 4; y < 14; y++) {
+          for (let x = 22; x < 28; x++) {
+            const idx = (y * 40 + x) * 4;
+            b.data[idx] = 248;
+            b.data[idx + 1] = 248;
+            b.data[idx + 2] = 248;
+          }
+        }
+      }
+      return b;
+    };
+
+    const greenPill = drawShape(22, 130, 62, false);
+    const redPill = drawShape(165, 38, 42, false);
+    const diffShape = drawShape(22, 130, 62, true);
+    assert.equal(computeNormalizedGlyphMaskHash(greenPill), computeNormalizedGlyphMaskHash(redPill));
+    assert.notEqual(computeNormalizedGlyphMaskHash(greenPill), computeNormalizedGlyphMaskHash(diffShape));
   });
 });

@@ -6,9 +6,12 @@ const DB_VERSION = 1;
 
 const memoryFallback = new Map<string, TradeKeyframe[]>();
 
+let dbPromise: Promise<IDBDatabase | null> | null = null;
+
 function openDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-  return new Promise((resolve) => {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve) => {
     try {
       const req = indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = () => {
@@ -17,40 +20,67 @@ function openDb(): Promise<IDBDatabase | null> {
           db.createObjectStore(STORE_NAME, { keyPath: 'opId' });
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onclose = () => {
+          dbPromise = null;
+        };
+        db.onversionchange = () => {
+          try {
+            db.close();
+          } catch {
+            // ignore
+          }
+          dbPromise = null;
+        };
+        resolve(db);
+      };
+      req.onerror = () => {
+        dbPromise = null;
+        resolve(null);
+      };
+      req.onblocked = () => {
+        dbPromise = null;
+        resolve(null);
+      };
     } catch {
+      dbPromise = null;
       resolve(null);
     }
   });
+  return dbPromise;
 }
 
 export async function saveTradeKeyframes(opId: string, frames: TradeKeyframe[]): Promise<void> {
   if (!opId || frames.length === 0) return;
   const tagged = frames.map((f) => ({ ...f, opId }));
-  memoryFallback.set(opId, tagged);
 
   const db = await openDb();
-  if (!db) return;
-  await new Promise<void>((resolve) => {
+  if (!db) {
+    memoryFallback.set(opId, tagged);
+    return;
+  }
+  const ok = await new Promise<boolean>((resolve) => {
     try {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       tx.objectStore(STORE_NAME).put({ opId, frames: tagged, savedAt: Date.now() });
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
     } catch {
-      resolve();
+      resolve(false);
     }
   });
+  if (ok) {
+    memoryFallback.delete(opId);
+  } else {
+    memoryFallback.set(opId, tagged);
+  }
 }
 
 export async function getTradeKeyframes(opId: string): Promise<TradeKeyframe[]> {
   if (!opId) return [];
-  const mem = memoryFallback.get(opId);
-  if (mem && mem.length > 0) return mem;
-
   const db = await openDb();
-  if (!db) return [];
+  if (!db) return memoryFallback.get(opId) ?? [];
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(STORE_NAME, 'readonly');
@@ -58,12 +88,11 @@ export async function getTradeKeyframes(opId: string): Promise<TradeKeyframe[]> 
       req.onsuccess = () => {
         const record = req.result as { frames?: TradeKeyframe[] } | undefined;
         const frames = Array.isArray(record?.frames) ? record.frames : [];
-        if (frames.length > 0) memoryFallback.set(opId, frames);
-        resolve(frames);
+        resolve(frames.length > 0 ? frames : memoryFallback.get(opId) ?? []);
       };
-      req.onerror = () => resolve([]);
+      req.onerror = () => resolve(memoryFallback.get(opId) ?? []);
     } catch {
-      resolve([]);
+      resolve(memoryFallback.get(opId) ?? []);
     }
   });
 }

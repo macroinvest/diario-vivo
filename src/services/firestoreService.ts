@@ -186,17 +186,19 @@ export async function deleteWorkspaceDoc(uid: string, wsId: string): Promise<voi
   try {
     const childCols = ['operations', 'executions', 'checkins'] as const;
     for (const colName of childCols) {
-      const q = query(
-        collection(db, `users/${uid}/${colName}`),
-        where('ownerId', '==', uid),
-        where('workspaceId', '==', wsId),
-        limit(400)
-      );
-      const snap = await getDocs(q);
-      if (!snap.empty) {
+      while (true) {
+        const q = query(
+          collection(db, `users/${uid}/${colName}`),
+          where('ownerId', '==', uid),
+          where('workspaceId', '==', wsId),
+          limit(400)
+        );
+        const snap = await getDocs(q);
+        if (snap.empty) break;
         const batch = writeBatch(db);
         snap.docs.forEach((d) => batch.delete(d.ref));
         await batch.commit();
+        if (snap.size < 400) break;
       }
     }
     await deleteDoc(doc(db, path));
@@ -367,15 +369,30 @@ export async function listExecutions(uid: string, wsId: string): Promise<Executi
         collection(db, path),
         where('ownerId', '==', uid),
         where('workspaceId', '==', wsId),
+        orderBy('opened_at', 'desc'),
         limit(300)
       );
       const snap = await getDocs(q);
+      return snap.docs.map((d) => d.data() as ExecutionRow);
+    });
+  } catch (err) {
+    if (isFirestoreOfflineError(err)) {
+      handleFirestoreError(err, OperationType.LIST, path);
+    }
+    try {
+      const q2 = query(
+        collection(db, path),
+        where('ownerId', '==', uid),
+        where('workspaceId', '==', wsId),
+        limit(300)
+      );
+      const snap = await getDocs(q2);
       return snap.docs
         .map((d) => d.data() as ExecutionRow)
         .sort((a, b) => (b.opened_at || '').localeCompare(a.opened_at || ''));
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, path);
+    } catch (err2) {
+      handleFirestoreError(err2, OperationType.LIST, path);
+    }
   }
 }
 
@@ -434,15 +451,30 @@ export async function listCheckins(uid: string, wsId: string): Promise<Checkin[]
         collection(db, path),
         where('ownerId', '==', uid),
         where('workspaceId', '==', wsId),
+        orderBy('date', 'desc'),
         limit(60)
       );
       const snap = await getDocs(q);
+      return snap.docs.map((d) => d.data() as Checkin);
+    });
+  } catch (err) {
+    if (isFirestoreOfflineError(err)) {
+      handleFirestoreError(err, OperationType.LIST, path);
+    }
+    try {
+      const q2 = query(
+        collection(db, path),
+        where('ownerId', '==', uid),
+        where('workspaceId', '==', wsId),
+        limit(60)
+      );
+      const snap = await getDocs(q2);
       return snap.docs
         .map((d) => d.data() as Checkin)
         .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, path);
+    } catch (err2) {
+      handleFirestoreError(err2, OperationType.LIST, path);
+    }
   }
 }
 

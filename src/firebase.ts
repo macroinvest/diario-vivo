@@ -161,4 +161,16 @@ export async function testConnection(): Promise<void> {
   }
 }
 
-void testConnection();
+export async function getFirebaseAuthHeaders(): Promise<Record<string, string>> {
+  const user = auth.currentUser;
+  if (!user) return {};
+  try {
+    const token = await user.getIdToken();
+    return token ? { Authorization: `Bearer ${token}` } : {};
+  } catch {
+    return {};
+  }
+}
+
+// Note: testConnection() stays exported for explicit diagnostics; we no longer fire an unauthenticated
+// read against /test/connection on every cold boot (blocked by firestore.rules default-deny).

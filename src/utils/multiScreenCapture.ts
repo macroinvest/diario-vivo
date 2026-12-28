@@ -188,6 +188,27 @@ export function computeScaledDimensions(
   };
 }
 
+let reusableSnapCanvas: HTMLCanvasElement | null = null;
+
+function drawSingleVideoFrame(
+  video: HTMLVideoElement | null | undefined,
+  maxWidth: number
+): HTMLCanvasElement | null {
+  if (!video || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
+    return null;
+  }
+  const scale = video.videoWidth > maxWidth ? maxWidth / video.videoWidth : 1;
+  const w = Math.max(320, Math.round(video.videoWidth * scale));
+  const h = Math.max(180, Math.round(video.videoHeight * scale));
+  if (!reusableSnapCanvas) reusableSnapCanvas = document.createElement('canvas');
+  if (reusableSnapCanvas.width !== w) reusableSnapCanvas.width = w;
+  if (reusableSnapCanvas.height !== h) reusableSnapCanvas.height = h;
+  const ctx = reusableSnapCanvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.drawImage(video, 0, 0, w, h);
+  return reusableSnapCanvas;
+}
+
 /**
  * Captures a single JPEG frame from an active <video> element for low-latency AI reading.
  */
@@ -196,19 +217,44 @@ export function captureFrameAsJpeg(
   maxWidth = 1280,
   quality = 0.72
 ): string | null {
-  if (!video || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
-    return null;
-  }
-  const scale = video.videoWidth > maxWidth ? maxWidth / video.videoWidth : 1;
-  const w = Math.max(320, Math.round(video.videoWidth * scale));
-  const h = Math.max(180, Math.round(video.videoHeight * scale));
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-  ctx.drawImage(video, 0, 0, w, h);
+  const canvas = drawSingleVideoFrame(video, maxWidth);
+  if (!canvas) return null;
   return canvas.toDataURL('image/jpeg', quality);
+}
+
+/**
+ * Draws synchronously (<1ms) and encodes JPEG asynchronously off the main thread via toBlob().
+ */
+export function captureFrameAsJpegAsync(
+  video: HTMLVideoElement | null | undefined,
+  maxWidth = 1280,
+  quality = 0.72
+): Promise<string | null> {
+  const canvas = drawSingleVideoFrame(video, maxWidth);
+  if (!canvas) return Promise.resolve(null);
+  if (typeof canvas.toBlob !== 'function') {
+    return Promise.resolve(canvas.toDataURL('image/jpeg', quality));
+  }
+  return new Promise((resolve) => {
+    try {
+      canvas.toBlob(
+        (blob) => {
+          if (!blob) {
+            resolve(null);
+            return;
+          }
+          const reader = new FileReader();
+          reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+          reader.onerror = () => resolve(null);
+          reader.readAsDataURL(blob);
+        },
+        'image/jpeg',
+        quality
+      );
+    } catch {
+      resolve(null);
+    }
+  });
 }
 
 export function shouldUseDirectTrackForRecording(params: {
@@ -294,23 +340,38 @@ export function createSingleScreenRecordingStream(
       ctx.fillRect(0, 0, width, height);
     }
 
+    const canvasStream = canvas.captureStream(0);
+    videoOutTracks = canvasStream.getVideoTracks();
+    const captureTrack = videoOutTracks[0] as (MediaStreamTrack & { requestFrame?: () => void }) | undefined;
+    let lastVideoTime = -1;
+    let lastDrawMs = 0;
+
     const draw = () => {
       if (!ctx) return;
       const v = getVideo();
       if (!v || v.readyState < 2 || v.videoWidth <= 0) {
         return;
       }
+      const nowMs = Date.now();
+      const ct = v.currentTime;
+      // Skip redundant GPU redraws when video hasn't advanced, keeping a 1s heartbeat for WebM duration/keyframes
+      if (ct === lastVideoTime && lastDrawMs > 0 && nowMs - lastDrawMs < 1000) {
+        return;
+      }
+      lastVideoTime = ct;
+      lastDrawMs = nowMs;
       ctx.drawImage(v, 0, 0, width, height);
       if (hasPrivacy) {
         applyPrivacyMasksToCanvas(ctx, 0, 0, width, height, rois);
+      }
+      if (captureTrack && typeof captureTrack.requestFrame === 'function') {
+        captureTrack.requestFrame();
       }
     };
 
     draw();
     const intervalMs = Math.max(40, Math.round(1000 / Math.max(2, profile.fps)));
     const timerId = window.setInterval(draw, intervalMs);
-    const canvasStream = canvas.captureStream(profile.fps);
-    videoOutTracks = canvasStream.getVideoTracks();
     cleanupCanvas = () => {
       window.clearInterval(timerId);
       canvasStream.getTracks().forEach((t) => {
@@ -404,6 +465,12 @@ export function createCompositedRecordingStream(
 
   let timerId = 0;
 
+  const canvasStream = canvas.captureStream(0);
+  const outputTracks: MediaStreamTrack[] = [...canvasStream.getVideoTracks()];
+  const captureTrack = outputTracks[0] as (MediaStreamTrack & { requestFrame?: () => void }) | undefined;
+  let lastCompositeDrawMs = 0;
+  let lastSig = '';
+
   const draw = () => {
     if (!ctx) return;
     const active = getVideos()
@@ -412,6 +479,14 @@ export function createCompositedRecordingStream(
           Boolean(item.video && item.video.readyState >= 2 && item.video.videoWidth > 0)
       )
       .slice(0, 4);
+
+    const nowMs = Date.now();
+    const sig = active.map((a) => `${a.label}:${a.video.currentTime}`).join('|');
+    if (sig === lastSig && lastCompositeDrawMs > 0 && nowMs - lastCompositeDrawMs < 1000) {
+      return;
+    }
+    lastSig = sig;
+    lastCompositeDrawMs = nowMs;
 
     ctx.fillStyle = '#0B0F14';
     ctx.fillRect(0, 0, COMPOSITE_WIDTH, COMPOSITE_HEIGHT);
@@ -422,6 +497,7 @@ export function createCompositedRecordingStream(
       ctx.textAlign = 'center';
       ctx.fillText('Aguardando captura de tela...', COMPOSITE_WIDTH / 2, COMPOSITE_HEIGHT / 2);
       ctx.textAlign = 'left';
+      if (captureTrack && typeof captureTrack.requestFrame === 'function') captureTrack.requestFrame();
       return;
     }
 
@@ -459,12 +535,13 @@ export function createCompositedRecordingStream(
         ctx.fillText(text, rect.x + 10 + padX, rect.y + 28);
       }
     });
+    if (captureTrack && typeof captureTrack.requestFrame === 'function') {
+      captureTrack.requestFrame();
+    }
   };
 
   draw();
   timerId = window.setInterval(draw, Math.round(1000 / Math.max(4, fps)));
-  const canvasStream = canvas.captureStream(fps);
-  const outputTracks: MediaStreamTrack[] = [...canvasStream.getVideoTracks()];
 
   let audioCtx: AudioContext | null = null;
   let audioDest: MediaStreamAudioDestinationNode | null = null;

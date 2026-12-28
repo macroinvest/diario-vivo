@@ -46,9 +46,12 @@ export function parseSlotVideoKey(key: string): { baseOpId: string; slot: number
   return { baseOpId: m[1], slot: Number(m[2]) };
 }
 
+let dbPromise: Promise<IDBDatabase | null> | null = null;
+
 function openDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-  return new Promise((resolve) => {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve) => {
     try {
       const req = indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = () => {
@@ -57,12 +60,35 @@ function openDb(): Promise<IDBDatabase | null> {
           db.createObjectStore(STORE_NAME, { keyPath: 'opId' });
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onclose = () => {
+          dbPromise = null;
+        };
+        db.onversionchange = () => {
+          try {
+            db.close();
+          } catch {
+            // ignore
+          }
+          dbPromise = null;
+        };
+        resolve(db);
+      };
+      req.onerror = () => {
+        dbPromise = null;
+        resolve(null);
+      };
+      req.onblocked = () => {
+        dbPromise = null;
+        resolve(null);
+      };
     } catch {
+      dbPromise = null;
       resolve(null);
     }
   });
+  return dbPromise;
 }
 
 function stripBlob(record: SavedVideoRecord): SavedVideoMeta {
@@ -87,20 +113,27 @@ export async function saveTradeVideo(
     screenCount: Math.max(1, meta.screenCount),
     savedAt: Date.now(),
   };
-  memoryFallback.set(opId, record);
 
   const db = await openDb();
-  if (!db) return stripBlob(record);
-  await new Promise<void>((resolve) => {
+  if (!db) {
+    memoryFallback.set(opId, record);
+    return stripBlob(record);
+  }
+  const ok = await new Promise<boolean>((resolve) => {
     try {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       tx.objectStore(STORE_NAME).put(record);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
     } catch {
-      resolve();
+      resolve(false);
     }
   });
+  if (ok) {
+    memoryFallback.delete(opId);
+  } else {
+    memoryFallback.set(opId, record);
+  }
   return stripBlob(record);
 }
 
@@ -115,33 +148,31 @@ export async function saveTradeVideos(
   if (!opId || valid.length === 0) return [];
   const savedAt = Date.now();
   const screenCount = valid.length;
-  const records: SavedVideoRecord[] = valid.map((item) => {
-    const key = makeSlotVideoKey(opId, item.slot);
-    const rec: SavedVideoRecord = {
-      opId: key,
-      baseOpId: opId,
-      slot: item.slot,
-      slotLabel: item.slotLabel,
-      isPrimary: item.isPrimary,
-      resolution: item.resolution,
-      fps: item.fps,
-      blob: item.blob,
-      fileName: item.fileName,
-      mimeType: item.blob.type || 'video/webm',
-      sizeBytes: item.blob.size,
-      screenCount,
-      savedAt,
-    };
-    memoryFallback.set(key, rec);
-    return rec;
-  });
+  const records: SavedVideoRecord[] = valid.map((item) => ({
+    opId: makeSlotVideoKey(opId, item.slot),
+    baseOpId: opId,
+    slot: item.slot,
+    slotLabel: item.slotLabel,
+    isPrimary: item.isPrimary,
+    resolution: item.resolution,
+    fps: item.fps,
+    blob: item.blob,
+    fileName: item.fileName,
+    mimeType: item.blob.type || 'video/webm',
+    sizeBytes: item.blob.size,
+    screenCount,
+    savedAt,
+  }));
 
   memoryFallback.delete(opId);
 
   const db = await openDb();
-  if (!db) return records.map(stripBlob);
+  if (!db) {
+    for (const rec of records) memoryFallback.set(rec.opId, rec);
+    return records.map(stripBlob);
+  }
 
-  await new Promise<void>((resolve) => {
+  const ok = await new Promise<boolean>((resolve) => {
     try {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       const store = tx.objectStore(STORE_NAME);
@@ -149,38 +180,35 @@ export async function saveTradeVideos(
       for (const rec of records) {
         store.put(rec);
       }
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
     } catch {
-      resolve();
+      resolve(false);
     }
   });
+  if (ok) {
+    for (const rec of records) memoryFallback.delete(rec.opId);
+  } else {
+    for (const rec of records) memoryFallback.set(rec.opId, rec);
+  }
   return records.map(stripBlob);
 }
 
 async function getRawRecord(key: string): Promise<SavedVideoRecord | null> {
   if (!key) return null;
-  const mem = memoryFallback.get(key);
-  if (mem) return mem;
-
   const db = await openDb();
-  if (!db) return null;
+  if (!db) return memoryFallback.get(key) ?? null;
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(STORE_NAME, 'readonly');
       const req = tx.objectStore(STORE_NAME).get(key);
       req.onsuccess = () => {
         const record = req.result as SavedVideoRecord | undefined;
-        if (record?.blob) {
-          memoryFallback.set(key, record);
-          resolve(record);
-        } else {
-          resolve(null);
-        }
+        resolve(record?.blob ? record : memoryFallback.get(key) ?? null);
       };
-      req.onerror = () => resolve(null);
+      req.onerror = () => resolve(memoryFallback.get(key) ?? null);
     } catch {
-      resolve(null);
+      resolve(memoryFallback.get(key) ?? null);
     }
   });
 }

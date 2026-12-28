@@ -2,6 +2,7 @@ import {
   buildGlyphOcrCanvas,
   buildStandardOcrCanvas,
   computeLumaStats,
+  computeNormalizedGlyphMaskHash,
   detectPillSide,
   detectRedText,
   extractVideoRoiImageData,
@@ -25,7 +26,9 @@ import {
 } from '../utils/highFreqCapture.ts';
 
 const TESSERACT_CDN_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js@7.0.0/dist/tesseract.esm.min.js';
-const OCR_WORKER_POOL_SIZE = 1;
+const FAST_DIGITS_MIN_CONFIDENCE = 85;
+const FAST_DIGITS_STORAGE_PREFIX = 'dv_fast_digits_v1_';
+const EXTRA_WORKER_IDLE_MS = 30_000;
 
 const OEM = {
   LSTM_ONLY: 1,
@@ -40,7 +43,7 @@ type PsmValue = (typeof PSM)[keyof typeof PSM];
 
 interface TesseractWorkerLike {
   setParameters: (params: Record<string, string | number>) => Promise<unknown>;
-  recognize: (image: HTMLCanvasElement) => Promise<{ data?: { text?: string } }>;
+  recognize: (image: HTMLCanvasElement) => Promise<{ data?: { text?: string; confidence?: number } }>;
   terminate: () => Promise<unknown>;
 }
 
@@ -143,13 +146,119 @@ export class LocalOcrWorker {
   private generation = 0;
   private frameCache = new Map<string, CachedEntry<unknown>>();
   private hfValueCache = new RoiValueCache(380, 180_000);
+  private qtdGlyphCache = new RoiValueCache(96, 300_000);
   private fastPriceReader = new FastDigitReader();
   private fastMoneyReader = new FastDigitReader();
+  private loadedStorageKeys = new Set<string>();
+  private persistTimer: ReturnType<typeof setTimeout> | null = null;
+  private reusableBufCanvas: HTMLCanvasElement | null = null;
+  private offlineDrainActive = false;
+  private extraWorkerIdleTimer: ReturnType<typeof setTimeout> | null = null;
   private fastHitCount = 0;
   private onProgress?: (status: string, progress: number) => void;
 
   constructor(onProgress?: (status: string, progress: number) => void) {
     this.onProgress = onProgress;
+  }
+
+  private getMaxPoolSize(): number {
+    if (!this.offlineDrainActive) return 1;
+    const cores = typeof navigator !== 'undefined' && typeof navigator.hardwareConcurrency === 'number'
+      ? navigator.hardwareConcurrency
+      : 4;
+    return cores >= 6 ? 2 : 1;
+  }
+
+  /**
+   * Enables an ephemeral 2nd Tesseract worker ONLY during offline bundle drain on >=6-core CPUs.
+   * Immediately terminates extra workers when returning to live trading or after 30s idle.
+   */
+  setOfflineDrainMode(active: boolean): void {
+    this.offlineDrainActive = active;
+    if (this.extraWorkerIdleTimer != null) {
+      clearTimeout(this.extraWorkerIdleTimer);
+      this.extraWorkerIdleTimer = null;
+    }
+    if (!active) {
+      void this.releaseExtraWorkers();
+    } else {
+      this.extraWorkerIdleTimer = setTimeout(() => {
+        this.extraWorkerIdleTimer = null;
+        if (!this.offlineDrainActive) {
+          void this.releaseExtraWorkers();
+        }
+      }, EXTRA_WORKER_IDLE_MS);
+    }
+  }
+
+  async releaseExtraWorkers(): Promise<void> {
+    if (this.pool.length <= 1) return;
+    const extras = this.pool.splice(1);
+    await Promise.allSettled(
+      extras.map(async (s) => {
+        try {
+          await s.worker.terminate();
+        } catch {
+          // ignore
+        }
+      })
+    );
+  }
+
+  private fastDigitsKey(kind: 'price' | 'money', height: number, isDark: boolean): string {
+    return `${FAST_DIGITS_STORAGE_PREFIX}${kind}_h${Math.round(height)}_${isDark ? 'D' : 'L'}`;
+  }
+
+  private ensureFastDigitsLoaded(kind: 'price' | 'money', height: number, isDark: boolean): void {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    const key = this.fastDigitsKey(kind, height, isDark);
+    if (this.loadedStorageKeys.has(key)) return;
+    this.loadedStorageKeys.add(key);
+    try {
+      const raw = window.localStorage.getItem(key);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as unknown;
+      const reader = kind === 'price' ? this.fastPriceReader : this.fastMoneyReader;
+      reader.hydrate(parsed);
+    } catch {
+      // Ignore corrupt localStorage prototype cache
+    }
+  }
+
+  private scheduleFastDigitsPersist(kind: 'price' | 'money', height: number, isDark: boolean): void {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    const key = this.fastDigitsKey(kind, height, isDark);
+    if (this.persistTimer != null) clearTimeout(this.persistTimer);
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null;
+      try {
+        const reader = kind === 'price' ? this.fastPriceReader : this.fastMoneyReader;
+        window.localStorage.setItem(key, JSON.stringify(reader.serialize()));
+      } catch {
+        // Ignore quota errors
+      }
+    }, 600);
+  }
+
+  resetFastDigits(): void {
+    this.fastPriceReader.clear();
+    this.fastMoneyReader.clear();
+    this.hfValueCache.clear();
+    this.qtdGlyphCache.clear();
+    this.loadedStorageKeys.clear();
+    this.fastHitCount = 0;
+    if (typeof window !== 'undefined' && window.localStorage) {
+      try {
+        const toRemove: string[] = [];
+        for (let i = 0; i < window.localStorage.length; i++) {
+          const k = window.localStorage.key(i);
+          if (k && k.startsWith(FAST_DIGITS_STORAGE_PREFIX)) toRemove.push(k);
+        }
+        for (const k of toRemove) window.localStorage.removeItem(k);
+      } catch {
+        // ignore
+      }
+    }
   }
 
   getFastDigitStats(): { priceDigits: number; moneyDigits: number; fastHits: number; cacheSize: number } {
@@ -179,6 +288,9 @@ export class LocalOcrWorker {
       return { value: cached.value, raw: cached.raw, source: 'HASH_CACHE' };
     }
 
+    const stats = computeLumaStats(img);
+    this.ensureFastDigitsLoaded(kind === 'ultimo' ? 'price' : 'money', img.height, stats.mean < 128);
+
     const reader = kind === 'ultimo' ? this.fastPriceReader : this.fastMoneyReader;
     const decoded = reader.decode(img);
     if (!decoded) return null;
@@ -205,9 +317,12 @@ export class LocalOcrWorker {
 
   private createCanvasFromBuffer(img: RgbaBuffer): { canvas: HTMLCanvasElement; imageData: ImageData } | null {
     if (typeof document === 'undefined' || img.width <= 0 || img.height <= 0) return null;
-    const canvas = document.createElement('canvas');
-    canvas.width = img.width;
-    canvas.height = img.height;
+    if (!this.reusableBufCanvas) {
+      this.reusableBufCanvas = document.createElement('canvas');
+    }
+    const canvas = this.reusableBufCanvas;
+    if (canvas.width !== img.width) canvas.width = img.width;
+    if (canvas.height !== img.height) canvas.height = img.height;
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) return null;
     const clamped =
@@ -255,22 +370,26 @@ export class LocalOcrWorker {
     for (const item of candidates) {
       const stats = computeLumaStats(item.data);
       if (stats.pmax < 75 && stats.mean < 42) continue;
+      const isDark = stats.mean < 128;
       const canvas = buildStandardOcrCanvas(item.data);
-      const raw = await this.runLineOcr(canvas, '0123456789., ', this.psmSingleLine);
+      const { text: raw, confidence } = await this.runLineOcr(canvas, '0123456789., ', this.psmSingleLine);
       lastRaw = raw;
       const value = parsePriceOcr(raw);
       const cacheKey = `${cacheKind}|${h}`;
       if (value != null && (!ativoBase || value > 0)) {
         this.hfValueCache.set(cacheKey, value, raw);
         this.hfValueCache.set(`ultimo|${h}`, value, raw);
-        if (/^\d[\d.,\s]*$/.test(raw.trim())) {
-          this.fastPriceReader.learn(item.data, raw);
+        if (confidence >= FAST_DIGITS_MIN_CONFIDENCE && /^\d[\d.,\s]*$/.test(raw.trim())) {
+          this.ensureFastDigitsLoaded('price', item.data.height, isDark);
+          if (this.fastPriceReader.learn(item.data, raw)) {
+            this.scheduleFastDigitsPersist('price', item.data.height, isDark);
+          }
         }
         return { value, raw, source: 'TESSERACT_QUEUE' };
       }
       if (stats.mean < 145) {
         const glyphCanvas = buildGlyphOcrCanvas(item.canvas, item.data);
-        const rawGlyph = await this.runLineOcr(glyphCanvas, '0123456789., ', this.psmSingleLine);
+        const { text: rawGlyph } = await this.runLineOcr(glyphCanvas, '0123456789., ', this.psmSingleLine);
         const valGlyph = parsePriceOcr(rawGlyph);
         if (valGlyph != null && (!ativoBase || valGlyph > 0)) {
           this.hfValueCache.set(cacheKey, valGlyph, rawGlyph);
@@ -314,8 +433,9 @@ export class LocalOcrWorker {
       const isRed = detectRedText(targetData);
       const stats = computeLumaStats(targetData);
       if (!isRed && stats.pmax < 75 && stats.mean < 42) continue;
+      const isDark = stats.mean < 128;
       const canvas = buildStandardOcrCanvas(targetData);
-      const raw = await this.runLineOcr(canvas, '0123456789R$.,-+–— ', this.psmSingleLine);
+      const { text: raw, confidence } = await this.runLineOcr(canvas, '0123456789R$.,-+–— ', this.psmSingleLine);
       lastRaw = raw;
       const value = parseMoneyOcr(raw, isRed);
       if (value != null) {
@@ -323,8 +443,16 @@ export class LocalOcrWorker {
         if (cacheKind === 'res_aberto') {
           this.hfValueCache.set(`res_aberto|${h}`, value, raw);
         }
-        if (/^(?:(?:US|R)\s*[$S]\s*)?[-–—+]?\s*\d[\d.,\s]*$/i.test(raw.trim())) {
-          this.fastMoneyReader.learn(targetData, raw);
+        if (
+          confidence >= FAST_DIGITS_MIN_CONFIDENCE &&
+          Number.isFinite(value) &&
+          Math.abs(value) < 500_000 &&
+          /^(?:(?:US|R)\s*[$S]\s*)?[-–—+]?\s*\d[\d.,\s]*$/i.test(raw.trim())
+        ) {
+          this.ensureFastDigitsLoaded('money', targetData.height, isDark);
+          if (this.fastMoneyReader.learn(targetData, raw)) {
+            this.scheduleFastDigitsPersist('money', targetData.height, isDark);
+          }
         }
         return { value, raw, source: 'TESSERACT_QUEUE' };
       }
@@ -335,17 +463,12 @@ export class LocalOcrWorker {
   async readQtdFromBuffer(
     img: RgbaBuffer,
     allowColorDigit = true,
-    hash?: string
+    _hash?: string
   ): Promise<QtdOcrReading> {
     const prepared = this.createCanvasFromBuffer(img);
     if (!prepared) {
       return { state: 'UNKNOWN', qty: null, raw: '', diffRatio: 0, pillSide: null };
     }
-
-    const cacheKey = `qtd_buf|${allowColorDigit ? 1 : 0}`;
-    const frameSig = hash || computeFastFrameSignature(prepared.imageData);
-    const cached = this.getCached<QtdOcrReading>(cacheKey, frameSig);
-    if (cached) return cached;
 
     const wide = isWideBoletaRow(img.width, img.height);
     const rightSlice =
@@ -359,14 +482,38 @@ export class LocalOcrWorker {
     const pillSide = detectPillSide(rData);
 
     if (pillSide === null && stats.pmax < 105 && stats.mean < 75) {
-      const zeroRes: QtdOcrReading = { state: 'ZERADO', qty: 0, raw: '-', diffRatio: 1, pillSide };
-      this.setCached(cacheKey, frameSig, zeroRes);
-      return zeroRes;
+      return { state: 'ZERADO', qty: 0, raw: '-', diffRatio: 1, pillSide };
+    }
+
+    // Contrast-normalized glyph-mask LRU cache: same "2 V" on green profit vs red drawdown hits cache in O(1),
+    // while pillSide is ALWAYS recomputed live above for the current frame.
+    const glyphKey = `qtd_gm|${allowColorDigit ? 1 : 0}|${computeNormalizedGlyphMaskHash(rData, false)}`;
+    const glyphHit = this.qtdGlyphCache.get(glyphKey);
+    if (glyphHit) {
+      const parsedHit = parseQtdText(glyphHit.raw, {
+        meanLuma: stats.mean,
+        p75: stats.p75,
+        pillSide,
+        allowColorDigit,
+        diffRatio: 1,
+        hasBaseline: false,
+        isWide: wide,
+      });
+      if (parsedHit.state === 'COMPRA' || parsedHit.state === 'VENDA' || parsedHit.state === 'ZERADO') {
+        this.fastHitCount += 1;
+        return {
+          state: parsedHit.state,
+          qty: parsedHit.qty,
+          raw: parsedHit.normalized,
+          diffRatio: 1,
+          pillSide,
+        };
+      }
     }
 
     const whitelist = '0123456789CVcvIl|-–—';
     const glyphCanvas = buildGlyphOcrCanvas(rCanvas, rData);
-    const raw1 = (await this.runLineOcr(glyphCanvas, whitelist, this.psmSingleLine)).replace(/\s+/g, '');
+    const raw1 = (await this.runLineOcr(glyphCanvas, whitelist, this.psmSingleLine)).text.replace(/\s+/g, '');
     const p1 = parseQtdText(raw1, {
       meanLuma: stats.mean,
       p75: stats.p75,
@@ -377,18 +524,17 @@ export class LocalOcrWorker {
       isWide: wide,
     });
     if (p1.state === 'COMPRA' || p1.state === 'VENDA') {
-      const res: QtdOcrReading = {
+      this.qtdGlyphCache.set(glyphKey, p1.qty ?? null, raw1);
+      return {
         state: p1.state,
         qty: p1.qty,
         raw: p1.normalized,
         diffRatio: 1,
         pillSide,
       };
-      this.setCached(cacheKey, frameSig, res);
-      return res;
     }
 
-    const r2 = (await this.runLineOcr(buildStandardOcrCanvas(rData), whitelist, this.psmSingleLine)).replace(/\s+/g, '');
+    const r2 = (await this.runLineOcr(buildStandardOcrCanvas(rData), whitelist, this.psmSingleLine)).text.replace(/\s+/g, '');
     const p2 = parseQtdText(r2, {
       meanLuma: stats.mean,
       p75: stats.p75,
@@ -399,15 +545,14 @@ export class LocalOcrWorker {
       isWide: wide,
     });
     if (p2.state === 'COMPRA' || p2.state === 'VENDA') {
-      const res: QtdOcrReading = {
+      this.qtdGlyphCache.set(glyphKey, p2.qty ?? null, r2);
+      return {
         state: p2.state,
         qty: p2.qty,
         raw: p2.normalized,
         diffRatio: 1,
         pillSide,
       };
-      this.setCached(cacheKey, frameSig, res);
-      return res;
     }
 
     const finalParsed = parseQtdText(p1.normalized || r2, {
@@ -419,15 +564,16 @@ export class LocalOcrWorker {
       hasBaseline: false,
       isWide: wide,
     });
-    const finalRes: QtdOcrReading = {
+    if (finalParsed.state === 'ZERADO') {
+      this.qtdGlyphCache.set(glyphKey, 0, finalParsed.normalized || '-');
+    }
+    return {
       state: finalParsed.state,
       qty: finalParsed.qty,
       raw: finalParsed.normalized,
       diffRatio: 1,
       pillSide,
     };
-    this.setCached(cacheKey, frameSig, finalRes);
-    return finalRes;
   }
 
   private getCached<T>(key: string, sig: string): T | undefined {
@@ -534,7 +680,7 @@ export class LocalOcrWorker {
   async warmupPool(desiredSize = 1): Promise<void> {
     try {
       await this.ensureReady();
-      const target = Math.max(1, Math.min(OCR_WORKER_POOL_SIZE, Math.floor(desiredSize)));
+      const target = Math.max(1, Math.min(this.getMaxPoolSize(), Math.floor(desiredSize)));
       const needed = Math.max(0, target - (this.pool.length + this.spawningCount));
       if (needed <= 0) return;
       await Promise.allSettled(Array.from({ length: needed }, () => this.spawnWorkerSlot(false)));
@@ -559,8 +705,9 @@ export class LocalOcrWorker {
       return idle;
     }
 
-    // Scale pool lazily up to OCR_WORKER_POOL_SIZE (3 parallel Web Workers) on concurrent calls
-    if (this.pool.length + this.spawningCount < OCR_WORKER_POOL_SIZE) {
+    // Scale pool lazily to 2 ONLY during offline idle drain on >=6-core CPUs
+    const maxSize = this.getMaxPoolSize();
+    if (this.pool.length + this.spawningCount < maxSize) {
       try {
         const extra = await this.spawnWorkerSlot(false);
         if (!extra.busy) {
@@ -598,11 +745,15 @@ export class LocalOcrWorker {
     }
   }
 
-  private async runLineOcr(canvas: HTMLCanvasElement, whitelist: string, psm?: PsmValue): Promise<string> {
+  private async runLineOcr(
+    canvas: HTMLCanvasElement,
+    whitelist: string,
+    psm?: PsmValue
+  ): Promise<{ text: string; confidence: number }> {
     const myGen = this.generation;
     const slot = await this.acquireSlot();
     try {
-      if (myGen !== this.generation) return '';
+      if (myGen !== this.generation) return { text: '', confidence: 0 };
       const targetPsm = psm ?? this.psmSingleLine;
       if (slot.lastPsm !== targetPsm || slot.lastWhitelist !== whitelist) {
         await slot.worker.setParameters({
@@ -613,7 +764,10 @@ export class LocalOcrWorker {
         slot.lastWhitelist = whitelist;
       }
       const res = await slot.worker.recognize(canvas);
-      return (res.data?.text ?? '').replace(/[\r\n\s]+/g, ' ').trim();
+      return {
+        text: (res.data?.text ?? '').replace(/[\r\n\s]+/g, ' ').trim(),
+        confidence: typeof res.data?.confidence === 'number' ? res.data.confidence : 0,
+      };
     } finally {
       this.releaseSlot(slot);
     }
@@ -661,7 +815,7 @@ export class LocalOcrWorker {
 
     const whitelist = '0123456789CVcvIl|-–—';
     const glyphCanvas = buildGlyphOcrCanvas(rCanvas, rData);
-    const raw1 = (await this.runLineOcr(glyphCanvas, whitelist, this.psmSingleLine)).replace(/\s+/g, '');
+    const raw1 = (await this.runLineOcr(glyphCanvas, whitelist, this.psmSingleLine)).text.replace(/\s+/g, '');
     const p1 = parseQtdText(raw1, {
       meanLuma: stats.mean,
       p75: stats.p75,
@@ -689,7 +843,7 @@ export class LocalOcrWorker {
     ];
     let bestRaw = p1.normalized;
     for (const pass of passes) {
-      const r2 = (await this.runLineOcr(pass.build(), whitelist, pass.psm)).replace(/\s+/g, '');
+      const r2 = (await this.runLineOcr(pass.build(), whitelist, pass.psm)).text.replace(/\s+/g, '');
       const p2 = parseQtdText(r2, {
         meanLuma: stats.mean,
         p75: stats.p75,
@@ -751,14 +905,23 @@ export class LocalOcrWorker {
       const isRed = detectRedText(data);
       const stats = computeLumaStats(data);
       if (!isRed && stats.pmax < 75 && stats.mean < 42) continue;
+      const isDark = stats.mean < 128;
       const canvas = buildStandardOcrCanvas(data);
-      const raw = await this.runLineOcr(canvas, '0123456789R$.,-+–— ', this.psmSingleLine);
+      const { text: raw, confidence } = await this.runLineOcr(canvas, '0123456789R$.,-+–— ', this.psmSingleLine);
       const value = parseMoneyOcr(raw, isRed);
       if (value != null) {
         const res = { value, raw };
         this.setCached(cacheKey, frameSig, res);
-        if (/^(?:(?:US|R)\s*[$S]\s*)?[-–—+]?\s*\d[\d.,\s]*$/i.test(raw.trim())) {
-          this.fastMoneyReader.learn(data, raw);
+        if (
+          confidence >= FAST_DIGITS_MIN_CONFIDENCE &&
+          Number.isFinite(value) &&
+          Math.abs(value) < 500_000 &&
+          /^(?:(?:US|R)\s*[$S]\s*)?[-–—+]?\s*\d[\d.,\s]*$/i.test(raw.trim())
+        ) {
+          this.ensureFastDigitsLoaded('money', data.height, isDark);
+          if (this.fastMoneyReader.learn(data, raw)) {
+            this.scheduleFastDigitsPersist('money', data.height, isDark);
+          }
         }
         this.hfValueCache.set(`res_aberto|${computeRoiChangeHash(cap.imageData, true)}`, value, raw);
         return res;
@@ -796,23 +959,25 @@ export class LocalOcrWorker {
     for (const item of candidates) {
       const stats = computeLumaStats(item.data);
       if (stats.pmax < 75 && stats.mean < 42) continue;
+      const isDark = stats.mean < 128;
       const canvas = buildStandardOcrCanvas(item.data);
-      // Strictly numeric whitelist so '5' never becomes '$' and '6' never becomes 'c'
-      const raw = await this.runLineOcr(canvas, '0123456789., ', this.psmSingleLine);
+      const { text: raw, confidence } = await this.runLineOcr(canvas, '0123456789., ', this.psmSingleLine);
       const value = parsePriceOcr(raw);
       if (value != null && (!ativoBase || value > 0)) {
         const res = { value, raw };
         this.setCached(cacheKey, frameSig, res);
-        if (/^\d[\d.,\s]*$/.test(raw.trim())) {
-          this.fastPriceReader.learn(item.data, raw);
+        if (confidence >= FAST_DIGITS_MIN_CONFIDENCE && /^\d[\d.,\s]*$/.test(raw.trim())) {
+          this.ensureFastDigitsLoaded('price', item.data.height, isDark);
+          if (this.fastPriceReader.learn(item.data, raw)) {
+            this.scheduleFastDigitsPersist('price', item.data.height, isDark);
+          }
         }
         this.hfValueCache.set(`ultimo|${computeRoiChangeHash(cap.imageData, false)}`, value, raw);
         return res;
       }
-      // Fallback for bright digits on colored Profit Pro chart/DOM LAST tags (skipped in fastSinglePass mode)
       if (!fastSinglePass && stats.mean < 145) {
         const glyphCanvas = buildGlyphOcrCanvas(item.canvas, item.data);
-        const rawGlyph = await this.runLineOcr(glyphCanvas, '0123456789., ', this.psmSingleLine);
+        const { text: rawGlyph } = await this.runLineOcr(glyphCanvas, '0123456789., ', this.psmSingleLine);
         const valGlyph = parsePriceOcr(rawGlyph);
         if (valGlyph != null && (!ativoBase || valGlyph > 0)) {
           const res = { value: valGlyph, raw: rawGlyph };
@@ -848,7 +1013,7 @@ export class LocalOcrWorker {
     }
 
     const canvas = buildStandardOcrCanvas(cap.imageData);
-    const raw = await this.runLineOcr(canvas, '0123456789.,BidAsk: ', this.psmSingleLine);
+    const { text: raw } = await this.runLineOcr(canvas, '0123456789.,BidAsk: ', this.psmSingleLine);
     const parsed = parseBidAskText(raw, ativoBase);
     const res = { ...parsed, raw };
     this.setCached(cacheKey, frameSig, res);
@@ -857,10 +1022,22 @@ export class LocalOcrWorker {
 
   async terminate(): Promise<void> {
     this.generation += 1;
+    if (this.persistTimer != null) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    if (this.extraWorkerIdleTimer != null) {
+      clearTimeout(this.extraWorkerIdleTimer);
+      this.extraWorkerIdleTimer = null;
+    }
+    this.offlineDrainActive = false;
+    this.reusableBufCanvas = null;
     this.frameCache.clear();
     this.hfValueCache.clear();
+    this.qtdGlyphCache.clear();
     this.fastPriceReader.clear();
     this.fastMoneyReader.clear();
+    this.loadedStorageKeys.clear();
     this.fastHitCount = 0;
     this.primaryInitPromise = null;
     const pendingWaiters = this.waiters.splice(0, this.waiters.length);

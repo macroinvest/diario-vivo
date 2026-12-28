@@ -195,16 +195,22 @@ export interface KeyframeScreenSource {
   rois?: SensorRoiRect[];
 }
 
-/**
- * Captures all currently active monitors into ONE sharp, privacy-masked JPEG composite.
- * Using a single composite grid per key moment costs ~4x fewer tokens than sending
- * 4 separate images while preserving full chart + book + boleta visibility.
- */
-export function captureMultiScreenKeyframeDataUrl(
+let reusableKeyframeCanvas: HTMLCanvasElement | null = null;
+
+function getReusableKeyframeCanvas(width: number, height: number): HTMLCanvasElement {
+  if (!reusableKeyframeCanvas) {
+    reusableKeyframeCanvas = document.createElement('canvas');
+  }
+  if (reusableKeyframeCanvas.width !== width) reusableKeyframeCanvas.width = width;
+  if (reusableKeyframeCanvas.height !== height) reusableKeyframeCanvas.height = height;
+  return reusableKeyframeCanvas;
+}
+
+function drawMultiScreenKeyframeToCanvas(
   sources: KeyframeScreenSource[],
   maxWidth = 1280,
   quality = 0.72
-): string | null {
+): { canvas: HTMLCanvasElement; quality: number } | null {
   const live = sources.filter(
     (s): s is KeyframeScreenSource & { video: HTMLVideoElement } =>
       Boolean(s.video && s.video.readyState >= 2 && s.video.videoWidth > 0 && s.video.videoHeight > 0)
@@ -220,9 +226,7 @@ export function captureMultiScreenKeyframeDataUrl(
       ? Math.max(360, Math.round((first.videoHeight / Math.max(1, first.videoWidth)) * baseW))
       : Math.round((baseW * 9) / 16);
 
-  const canvas = document.createElement('canvas');
-  canvas.width = baseW;
-  canvas.height = baseH;
+  const canvas = getReusableKeyframeCanvas(baseW, baseH);
   const ctx = canvas.getContext('2d');
   if (!ctx) return null;
 
@@ -253,5 +257,67 @@ export function captureMultiScreenKeyframeDataUrl(
     }
   }
 
-  return canvas.toDataURL('image/jpeg', effectiveQuality);
+  return { canvas, quality: effectiveQuality };
+}
+
+function blobToDataUrl(blob: Blob): Promise<string | null> {
+  return new Promise((resolve) => {
+    try {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+      reader.onerror = () => resolve(null);
+      reader.readAsDataURL(blob);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+/**
+ * Captures all currently active monitors into ONE sharp, privacy-masked JPEG composite.
+ * Using a single composite grid per key moment costs ~4x fewer tokens than sending
+ * 4 separate images while preserving full chart + book + boleta visibility.
+ */
+export function captureMultiScreenKeyframeDataUrl(
+  sources: KeyframeScreenSource[],
+  maxWidth = 1280,
+  quality = 0.72
+): string | null {
+  const drawn = drawMultiScreenKeyframeToCanvas(sources, maxWidth, quality);
+  if (!drawn) return null;
+  return drawn.canvas.toDataURL('image/jpeg', drawn.quality);
+}
+
+/**
+ * Draws the exact order-moment frame synchronously (<1ms) onto a reusable canvas,
+ * then encodes JPEG off the main thread via canvas.toBlob() to eliminate 20-45ms UI freezes.
+ */
+export function captureMultiScreenKeyframeDataUrlAsync(
+  sources: KeyframeScreenSource[],
+  maxWidth = 1280,
+  quality = 0.72
+): Promise<string | null> {
+  const drawn = drawMultiScreenKeyframeToCanvas(sources, maxWidth, quality);
+  if (!drawn) return Promise.resolve(null);
+  const { canvas, quality: q } = drawn;
+  if (typeof canvas.toBlob !== 'function') {
+    return Promise.resolve(canvas.toDataURL('image/jpeg', q));
+  }
+  return new Promise((resolve) => {
+    try {
+      canvas.toBlob(
+        (blob) => {
+          if (!blob) {
+            resolve(null);
+            return;
+          }
+          void blobToDataUrl(blob).then(resolve);
+        },
+        'image/jpeg',
+        q
+      );
+    } catch {
+      resolve(null);
+    }
+  });
 }

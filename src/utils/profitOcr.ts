@@ -184,33 +184,109 @@ export function detectRedText(buf: RgbaBuffer): boolean {
   return redPx >= 6 && redPx > greenPx * 2;
 }
 
+const _LUMA_HIST = new Uint32Array(256);
+
 /**
- * Computes luminance stats (mean, p75, pmax) for an RGBA buffer.
+ * Computes luminance stats (mean, p75, p84, pmax, pmin) in O(n) using a reusable 256-bin histogram
+ * (zero per-frame Float32Array allocations and zero O(n log n) sort).
  */
 export function computeLumaStats(buf: RgbaBuffer): { mean: number; p75: number; p84: number; pmax: number; pmin: number } {
-  const n = Math.max(1, Math.floor(buf.data.length / 4));
-  const lumas = new Float32Array(n);
+  const data = buf.data;
+  const n = Math.max(1, Math.floor(data.length / 4));
+  _LUMA_HIST.fill(0);
   let sum = 0;
   let pmin = 255;
   let pmax = 0;
-  for (let i = 0; i < n; i++) {
-    const o = i * 4;
-    const l = 0.299 * buf.data[o] + 0.587 * buf.data[o + 1] + 0.114 * buf.data[o + 2];
-    lumas[i] = l;
+  const len = n * 4;
+  for (let o = 0; o < len; o += 4) {
+    // ITU-R BT.601 fixed-point luma (matches 0.299r + 0.587g + 0.114b within <0.5)
+    const l = (77 * data[o] + 150 * data[o + 1] + 29 * data[o + 2] + 128) >> 8;
+    _LUMA_HIST[l] += 1;
     sum += l;
     if (l < pmin) pmin = l;
     if (l > pmax) pmax = l;
   }
-  const sorted = Float32Array.from(lumas).sort();
-  const idx75 = Math.min(n - 1, Math.floor(n * 0.75));
-  const idx84 = Math.min(n - 1, Math.floor(n * 0.84));
+  const target75 = Math.min(n - 1, Math.floor(n * 0.75));
+  const target84 = Math.min(n - 1, Math.floor(n * 0.84));
+  let cum = 0;
+  let p75 = pmin;
+  let p84 = pmin;
+  let found75 = false;
+  let found84 = false;
+  for (let b = pmin; b <= pmax; b++) {
+    cum += _LUMA_HIST[b];
+    if (!found75 && cum > target75) {
+      p75 = b;
+      found75 = true;
+    }
+    if (!found84 && cum > target84) {
+      p84 = b;
+      found84 = true;
+      break;
+    }
+  }
   return {
     mean: sum / n,
-    p75: sorted[idx75],
-    p84: sorted[idx84],
+    p75,
+    p84,
     pmax,
     pmin,
   };
+}
+
+/**
+ * Computes a background-color-invariant foreground glyph mask hash for Qtd pills.
+ * Normalizes luma via (luma - pmin) / (pmax - pmin) so the exact same "2 V" text rendered on a
+ * green profit pill vs red drawdown pill produces the exact same cache key.
+ */
+export function computeNormalizedGlyphMaskHash(buf: RgbaBuffer, focusRightForWide = false): string {
+  const { width, height, data } = buf;
+  if (width <= 0 || height <= 0 || data.length < width * height * 4) return 'gm:0x0';
+  const wide = focusRightForWide && isWideBoletaRow(width, height);
+  const startX = wide && width - Math.round(width * 0.56) >= 40 ? Math.round(width * 0.56) : 0;
+
+  let pmin = 255;
+  let pmax = 0;
+  let sum = 0;
+  let count = 0;
+  for (let y = 0; y < height; y++) {
+    const rowOff = y * width;
+    for (let x = startX; x < width; x++) {
+      const o = (rowOff + x) * 4;
+      const l = (77 * data[o] + 150 * data[o + 1] + 29 * data[o + 2] + 128) >> 8;
+      if (l < pmin) pmin = l;
+      if (l > pmax) pmax = l;
+      sum += l;
+      count += 1;
+    }
+  }
+  const span = pmax - pmin;
+  if (span < 28 || count === 0) {
+    return `gm:flat:${width - startX}x${height}:${pmax >> 4}`;
+  }
+  const mean = sum / count;
+  const brightOnDark = mean < (pmin + pmax) * 0.55;
+  const thr = pmin + span * (brightOnDark ? 0.52 : 0.48);
+
+  const stepX = Math.max(1, Math.floor((width - startX) / 48));
+  const stepY = Math.max(1, Math.floor(height / 18));
+  let h1 = 2166136261 >>> 0;
+  let h2 = 0x9e3779b9 >>> 0;
+  let fgCount = 0;
+  for (let y = 0; y < height; y += stepY) {
+    const rowOff = y * width;
+    for (let x = startX; x < width; x += stepX) {
+      const o = (rowOff + x) * 4;
+      const l = (77 * data[o] + 150 * data[o + 1] + 29 * data[o + 2] + 128) >> 8;
+      const fg = brightOnDark ? (l >= thr ? 1 : 0) : l <= thr ? 1 : 0;
+      fgCount += fg;
+      h1 ^= fg | (((x - startX) & 7) << 1);
+      h1 = Math.imul(h1, 16777619) >>> 0;
+      h2 ^= fg + (y & 31) * 31 + ((x - startX) & 63);
+      h2 = Math.imul(h2, 2246822507) >>> 0;
+    }
+  }
+  return `gm:${width - startX}x${height}:${fgCount}:${h1.toString(36)}:${h2.toString(36)}`;
 }
 
 export function isWideBoletaRow(width: number, height: number): boolean {

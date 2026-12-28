@@ -5,9 +5,13 @@ import {
   type NewOperationDraft,
   type ScreenSnapshot,
 } from './liveSessionTracker.ts';
-import { filterPlausibleHighFreqMoney, filterPlausibleHighFreqPrices } from './highFreqCapture.ts';
+import {
+  filterPlausibleHighFreqMoneyItems,
+  filterPlausibleHighFreqPriceItems,
+} from './highFreqCapture.ts';
 import { isPlausiblePrice, resolveMatchedAssetForPrice } from './profitOcr.ts';
-import { getTickSize, getValorPonto, resolveBaseTicker, roundHalfUp } from './tradingMath.ts';
+import { getValorPonto, resolveBaseTicker, roundHalfUp } from './tradingMath.ts';
+import type { RtdBundleTick, RtdEntrySnapshot } from './rtdBridge.ts';
 
 export interface DecodedNumericPoint {
   tsMs: number;
@@ -33,6 +37,9 @@ export interface DecodedTradeBundleInput {
   medioSamples: DecodedNumericPoint[];
   resAbertoSamples: DecodedNumericPoint[];
   ultimoSamples: DecodedNumericPoint[];
+  rtdTicksBySym?: Record<string, RtdBundleTick[]>;
+  rtdEntrySnapshot?: Record<string, RtdEntrySnapshot>;
+  preferReplay?: boolean;
   workspace: Partial<Workspace>;
   mode: SessionMode;
   activeOpKey: string | null;
@@ -50,6 +57,7 @@ export interface ReconstructedTradeResult {
     medio: number;
     resAberto: number;
     ultimo: number;
+    rtdTicks?: number;
   };
 }
 
@@ -124,6 +132,96 @@ export function selectBundleDecodeIndices<T extends { hash: string }>(
     }
   }
   return Array.from(picked).sort((a, b) => a - b);
+}
+
+/**
+ * Selects Médio frame indices aligned to detected Qtd transitions (+100..200ms after change
+ * to handle Profit Pro repaint lag), plus entry/exit anchors and evenly spaced fill.
+ */
+export function selectMedioIndicesForQtdTransitions<T extends { tsMs: number; hash: string }>(
+  medioFrames: T[],
+  qtdSamples: DecodedQtdPoint[],
+  maxCount = 12
+): number[] {
+  if (!Array.isArray(medioFrames) || medioFrames.length === 0 || maxCount <= 0) return [];
+  const baseIndices = selectBundleDecodeIndices(medioFrames, Math.min(maxCount, 8));
+  const picked = new Set<number>(baseIndices);
+
+  if (Array.isArray(qtdSamples) && qtdSamples.length > 1) {
+    const sortedQtd = [...qtdSamples].sort((a, b) => a.tsMs - b.tsMs);
+    for (let i = 1; i < sortedQtd.length && picked.size < maxCount; i++) {
+      if (sortedQtd[i].qty === sortedQtd[i - 1].qty) continue;
+      const targetTs = sortedQtd[i].tsMs + 140; // ~100-200ms repaint lag window
+      let bestIdx = -1;
+      let bestDist = Infinity;
+      for (let m = 0; m < medioFrames.length; m++) {
+        const dt = Math.abs(medioFrames[m].tsMs - targetTs);
+        if (dt < bestDist) {
+          bestDist = dt;
+          bestIdx = m;
+        }
+      }
+      if (bestIdx >= 0) picked.add(bestIdx);
+    }
+  }
+  return Array.from(picked).sort((a, b) => a - b).slice(0, maxCount);
+}
+
+/**
+ * Matches in-process fused RTD ticks strictly to the traded base asset and Replay vs Live mode.
+ * Returns null if no exact symbol ticks are available (Profit One / disconnected RTD falls back to OCR).
+ */
+export function extractMatchedRtdUltimoSamples(params: {
+  rtdTicksBySym?: Record<string, RtdBundleTick[]>;
+  rtdEntrySnapshot?: Record<string, RtdEntrySnapshot>;
+  ativoBase: string;
+  preferReplay: boolean;
+  startedMs: number;
+  closedMs: number;
+}): { symbol: string; samples: DecodedNumericPoint[] } | null {
+  const { rtdTicksBySym, rtdEntrySnapshot, ativoBase, preferReplay, startedMs, closedMs } = params;
+  if (!rtdTicksBySym || typeof rtdTicksBySym !== 'object') return null;
+
+  const base = (ativoBase || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!base) return null;
+
+  const matchesSym = (sym: string): boolean => {
+    const up = sym.toUpperCase();
+    return up.startsWith(`${base}FUT_`) || up.startsWith(`${base}_`) || up === base;
+  };
+
+  const candidates = Object.keys(rtdTicksBySym)
+    .filter((sym) => matchesSym(sym) && Array.isArray(rtdTicksBySym[sym]) && rtdTicksBySym[sym].length > 0);
+  if (candidates.length === 0) return null;
+
+  candidates.sort((a, b) => {
+    const aRep = a.toUpperCase().endsWith('_G_0') || Boolean(rtdEntrySnapshot?.[a]?.isReplay);
+    const bRep = b.toUpperCase().endsWith('_G_0') || Boolean(rtdEntrySnapshot?.[b]?.isReplay);
+    const aPref = aRep === preferReplay ? 0 : 1;
+    const bPref = bRep === preferReplay ? 0 : 1;
+    if (aPref !== bPref) return aPref - bPref;
+    return (rtdTicksBySym[b]?.length ?? 0) - (rtdTicksBySym[a]?.length ?? 0);
+  });
+
+  const bestSym = candidates[0];
+  const minTs = startedMs - 400;
+  const maxTs = closedMs + 250;
+  const samples: DecodedNumericPoint[] = [];
+  for (const t of rtdTicksBySym[bestSym]) {
+    if (
+      t &&
+      typeof t.ult === 'number' &&
+      Number.isFinite(t.ult) &&
+      t.ult > 0 &&
+      t.tsMs >= minTs &&
+      t.tsMs <= maxTs
+    ) {
+      samples.push({ tsMs: t.tsMs, value: t.ult });
+    }
+  }
+  if (samples.length === 0) return null;
+  samples.sort((a, b) => a.tsMs - b.tsMs);
+  return { symbol: bestSym, samples };
 }
 
 /**
@@ -289,40 +387,37 @@ export function reconstructTradeFromBundle(input: DecodedTradeBundleInput): Reco
   const refPrice = medioClean[0]?.value ?? null;
   const maxQtd = qtdClean.reduce((acc, s) => Math.max(acc, s.qty), 1);
 
-  // Filter entire trade's 90 Hz LAST and Res. Aberto timelines for isolated 1-frame OCR glitches
-  const sortedUltimo = [...input.ultimoSamples]
+  const matchedRtd = extractMatchedRtdUltimoSamples({
+    rtdTicksBySym: input.rtdTicksBySym,
+    rtdEntrySnapshot: input.rtdEntrySnapshot,
+    ativoBase,
+    preferReplay: input.preferReplay ?? mode === 'TREINO',
+    startedMs,
+    closedMs: safeClosedMs,
+  });
+
+  // Prefer exact in-process RTD ticks for ultimo (zero OCR error, <0.5ms latency); fall back to OCR stream
+  const sortedUltimo = (matchedRtd ? matchedRtd.samples : [...input.ultimoSamples])
     .filter((s) => Number.isFinite(s.value) && s.value > 0)
     .sort((a, b) => a.tsMs - b.tsMs);
-  const validUltimoValues = new Set(
-    filterPlausibleHighFreqPrices({
-      samples: sortedUltimo,
-      ativoBase,
-      refPrice,
-      workspace,
-    })
-  );
-  const tickSize = getTickSize(workspace, ativoBase) || 0.5;
-  const ultimoClean = sortedUltimo
-    .map((s) => ({
-      tsMs: s.tsMs,
-      value: Number((Math.round(s.value / tickSize) * tickSize).toFixed(4)),
-    }))
-    .filter((s) => validUltimoValues.has(s.value));
+  const ultimoClean = filterPlausibleHighFreqPriceItems({
+    samples: sortedUltimo,
+    ativoBase,
+    refPrice,
+    workspace,
+  });
 
   const sortedRa = [...input.resAbertoSamples]
     .filter((s) => Number.isFinite(s.value))
     .sort((a, b) => a.tsMs - b.tsMs);
   const deltaRd = rdBefore != null && rdAfter != null ? rdAfter - rdBefore : null;
-  const validRaValues = new Set(
-    filterPlausibleHighFreqMoney({
-      samples: sortedRa,
-      maxContratos: maxQtd,
-      ativoBase,
-      workspace,
-      refMoney: deltaRd,
-    })
-  );
-  const raClean = sortedRa.filter((s) => validRaValues.has(s.value));
+  const raClean = filterPlausibleHighFreqMoneyItems({
+    samples: sortedRa,
+    maxContratos: maxQtd,
+    ativoBase,
+    workspace,
+    refMoney: deltaRd,
+  });
 
   // Build ordered timeline of distinct event timestamps within [startedMs .. safeClosedMs]
   const tsSet = new Set<number>([startedMs]);
@@ -468,6 +563,7 @@ export function reconstructTradeFromBundle(input: DecodedTradeBundleInput): Reco
       medio: medioClean.length,
       resAberto: raClean.length,
       ultimo: ultimoClean.length,
+      rtdTicks: matchedRtd ? matchedRtd.samples.length : 0,
     },
   };
 }

@@ -15,7 +15,7 @@ export const DEFAULT_BUNDLE_POP_URL = 'http://127.0.0.1:8765/bundle-pop';
 export const DEFAULT_BUNDLE_PROBE_URL = 'http://127.0.0.1:8765/bundle-probe';
 export const TURBO_IDLE_HZ = 30;
 export const TURBO_IN_POSITION_HZ = 90;
-export const CONNECTOR_VERSION = '1.0.11';
+export const CONNECTOR_VERSION = '1.0.12';
 
 export function computeTurboTargetHz(inPosition: boolean): number {
   return inPosition ? TURBO_IN_POSITION_HZ : TURBO_IDLE_HZ;
@@ -177,6 +177,24 @@ export interface WindowsBundleStatusPayload {
   lastQtdRect?: { left: number; top: number; width: number; height: number } | null;
 }
 
+export interface RtdBundleTick {
+  tsMs: number;
+  ult: number | null;
+  agrSaldo?: number | null;
+}
+
+export interface RtdEntrySnapshot {
+  symbol: string;
+  ult: number | null;
+  ocp: number | null;
+  ovd: number | null;
+  ptax: number | null;
+  aju: number | null;
+  fec: number | null;
+  agrSaldo: number | null;
+  isReplay: boolean;
+}
+
 export interface WindowsSealedBundlePayload {
   bundleId: number;
   side: 'COMPRA' | 'VENDA';
@@ -190,6 +208,9 @@ export interface WindowsSealedBundlePayload {
     res_aberto: WindowsBundleRawFrame[];
     ultimo: WindowsBundleRawFrame[];
   };
+  rtdTicksBySym?: Record<string, RtdBundleTick[]>;
+  rtdEntrySnapshot?: Record<string, RtdEntrySnapshot>;
+  protocol?: 'DVBD' | 'JSON';
 }
 
 export interface WindowsBundlePopResponse {
@@ -561,10 +582,12 @@ import ctypes
 from ctypes import POINTER, Structure, byref, c_int, c_long, c_uint, c_void_p, wintypes
 import hashlib
 import json
+import struct
 import sys
 import threading
 import time
 import unicodedata
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -580,7 +603,8 @@ except ImportError:
 
 PORT = ${port}
 CONNECTOR_VERSION = "${CONNECTOR_VERSION}"
-POLL_INTERVAL_SEC = 0.20
+POLL_INTERVAL_IDLE_SEC = 0.20
+POLL_INTERVAL_ACTIVE_SEC = 0.025
 TICK_WINDOW_MS = 3000
 
 EXPORT_WATCH_DIR = Path.home() / "Documents" / "DiarioVivo" / "ProfitExports"
@@ -711,19 +735,65 @@ class RtdCallback(comtypes.COMObject):
         return 0
 
 
-def pump_windows_messages():
-    """Dispatches pending Windows STA COM messages without requiring pywin32."""
+_msg_wait_configured = False
+
+
+def _configure_msg_wait_signatures():
+    global _msg_wait_configured
+    if _msg_wait_configured:
+        return
     try:
+        user32 = ctypes.windll.user32
+        user32.MsgWaitForMultipleObjects.argtypes = [
+            wintypes.DWORD,
+            c_void_p,
+            wintypes.BOOL,
+            wintypes.DWORD,
+            wintypes.DWORD,
+        ]
+        user32.MsgWaitForMultipleObjects.restype = wintypes.DWORD
+        user32.PeekMessageW.argtypes = [
+            POINTER(wintypes.MSG),
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.UINT,
+            wintypes.UINT,
+        ]
+        user32.PeekMessageW.restype = wintypes.BOOL
+        user32.TranslateMessage.argtypes = [POINTER(wintypes.MSG)]
+        user32.TranslateMessage.restype = wintypes.BOOL
+        user32.DispatchMessageW.argtypes = [POINTER(wintypes.MSG)]
+        user32.DispatchMessageW.restype = c_long
+    except Exception:
+        pass
+    _msg_wait_configured = True
+
+
+def pump_windows_messages():
+    """Drains all pending Windows STA COM messages so MsgWaitForMultipleObjects never spins."""
+    try:
+        _configure_msg_wait_signatures()
         user32 = ctypes.windll.user32
         msg = wintypes.MSG()
         PM_REMOVE = 0x0001
-        for _ in range(32):
+        for _ in range(1024):
             if not user32.PeekMessageW(byref(msg), None, 0, 0, PM_REMOVE):
                 break
             user32.TranslateMessage(byref(msg))
             user32.DispatchMessageW(byref(msg))
     except Exception:
         pass
+
+
+def wait_windows_messages_or_timeout(timeout_ms):
+    """Waits on the STA thread message queue (0% CPU) and wakes immediately on COM UpdateNotify."""
+    ms = max(1, min(1000, int(timeout_ms)))
+    try:
+        _configure_msg_wait_signatures()
+        QS_ALLINPUT = 0x04FF
+        ctypes.windll.user32.MsgWaitForMultipleObjects(0, None, False, ms, QS_ALLINPUT)
+    except Exception:
+        time.sleep(ms / 1000.0)
 
 
 state_lock = threading.Lock()
@@ -793,6 +863,46 @@ bundle_state = {
 sealed_bundles = collections.deque(maxlen=20)
 _export_cache_lock = threading.Lock()
 _export_cache = {"key": None, "data": None}
+
+# ---- RTD × Bundle In-Process Fusion (zero OCR on ultimo for Profit Pro) ----
+rtd_fusion_lock = threading.Lock()
+rtd_fusion_in_position = False
+rtd_fusion_collecting = False
+rtd_fusion_quotes_snap = {}
+rtd_fusion_pre_ticks = {}  # sym -> deque(maxlen=120) of {"tsMs", "ult", "agrSaldo"}
+rtd_fusion_bundle_ticks = {}  # sym -> list of {"tsMs", "ult", "agrSaldo"}
+RTD_MAX_BUNDLE_TICKS_PER_SYM = 6000
+
+
+def _rtd_fusion_begin_bundle(started_ms):
+    global rtd_fusion_in_position, rtd_fusion_collecting, rtd_fusion_bundle_ticks
+    cutoff = int(started_ms) - 400
+    with rtd_fusion_lock:
+        rtd_fusion_in_position = True
+        rtd_fusion_collecting = True
+        entry_snap = {k: dict(v) for k, v in rtd_fusion_quotes_snap.items()}
+        seeded = {}
+        for sym, dq in rtd_fusion_pre_ticks.items():
+            recent = [t for t in dq if t["tsMs"] >= cutoff]
+            if recent:
+                seeded[sym] = list(recent)
+        rtd_fusion_bundle_ticks = seeded
+    return entry_snap
+
+
+def _rtd_fusion_mark_exited():
+    global rtd_fusion_in_position
+    with rtd_fusion_lock:
+        rtd_fusion_in_position = False
+
+
+def _rtd_fusion_detach_ticks():
+    global rtd_fusion_collecting, rtd_fusion_bundle_ticks
+    with rtd_fusion_lock:
+        out = {sym: list(ticks) for sym, ticks in rtd_fusion_bundle_ticks.items() if ticks}
+        rtd_fusion_bundle_ticks = {}
+        rtd_fusion_collecting = False
+    return out
 
 
 def set_below_normal_priority():
@@ -903,6 +1013,10 @@ def _configure_gdi_signatures():
     user32.GetDC.restype = c_void_p
     user32.ReleaseDC.argtypes = [wintypes.HWND, c_void_p]
     user32.ReleaseDC.restype = c_int
+    user32.GetSystemMetrics.argtypes = [c_int]
+    user32.GetSystemMetrics.restype = c_int
+    gdi32.CreateDCW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR, c_void_p]
+    gdi32.CreateDCW.restype = c_void_p
     gdi32.CreateCompatibleDC.argtypes = [c_void_p]
     gdi32.CreateCompatibleDC.restype = c_void_p
     gdi32.DeleteDC.argtypes = [c_void_p]
@@ -921,6 +1035,80 @@ def _configure_gdi_signatures():
 
 
 _gdi_tls = threading.local()
+
+
+def _virtual_screen_sig():
+    try:
+        user32 = ctypes.windll.user32
+        return (
+            int(user32.GetSystemMetrics(76)),  # SM_XVIRTUALSCREEN
+            int(user32.GetSystemMetrics(77)),  # SM_YVIRTUALSCREEN
+            int(user32.GetSystemMetrics(78)),  # SM_CXVIRTUALSCREEN
+            int(user32.GetSystemMetrics(79)),  # SM_CYVIRTUALSCREEN
+        )
+    except Exception:
+        return (0, 0, 0, 0)
+
+
+def _reset_tls_gdi_cache():
+    cache = getattr(_gdi_tls, "ctx", None)
+    if cache is not None:
+        gdi32 = ctypes.windll.gdi32
+        try:
+            if cache.get("old_obj") is not None and cache.get("mem_dc"):
+                gdi32.SelectObject(cache["mem_dc"], cache["old_obj"])
+            if cache.get("bmp") is not None:
+                gdi32.DeleteObject(cache["bmp"])
+            if cache.get("mem_dc") is not None:
+                gdi32.DeleteDC(cache["mem_dc"])
+        except Exception:
+            pass
+        _gdi_tls.ctx = None
+
+
+def _release_thread_screen_dc():
+    info = getattr(_gdi_tls, "screen_dc_info", None)
+    if not info:
+        return
+    dc, is_owned = info
+    _gdi_tls.screen_dc_info = None
+    _reset_tls_gdi_cache()
+    if dc:
+        try:
+            if is_owned:
+                ctypes.windll.gdi32.DeleteDC(dc)
+            else:
+                ctypes.windll.user32.ReleaseDC(None, dc)
+        except Exception:
+            pass
+
+
+def _get_thread_screen_dc(force_recreate=False):
+    """Dedicated per-thread CreateDCW('DISPLAY') avoiding shared user32 GetDC cache stalls/invalidation."""
+    _configure_gdi_signatures()
+    sig = _virtual_screen_sig()
+    info = getattr(_gdi_tls, "screen_dc_info", None)
+    prev_sig = getattr(_gdi_tls, "screen_sig", None)
+    if force_recreate or info is None or prev_sig != sig:
+        _release_thread_screen_dc()
+        gdi32 = ctypes.windll.gdi32
+        dc = None
+        is_owned = False
+        try:
+            dc = gdi32.CreateDCW("DISPLAY", None, None, None)
+            if dc:
+                is_owned = True
+        except Exception:
+            dc = None
+        if not dc:
+            dc = ctypes.windll.user32.GetDC(None)
+            is_owned = False
+        if not dc:
+            return None
+        _gdi_tls.screen_dc_info = (dc, is_owned)
+        _gdi_tls.screen_sig = sig
+        return dc
+    return info[0]
 
 
 def _get_tls_gdi_cache(gdi32, screen_dc, w, h):
@@ -958,8 +1146,38 @@ def _get_tls_gdi_cache(gdi32, screen_dc, w, h):
     return cache
 
 
-def capture_rect_rgba(screen_dc, left, top, width, height, skip_if_hash=None, return_digest=False, return_unchanged=False):
-    """Captures a tiny desktop rectangle (<0.12ms) via cached Win32 GDI SRCCOPY (no DWM CAPTUREBLT stall)."""
+def _bgra_to_rgba_bytes(bgra_bytes, w, h):
+    rgba = bytearray(bgra_bytes)
+    b_chan = rgba[0::4]
+    rgba[0::4] = rgba[2::4]
+    rgba[2::4] = b_chan
+    rgba[3::4] = b"\\xff" * (w * h)
+    return bytes(rgba)
+
+
+def compute_fast_roi_digest(raw_bytes, width, height):
+    """Lossless C-speed full-buffer CRC32 digest (zero stride blind spot for narrow -, ,, 1->7 glyphs)."""
+    if not raw_bytes or width <= 0 or height <= 0:
+        return ""
+    crc = zlib.crc32(raw_bytes) & 0xFFFFFFFF
+    return f"{crc:08x}-{len(raw_bytes):x}"
+
+
+def capture_rect_raw_bgra(
+    screen_dc,
+    left,
+    top,
+    width,
+    height,
+    skip_if_bytes=None,
+    skip_if_hash=None,
+    return_digest=False,
+    return_unchanged=False,
+):
+    """
+    Captures a desktop rectangle in native Win32 BGRA with ZERO Python channel swap
+    and lossless full-buffer C comparison (never drops narrow digit/minus changes).
+    """
     _configure_gdi_signatures()
     gdi32 = ctypes.windll.gdi32
     SRCCOPY = 0x00CC0020
@@ -975,52 +1193,52 @@ def capture_rect_rgba(screen_dc, left, top, width, height, skip_if_hash=None, re
     bmp = cache["bmp"]
     buf = cache["buf"]
     bmi = cache["bmi"]
-    # Pure SRCCOPY avoids Windows 10/11 DWM synchronous layered-window composition flushes
-    # that CAPTUREBLT forces on every call across multi-monitor setups.
     ok = gdi32.BitBlt(mem_dc, 0, 0, w, h, screen_dc, int(left), int(top), SRCCOPY)
     if not ok:
-        return None
+        raise OSError("BitBlt failed")
 
     lines = gdi32.GetDIBits(mem_dc, bmp, 0, h, buf, byref(bmi), DIB_RGB_COLORS)
     if lines <= 0:
+        raise OSError("GetDIBits failed")
+
+    raw_bytes = bytes(buf)
+    if skip_if_bytes is not None and raw_bytes == skip_if_bytes:
+        if return_unchanged:
+            return (None, w, h, skip_if_hash or compute_fast_roi_digest(raw_bytes, w, h))
         return None
 
-    mv = memoryview(buf)
-    buf_len = w * h * 4
-    step = max(4, (buf_len // 4 // 192) * 4)
-    # C-speed strided memoryview slices inspect all 3 channels (B, G, R) with zero Python loop overhead
-    h_ctx = hashlib.blake2b(digest_size=8)
-    h_ctx.update(mv[0:buf_len:step].tobytes())
-    h_ctx.update(mv[1:buf_len:step].tobytes())
-    h_ctx.update(mv[2:buf_len:step].tobytes())
-    digest = h_ctx.hexdigest()
-    if skip_if_hash is not None and digest == skip_if_hash:
+    digest = compute_fast_roi_digest(raw_bytes, w, h) if (return_digest or skip_if_hash is not None or return_unchanged) else ""
+    if skip_if_hash is not None and digest == skip_if_hash and skip_if_bytes is None:
         if return_unchanged:
             return (None, w, h, digest)
         return None
 
-    rgba = bytearray(buf)
-    b_chan = rgba[0::4]
-    rgba[0::4] = rgba[2::4]
-    rgba[2::4] = b_chan
-    rgba[3::4] = cache["alpha_fill"]
     if return_digest:
-        return bytes(rgba), w, h, digest
-    return bytes(rgba), w, h
+        return raw_bytes, w, h, digest
+    return raw_bytes, w, h
 
 
-def compute_fast_roi_digest(rgba_bytes, width, height):
-    """Fast 3-channel C-sliced digest (<0.1ms) catching any R, G, or B digit or pill change."""
-    if not rgba_bytes or width <= 0 or height <= 0:
-        return ""
-    mv = memoryview(rgba_bytes)
-    n = len(mv)
-    step = max(4, (n // 4 // 192) * 4)
-    h_ctx = hashlib.blake2b(digest_size=8)
-    h_ctx.update(mv[0:n:step].tobytes())
-    h_ctx.update(mv[1:n:step].tobytes())
-    h_ctx.update(mv[2:n:step].tobytes())
-    return h_ctx.hexdigest()
+def capture_rect_rgba(screen_dc, left, top, width, height, skip_if_hash=None, return_digest=False, return_unchanged=False):
+    """Captures a desktop rectangle as RGBA (used by /bundle-probe and legacy /hf-frames)."""
+    cap = capture_rect_raw_bgra(
+        screen_dc,
+        left,
+        top,
+        width,
+        height,
+        skip_if_hash=skip_if_hash,
+        return_digest=True,
+        return_unchanged=return_unchanged,
+    )
+    if cap is None:
+        return None
+    raw_bytes, w, h, digest = cap
+    if raw_bytes is None:
+        return (None, w, h, digest)
+    rgba = _bgra_to_rgba_bytes(raw_bytes, w, h)
+    if return_digest:
+        return rgba, w, h, digest
+    return rgba, w, h
 
 
 def hf_capture_loop():
@@ -1139,12 +1357,108 @@ def hf_capture_loop():
                 pass
 
 
-def _inspect_pill_metrics(rgba_bytes, width, height, idle_bright_px=None):
+class _UniqueBitmapTimeline:
     """
-    Sub-millisecond RGB + bright-glyph pill presence detector (<0.15ms, zero OCR CPU).
+    Zero-decimation bitmap dictionary + compact timeline (v1.0.12):
+      - unique_bitmaps: dict[hash -> frame_dict(raw, width, height, isBgra)] stored ONCE per distinct image.
+      - timeline: list[(tsMs, hash, pinned)] — ~16 bytes per tick change (10,000 oscillations ~ 160 KB).
+    For consolidating trades (e.g. WDO bouncing between 3 price levels 600 times), only 3 bitmaps are kept
+    with 0% wick loss (even on Profit One without RTD). Bounded by max_unique for ultra-noisy ROIs like res_aberto.
+    """
+
+    def __init__(self, max_unique=240, max_timeline=10000, head_unique_reserve=24, tail_cap=64):
+        self.max_unique = max(16, int(max_unique))
+        self.max_timeline = max(200, int(max_timeline))
+        self.head_unique_reserve = max(4, int(head_unique_reserve))
+        self.tail_cap = max(8, int(tail_cap))
+        self.unique_bitmaps = {}  # hash -> {"width", "height", "raw", "isBgra"}
+        self.timeline = []        # list of (tsMs, hash, pinned)
+        self.head_hashes = set()
+        self.pinned_hashes = set()
+
+    def __len__(self):
+        return len(self.timeline)
+
+    def unique_count(self):
+        return len(self.unique_bitmaps)
+
+    def _evict_one_unpinned(self, protected_hashes):
+        # Evict the oldest unpinned, non-head, non-tail bitmap so memory stays bounded under cent-by-cent P&L churn
+        for ts_ms, h, is_pin in self.timeline:
+            if h not in self.unique_bitmaps:
+                continue
+            if is_pin or h in self.head_hashes or h in self.pinned_hashes or h in protected_hashes:
+                continue
+            del self.unique_bitmaps[h]
+            self.timeline = [item for item in self.timeline if item[1] != h]
+            return True
+        return False
+
+    def append(self, frame, pinned=False):
+        if not frame:
+            return
+        h = frame["hash"]
+        ts_ms = int(frame["tsMs"])
+        is_pin = bool(pinned)
+        if h not in self.unique_bitmaps:
+            if len(self.unique_bitmaps) >= self.max_unique:
+                recent_tail = {item[1] for item in self.timeline[-self.tail_cap:]}
+                if not self._evict_one_unpinned(recent_tail):
+                    # All unique bitmaps are pinned/head/tail: replace oldest non-tail entry
+                    if len(self.timeline) > self.tail_cap:
+                        oldest_h = self.timeline[0][1]
+                        if oldest_h not in recent_tail and oldest_h in self.unique_bitmaps:
+                            del self.unique_bitmaps[oldest_h]
+                            self.pinned_hashes.discard(oldest_h)
+                            self.head_hashes.discard(oldest_h)
+                            self.timeline = [item for item in self.timeline if item[1] != oldest_h]
+                    if len(self.unique_bitmaps) >= self.max_unique:
+                        return
+            self.unique_bitmaps[h] = {
+                "width": frame["width"],
+                "height": frame["height"],
+                "raw": frame["raw"] if "raw" in frame else frame.get("rgba", b""),
+                "isBgra": bool(frame.get("isBgra", True)),
+            }
+            if len(self.head_hashes) < self.head_unique_reserve:
+                self.head_hashes.add(h)
+        if is_pin:
+            self.pinned_hashes.add(h)
+        if len(self.timeline) >= self.max_timeline:
+            # Drop oldest unpinned middle timeline pointer (bitmap dictionary stays intact)
+            drop_idx = self.head_unique_reserve
+            if drop_idx < len(self.timeline) - self.tail_cap:
+                self.timeline.pop(drop_idx)
+            else:
+                self.timeline.pop(0)
+        self.timeline.append((ts_ms, h, is_pin))
+
+    def to_frame_list(self):
+        out = []
+        for ts_ms, h, _ in self.timeline:
+            bmp = self.unique_bitmaps.get(h)
+            if not bmp:
+                continue
+            out.append({
+                "tsMs": ts_ms,
+                "hash": h,
+                "width": bmp["width"],
+                "height": bmp["height"],
+                "raw": bmp["raw"],
+                "isBgra": bmp["isBgra"],
+            })
+        return out
+
+    def to_dict_and_timeline(self):
+        return self.unique_bitmaps, [(ts_ms, h) for ts_ms, h, _ in self.timeline if h in self.unique_bitmaps]
+
+
+def _inspect_pill_metrics(raw_bytes, width, height, idle_bright_px=None, is_bgra=False):
+    """
+    Sub-millisecond RGB/BGRA + bright-glyph pill presence detector (<0.15ms, zero OCR CPU).
     Returns (side, buy_px, red_px, bright_px, bright_ratio).
     """
-    if not rgba_bytes or width <= 0 or height <= 0:
+    if not raw_bytes or width <= 0 or height <= 0:
         return None, 0, 0, 0, 0.0
     wide = width >= 115 and width >= height * 4.2
     x_start = int(width * 0.56) if (wide and width - int(width * 0.56) >= 40) else 0
@@ -1154,15 +1468,17 @@ def _inspect_pill_metrics(rgba_bytes, width, height, idle_bright_px=None):
     sampled_px = 0
     row_stride = width * 4
     step = 8 if (width - x_start) * height > 4500 else 4
+    r_off = 2 if is_bgra else 0
+    b_off = 0 if is_bgra else 2
     for y in range(height):
         row_off = y * row_stride
         start = row_off + x_start * 4
         end = row_off + row_stride
         for i in range(start, end, step):
             sampled_px += 1
-            r = rgba_bytes[i]
-            g = rgba_bytes[i + 1]
-            b = rgba_bytes[i + 2]
+            r = raw_bytes[i + r_off]
+            g = raw_bytes[i + 1]
+            b = raw_bytes[i + b_off]
             if r > 82 and (r - g) > 22 and (r - b) > 18:
                 red_px += 1
             elif (g > 72 and (g - r) > 12) or (g > 85 and r > 65 and (g - b) > 22) or (b > 85 and (b - r) > 22) or (g > 70 and b > 70 and r < 55):
@@ -1183,36 +1499,47 @@ def _inspect_pill_metrics(rgba_bytes, width, height, idle_bright_px=None):
     return None, buy_px, red_px, bright_px, bright_ratio
 
 
-def _detect_pill_side(rgba_bytes, width, height, idle_bright_px=None):
-    side, _, _, _, _ = _inspect_pill_metrics(rgba_bytes, width, height, idle_bright_px)
+def _detect_pill_side(raw_bytes, width, height, idle_bright_px=None, is_bgra=False):
+    side, _, _, _, _ = _inspect_pill_metrics(raw_bytes, width, height, idle_bright_px, is_bgra=is_bgra)
     return side
 
 
-def _count_right_bright_px(rgba_bytes, width, height):
-    if not rgba_bytes or width <= 0 or height <= 0:
+def _count_right_bright_px(raw_bytes, width, height, is_bgra=False):
+    if not raw_bytes or width <= 0 or height <= 0:
         return 0
     wide = width >= 115 and width >= height * 4.2
     x_start = int(width * 0.56) if (wide and width - int(width * 0.56) >= 40) else 0
     row_stride = width * 4
     step = 8 if (width - x_start) * height > 4500 else 4
+    r_off = 2 if is_bgra else 0
+    b_off = 0 if is_bgra else 2
     bright_px = 0
     for y in range(height):
         row_off = y * row_stride
         start = row_off + x_start * 4
         end = row_off + row_stride
         for i in range(start, end, step):
-            if (rgba_bytes[i] * 3 + rgba_bytes[i + 1] * 6 + rgba_bytes[i + 2]) >= 1450:
+            if (raw_bytes[i + r_off] * 3 + raw_bytes[i + 1] * 6 + raw_bytes[i + b_off]) >= 1450:
                 bright_px += 1
     return bright_px
 
 
-def _encode_bundle_frame(frame):
+def _get_bundle_frame_list(frames_obj):
+    if isinstance(frames_obj, _UniqueBitmapTimeline):
+        return frames_obj.to_frame_list()
+    return list(frames_obj or [])
+
+
+def _encode_bundle_frame_rgba_json(frame):
+    raw = frame["raw"] if "raw" in frame else frame.get("rgba", b"")
+    if frame.get("isBgra"):
+        raw = _bgra_to_rgba_bytes(raw, frame["width"], frame["height"])
     return {
         "tsMs": frame["tsMs"],
         "hash": frame["hash"],
         "width": frame["width"],
         "height": frame["height"],
-        "rgbaB64": base64.b64encode(frame["rgba"]).decode("ascii"),
+        "rgbaB64": base64.b64encode(raw).decode("ascii"),
     }
 
 
@@ -1222,21 +1549,129 @@ def _serialize_sealed_bundle(b):
         "side": b["side"],
         "startedMs": b["startedMs"],
         "closedMs": b["closedMs"],
-        "rdBefore": [_encode_bundle_frame(f) for f in b["rdBefore"]],
-        "rdAfter": [_encode_bundle_frame(f) for f in b["rdAfter"]],
+        "protocol": "JSON",
+        "rtdTicksBySym": b.get("rtdTicksBySym") or {},
+        "rtdEntrySnapshot": b.get("rtdEntrySnapshot") or {},
+        "rdBefore": [_encode_bundle_frame_rgba_json(f) for f in b["rdBefore"]],
+        "rdAfter": [_encode_bundle_frame_rgba_json(f) for f in b["rdAfter"]],
         "frames": {
-            kind: [_encode_bundle_frame(f) for f in b["frames"][kind]]
+            kind: [_encode_bundle_frame_rgba_json(f) for f in _get_bundle_frame_list(b["frames"][kind])]
             for kind in ("qtd", "medio", "res_aberto", "ultimo")
         },
     }
 
 
+def _pack_sealed_bundle_dvbd(b):
+    """
+    Packs a sealed bundle into 4-byte-aligned DVBD v2 binary + zlib(level=1) using uniqueBitmaps + timeline.
+    Each distinct bitmap per ROI is transmitted ONCE; timeline holds compact [tsMs, hash] pairs.
+    Keeps raw BGRA bytes untouched in Python; browser swaps BGRA->RGBA once per unique bitmap via Uint32Array.
+    Header: 4s 'DVBD' | uint32 LE version (2) | uint32 LE metaLen | UTF-8 JSON meta (padded to 4B) | raw BGRA blocks.
+    """
+    chunks = []
+    cur_offset = 0
+
+    def _add_raw_bytes(raw):
+        nonlocal cur_offset
+        length = len(raw)
+        offset = cur_offset
+        chunks.append(raw)
+        cur_offset += length
+        pad = (-cur_offset) & 3
+        if pad:
+            chunks.append(b"\\x00" * pad)
+            cur_offset += pad
+        return offset, length
+
+    def _add_frames(frame_list):
+        descs = []
+        for f in frame_list:
+            raw = f["raw"] if "raw" in f else f.get("rgba", b"")
+            if not raw:
+                continue
+            offset, length = _add_raw_bytes(raw)
+            descs.append({
+                "tsMs": f["tsMs"],
+                "hash": f["hash"],
+                "width": f["width"],
+                "height": f["height"],
+                "offset": offset,
+                "length": length,
+                "bgra": bool(f.get("isBgra", True)),
+            })
+        return descs
+
+    unique_bitmaps_meta = {}
+    timelines_meta = {}
+    for kind in ("qtd", "medio", "res_aberto", "ultimo"):
+        container = b["frames"][kind]
+        if isinstance(container, _UniqueBitmapTimeline):
+            bmp_dict, tl = container.to_dict_and_timeline()
+        else:
+            bmp_dict = {}
+            tl = []
+            for f in list(container or []):
+                h = f["hash"]
+                if h not in bmp_dict:
+                    bmp_dict[h] = {
+                        "width": f["width"],
+                        "height": f["height"],
+                        "raw": f["raw"] if "raw" in f else f.get("rgba", b""),
+                        "isBgra": bool(f.get("isBgra", True)),
+                    }
+                tl.append((int(f["tsMs"]), h))
+        kind_bmps = {}
+        for h, bmp in bmp_dict.items():
+            raw = bmp["raw"]
+            if not raw:
+                continue
+            offset, length = _add_raw_bytes(raw)
+            kind_bmps[h] = {
+                "width": bmp["width"],
+                "height": bmp["height"],
+                "offset": offset,
+                "length": length,
+                "bgra": bool(bmp.get("isBgra", True)),
+            }
+        unique_bitmaps_meta[kind] = kind_bmps
+        timelines_meta[kind] = [[ts_ms, h] for ts_ms, h in tl if h in kind_bmps]
+
+    meta = {
+        "bundleId": b["bundleId"],
+        "side": b["side"],
+        "startedMs": b["startedMs"],
+        "closedMs": b["closedMs"],
+        "pixelFormat": "BGRA",
+        "rtdTicksBySym": b.get("rtdTicksBySym") or {},
+        "rtdEntrySnapshot": b.get("rtdEntrySnapshot") or {},
+        "rdBefore": _add_frames(b["rdBefore"]),
+        "rdAfter": _add_frames(b["rdAfter"]),
+        "uniqueBitmaps": unique_bitmaps_meta,
+        "timeline": timelines_meta,
+    }
+    meta_bytes = json.dumps(meta, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    meta_pad = (-len(meta_bytes)) & 3
+    header = struct.pack("<4sII", b"DVBD", 2, len(meta_bytes))
+    raw_payload = bytearray(12 + len(meta_bytes) + meta_pad + cur_offset)
+    pos = 0
+    raw_payload[pos:pos + 12] = header
+    pos += 12
+    raw_payload[pos:pos + len(meta_bytes)] = meta_bytes
+    pos += len(meta_bytes) + meta_pad
+    for c in chunks:
+        clen = len(c)
+        raw_payload[pos:pos + clen] = c
+        pos += clen
+    return zlib.compress(raw_payload, level=1)
+
+
 def bundle_capture_loop():
     """
-    Capture-Only Lossless Live Engine:
-      - IDLE (30 Hz): checks ONLY qtd pill color (<0.15ms, 0% OCR) + rolling pre-entry res_dia (2 Hz).
-      - IN_POSITION (90 Hz): captures deduplicated raw GDI RGBA frames of qtd/medio/res_aberto/ultimo (0% OCR, 0% base64).
-      - SETTLING: captures post-close res_dia at +150ms, +450ms, +850ms; ABORTS immediately if a new trade opens so Trade 2 never bleeds into Trade 1.
+    Capture-Only Lossless Live Engine (v1.0.12):
+      - Dedicated per-thread CreateDCW('DISPLAY') with auto-recreation on error / resolution change / entry.
+      - Lossless raw BGRA capture (zero Python channel swap, zero 192-px stride blind spot).
+      - UniqueBitmapTimeline stores each distinct bitmap ONCE + compact [tsMs, hash] timeline (0% wick loss on Profit One).
+      - Fuses in-process RTD ticks (rtdTicksBySym + rtdEntrySnapshot) directly into sealed bundles.
     """
     winmm = None
     timer_hi = False
@@ -1255,40 +1690,47 @@ def bundle_capture_loop():
     open_first_ms = 0
     flat_streak = 0
     flat_first_ms = 0
+    active_last_bytes = {}
     active_last_hashes = {}
     last_roi_gen = -1
+    last_qtd_bytes = None
     last_qtd_digest = None
     last_qtd_frame = None
     cached_pill_metrics = (None, 0, 0, 0, 0.0)
     ticks_in_sec = 0
     sec_start = time.perf_counter()
 
-    def _cap_frame(screen_dc, rect, now_ms, skip_if_hash=None):
+    def _cap_frame_bgra(screen_dc, rect, now_ms, skip_if_bytes=None, skip_if_hash=None):
         if not rect:
             return None
-        cap = capture_rect_rgba(
+        cap = capture_rect_raw_bgra(
             screen_dc,
             rect.get("left", 0),
             rect.get("top", 0),
             rect.get("width", 0),
             rect.get("height", 0),
+            skip_if_bytes=skip_if_bytes,
             skip_if_hash=skip_if_hash,
             return_digest=True,
         )
         if not cap:
             return None
-        rgba_bytes, w, h, digest = cap
+        raw_bytes, w, h, digest = cap
+        if raw_bytes is None:
+            return None
         return {
             "tsMs": now_ms,
             "hash": digest,
             "width": w,
             "height": h,
-            "rgba": rgba_bytes,
+            "raw": raw_bytes,
+            "isBgra": True,
         }
 
     def _finalize_settling(bundle_to_seal):
         if not bundle_to_seal:
             return
+        bundle_to_seal["rtdTicksBySym"] = _rtd_fusion_detach_ticks()
         with bundle_lock:
             sealed_bundles.append(bundle_to_seal)
 
@@ -1303,6 +1745,7 @@ def bundle_capture_loop():
 
             if roi_gen != last_roi_gen:
                 idle_bright_baseline = None
+                last_qtd_bytes = None
                 last_qtd_digest = None
                 last_qtd_frame = None
                 cached_pill_metrics = (None, 0, 0, 0, 0.0)
@@ -1317,17 +1760,22 @@ def bundle_capture_loop():
                     timer_hi = False
                 if active_bundle is not None:
                     active_bundle["closedMs"] = int(time.time() * 1000)
+                    _rtd_fusion_mark_exited()
                     _finalize_settling(active_bundle)
                     active_bundle = None
                 if settling_bundle is not None:
                     _finalize_settling(settling_bundle)
                     settling_bundle = None
+                _rtd_fusion_mark_exited()
+                _release_thread_screen_dc()
                 open_streak = 0
                 flat_streak = 0
                 idle_bright_baseline = None
+                last_qtd_bytes = None
                 last_qtd_digest = None
                 last_qtd_frame = None
                 cached_pill_metrics = (None, 0, 0, 0, 0.0)
+                active_last_bytes.clear()
                 active_last_hashes.clear()
                 pre_rd_ring.clear()
                 with bundle_lock:
@@ -1347,7 +1795,6 @@ def bundle_capture_loop():
                 continue
 
             bundle_idle_event.clear()
-            # Only elevate Windows global timer resolution to 1ms while actively inside a trade
             want_hi = active_bundle is not None
             if want_hi and not timer_hi and winmm is not None:
                 try:
@@ -1364,20 +1811,19 @@ def bundle_capture_loop():
 
             loop_t0 = time.perf_counter()
             target_hz = active_hz if active_bundle is not None else idle_hz
-            screen_dc = None
             try:
-                _configure_gdi_signatures()
-                screen_dc = ctypes.windll.user32.GetDC(None)
+                screen_dc = _get_thread_screen_dc(force_recreate=False)
                 if screen_dc:
                     now_ms = int(time.time() * 1000)
                     qtd_rect = rois_copy.get("qtd")
                     qtd_cap = (
-                        capture_rect_rgba(
+                        capture_rect_raw_bgra(
                             screen_dc,
                             qtd_rect.get("left", 0),
                             qtd_rect.get("top", 0),
                             qtd_rect.get("width", 0),
                             qtd_rect.get("height", 0),
+                            skip_if_bytes=last_qtd_bytes,
                             skip_if_hash=last_qtd_digest,
                             return_digest=True,
                             return_unchanged=True,
@@ -1391,29 +1837,31 @@ def bundle_capture_loop():
                         detected_side, d_buy_px, d_red_px, d_bright_px, d_bright_ratio = None, 0, 0, 0, 0.0
                     else:
                         qtd_ok = True
-                        q_rgba, qw, qh, q_digest = qtd_cap
-                        if q_rgba is None and last_qtd_frame is not None:
-                            # 100% identical Qtd frame: skip bytearray copy, channel swap & pixel metrics loop!
+                        q_raw, qw, qh, q_digest = qtd_cap
+                        if q_raw is None and last_qtd_frame is not None:
                             qtd_frame = {
                                 "tsMs": now_ms,
                                 "hash": q_digest,
                                 "width": qw,
                                 "height": qh,
-                                "rgba": last_qtd_frame["rgba"],
+                                "raw": last_qtd_frame["raw"],
+                                "isBgra": True,
                             }
                             detected_side, d_buy_px, d_red_px, d_bright_px, d_bright_ratio = cached_pill_metrics
-                        elif q_rgba is not None:
+                        elif q_raw is not None:
+                            last_qtd_bytes = q_raw
                             last_qtd_digest = q_digest
                             qtd_frame = {
                                 "tsMs": now_ms,
                                 "hash": q_digest,
                                 "width": qw,
                                 "height": qh,
-                                "rgba": q_rgba,
+                                "raw": q_raw,
+                                "isBgra": True,
                             }
                             last_qtd_frame = qtd_frame
                             cached_pill_metrics = _inspect_pill_metrics(
-                                q_rgba, qw, qh, idle_bright_baseline
+                                q_raw, qw, qh, idle_bright_baseline, is_bgra=True
                             )
                             detected_side, d_buy_px, d_red_px, d_bright_px, d_bright_ratio = cached_pill_metrics
                         else:
@@ -1424,12 +1872,10 @@ def bundle_capture_loop():
                     if settling_bundle is not None:
                         elapsed_close = now_ms - settling_bundle["closedMs"]
                         if detected_side is not None:
-                            # New trade detected while previous trade is settling -> grab 1 clean snapshot right now & seal immediately!
                             if len(settling_bundle["rdAfter"]) == 0 and "res_dia" in rois_copy:
-                                rd_snap = _cap_frame(screen_dc, rois_copy.get("res_dia"), now_ms)
+                                rd_snap = _cap_frame_bgra(screen_dc, rois_copy.get("res_dia"), now_ms)
                                 if rd_snap:
                                     settling_bundle["rdAfter"].append(rd_snap)
-                                    # Also seed pre_rd_ring so the immediate Trade 2 gets Trade 1's settled Res. Dia!
                                     pre_rd_ring.append(rd_snap)
                                     last_pre_rd_ms = now_ms
                             _finalize_settling(settling_bundle)
@@ -1439,7 +1885,7 @@ def bundle_capture_loop():
                             while checkpoints and elapsed_close >= checkpoints[0]:
                                 checkpoints.pop(0)
                                 if "res_dia" in rois_copy:
-                                    rd_snap = _cap_frame(screen_dc, rois_copy.get("res_dia"), now_ms)
+                                    rd_snap = _cap_frame_bgra(screen_dc, rois_copy.get("res_dia"), now_ms)
                                     if rd_snap:
                                         settling_bundle["rdAfter"].append(rd_snap)
                                         pre_rd_ring.append(rd_snap)
@@ -1457,7 +1903,7 @@ def bundle_capture_loop():
                                 if idle_bright_baseline is None or d_bright_px < idle_bright_baseline:
                                     idle_bright_baseline = d_bright_px
                             if "res_dia" in rois_copy and settling_bundle is None and (now_ms - last_pre_rd_ms >= 500):
-                                rd_snap = _cap_frame(screen_dc, rois_copy.get("res_dia"), now_ms)
+                                rd_snap = _cap_frame_bgra(screen_dc, rois_copy.get("res_dia"), now_ms)
                                 if rd_snap:
                                     pre_rd_ring.append(rd_snap)
                                     last_pre_rd_ms = now_ms
@@ -1467,46 +1913,54 @@ def bundle_capture_loop():
                             open_candidate_side = detected_side
                             open_streak += 1
                             if open_streak >= 2:
+                                # Refresh dedicated DISPLAY DC cleanly on IDLE -> IN_POSITION transition
+                                fresh_dc = _get_thread_screen_dc(force_recreate=True)
+                                if fresh_dc:
+                                    screen_dc = fresh_dc
                                 with bundle_lock:
                                     bid = bundle_state["nextBundleId"]
                                     bundle_state["nextBundleId"] += 1
                                 fresh_before = [f for f in list(pre_rd_ring)[-5:] if now_ms - f["tsMs"] <= 20000]
                                 if not fresh_before and "res_dia" in rois_copy:
-                                    rd_now = _cap_frame(screen_dc, rois_copy.get("res_dia"), now_ms)
+                                    rd_now = _cap_frame_bgra(screen_dc, rois_copy.get("res_dia"), now_ms)
                                     if rd_now:
                                         fresh_before = [rd_now]
+                                entry_started_ms = open_first_ms or now_ms
+                                entry_rtd_snap = _rtd_fusion_begin_bundle(entry_started_ms)
                                 active_bundle = {
                                     "bundleId": bid,
                                     "side": open_candidate_side or detected_side,
-                                    "startedMs": open_first_ms or now_ms,
+                                    "startedMs": entry_started_ms,
                                     "closedMs": 0,
                                     "rdBefore": fresh_before,
                                     "rdAfter": [],
                                     "checkpoints": [150, 450, 850],
+                                    "rtdEntrySnapshot": entry_rtd_snap,
+                                    "rtdTicksBySym": {},
                                     "frames": {
-                                        "qtd": [],
-                                        "medio": [],
-                                        "res_aberto": [],
-                                        "ultimo": [],
+                                        "qtd": _UniqueBitmapTimeline(max_unique=120, max_timeline=4000),
+                                        "medio": _UniqueBitmapTimeline(max_unique=180, max_timeline=4000),
+                                        "res_aberto": _UniqueBitmapTimeline(max_unique=240, max_timeline=10000),
+                                        "ultimo": _UniqueBitmapTimeline(max_unique=500, max_timeline=10000),
                                     },
                                 }
+                                active_last_bytes.clear()
                                 active_last_hashes.clear()
                                 open_streak = 0
                                 flat_streak = 0
-                                # Immediately capture all 4 live ROIs on tick 0 so even 1-second scalps have complete data
                                 if qtd_frame:
-                                    active_bundle["frames"]["qtd"].append(qtd_frame)
+                                    active_bundle["frames"]["qtd"].append(qtd_frame, pinned=True)
+                                    active_last_bytes["qtd"] = qtd_frame["raw"]
                                     active_last_hashes["qtd"] = qtd_frame["hash"]
                                 for kind in ("medio", "res_aberto", "ultimo"):
                                     if kind in rois_copy:
-                                        fr = _cap_frame(screen_dc, rois_copy.get(kind), now_ms)
+                                        fr = _cap_frame_bgra(screen_dc, rois_copy.get(kind), now_ms)
                                         if fr:
-                                            active_bundle["frames"][kind].append(fr)
+                                            active_bundle["frames"][kind].append(fr, pinned=True)
+                                            active_last_bytes[kind] = fr["raw"]
                                             active_last_hashes[kind] = fr["hash"]
 
-                    # 3. IN_POSITION state (90 Hz): deduplicated lossless capture + 3-tick flat exit (~33ms)
-                    # IMPORTANT: Never split on pill color change (RED <-> GREEN) because Profit Pro colors the
-                    # Qtd pill by open P&L (a profitable SHORT '2 V' is green!). True side comes from offline Qtd OCR.
+                    # 3. IN_POSITION state (90 Hz): lossless BGRA SmartRing + qtd-transition pins + 3-tick exit
                     else:
                         if detected_side is None:
                             if flat_streak == 0:
@@ -1514,36 +1968,43 @@ def bundle_capture_loop():
                             flat_streak += 1
                             if flat_streak >= 3:
                                 active_bundle["closedMs"] = flat_first_ms or now_ms
+                                _rtd_fusion_mark_exited()
                                 settling_bundle = active_bundle
                                 active_bundle = None
                                 flat_streak = 0
+                                active_last_bytes.clear()
                                 active_last_hashes.clear()
                                 with bundle_lock:
                                     bundle_state["lastClosedMs"] = settling_bundle["closedMs"]
                         else:
                             flat_streak = 0
                             if active_bundle is not None:
-                                if (
-                                    qtd_frame
-                                    and qtd_frame["hash"]
-                                    and active_last_hashes.get("qtd") != qtd_frame["hash"]
-                                    and len(active_bundle["frames"]["qtd"]) < 600
-                                ):
-                                    active_last_hashes["qtd"] = qtd_frame["hash"]
-                                    active_bundle["frames"]["qtd"].append(qtd_frame)
+                                qtd_changed = False
+                                if qtd_frame and qtd_frame["raw"] is not None:
+                                    prev_qb = active_last_bytes.get("qtd")
+                                    if prev_qb is None or prev_qb != qtd_frame["raw"]:
+                                        active_last_bytes["qtd"] = qtd_frame["raw"]
+                                        active_last_hashes["qtd"] = qtd_frame["hash"]
+                                        active_bundle["frames"]["qtd"].append(qtd_frame, pinned=True)
+                                        qtd_changed = True
 
                                 for kind in ("medio", "res_aberto", "ultimo"):
                                     if kind not in rois_copy:
                                         continue
-                                    if len(active_bundle["frames"][kind]) >= 600:
-                                        continue
+                                    prev_b = active_last_bytes.get(kind)
                                     prev_h = active_last_hashes.get(kind)
-                                    fr = _cap_frame(screen_dc, rois_copy.get(kind), now_ms, skip_if_hash=prev_h)
-                                    if fr and fr["hash"] and prev_h != fr["hash"]:
+                                    fr = _cap_frame_bgra(
+                                        screen_dc,
+                                        rois_copy.get(kind),
+                                        now_ms,
+                                        skip_if_bytes=prev_b,
+                                        skip_if_hash=prev_h,
+                                    )
+                                    if fr and fr["raw"] is not None:
+                                        active_last_bytes[kind] = fr["raw"]
                                         active_last_hashes[kind] = fr["hash"]
-                                        active_bundle["frames"][kind].append(fr)
+                                        active_bundle["frames"][kind].append(fr, pinned=qtd_changed)
 
-                    # Publish lightweight status snapshot
                     total_frames = (
                         sum(len(v) for v in active_bundle["frames"].values())
                         if active_bundle is not None
@@ -1571,16 +2032,11 @@ def bundle_capture_loop():
                         bundle_state["lastQtdRect"] = dict(qtd_rect) if isinstance(qtd_rect, dict) else None
                 else:
                     with bundle_lock:
-                        bundle_state["lastError"] = "GetDC(None) retornou nulo"
+                        bundle_state["lastError"] = "CreateDCW('DISPLAY') retornou nulo"
             except Exception as exc:
+                _release_thread_screen_dc()
                 with bundle_lock:
                     bundle_state["lastError"] = str(exc)[:240]
-            finally:
-                if screen_dc:
-                    try:
-                        ctypes.windll.user32.ReleaseDC(None, screen_dc)
-                    except Exception:
-                        pass
 
             ticks_in_sec += 1
             now_perf = time.perf_counter()
@@ -1598,6 +2054,8 @@ def bundle_capture_loop():
                 bundle_wake_event.wait(rem)
                 bundle_wake_event.clear()
     finally:
+        _rtd_fusion_mark_exited()
+        _release_thread_screen_dc()
         bundle_idle_event.set()
         if timer_hi and winmm is not None:
             try:
@@ -2101,12 +2559,18 @@ def rtd_worker_loop():
 
             last_heartbeat_ms = now_ms
             last_publish_ms = 0
+            last_refresh_perf = 0.0
             consecutive_refresh_errors = 0
             while True:
                 pump_windows_messages()
                 now_ms = int(time.time() * 1000)
+                now_perf = time.perf_counter()
                 cutoff_ms = now_ms - TICK_WINDOW_MS
                 data_changed = False
+
+                with rtd_fusion_lock:
+                    in_pos_now = rtd_fusion_in_position
+                min_refresh_gap = POLL_INTERVAL_ACTIVE_SEC if in_pos_now else POLL_INTERVAL_IDLE_SEC
 
                 # Subscribe dynamically to any new asset requested by Diário Vivo (?asset=...)
                 with state_lock:
@@ -2119,73 +2583,116 @@ def rtd_worker_loop():
                             data_changed = True
                             print(f"[RTD] Assinatura dinâmica adicionada: {sym}")
 
-                try:
-                    count_val, raw_arr = call_refresh_data(server)
-                    consecutive_refresh_errors = 0
+                should_refresh = (
+                    cb.dirty
+                    and (now_perf - last_refresh_perf >= min_refresh_gap)
+                ) or (now_perf - last_refresh_perf >= min_refresh_gap * (2.0 if in_pos_now else 1.0))
 
-                    if count_val > 0 and raw_arr:
-                        for tid, val in extract_refresh_pairs(raw_arr, count_val):
-                            info = topic_map.get(tid)
-                            if info:
-                                sym, json_key = info
-                                if quotes[sym].get(json_key) != val:
-                                    quotes[sym][json_key] = val
-                                    data_changed = True
-                                if json_key == "ult":
-                                    p = parse_float(val)
-                                    if p is not None and p > 0:
-                                        dq = tick_windows[sym]
-                                        if not dq or dq[-1]["ult"] != p or (now_ms - dq[-1]["tsMs"]) >= 40:
-                                            dq.append({"tsMs": now_ms, "ult": p})
-                                            data_changed = True
-                                        if not first_tick_logged:
-                                            first_tick_logged = True
-                                            print(f"[RTD] Primeira cotação recebida: {sym} = {p}")
+                if should_refresh:
+                    cb.dirty = False
+                    last_refresh_perf = now_perf
+                    try:
+                        count_val, raw_arr = call_refresh_data(server)
+                        consecutive_refresh_errors = 0
 
-                    if now_ms - last_heartbeat_ms >= 5000:
-                        last_heartbeat_ms = now_ms
-                        try:
-                            hb = server.Heartbeat()
-                            if hb is not None and int(hb) <= 0:
-                                raise RuntimeError("Profit RTD Heartbeat encerrado")
-                        except Exception:
-                            raise
+                        if count_val > 0 and raw_arr:
+                            for tid, val in extract_refresh_pairs(raw_arr, count_val):
+                                info = topic_map.get(tid)
+                                if info:
+                                    sym, json_key = info
+                                    if quotes[sym].get(json_key) != val:
+                                        quotes[sym][json_key] = val
+                                        data_changed = True
+                                    if json_key == "ult":
+                                        p = parse_float(val)
+                                        if p is not None and p > 0:
+                                            dq = tick_windows[sym]
+                                            if not dq or dq[-1]["ult"] != p or (now_ms - dq[-1]["tsMs"]) >= 40:
+                                                dq.append({"tsMs": now_ms, "ult": p})
+                                                data_changed = True
+                                            agr_val = parse_float(quotes[sym].get("agrSaldo"))
+                                            tick_rec = {"tsMs": now_ms, "ult": p, "agrSaldo": agr_val}
+                                            with rtd_fusion_lock:
+                                                pre_dq = rtd_fusion_pre_ticks.get(sym)
+                                                if pre_dq is None:
+                                                    pre_dq = collections.deque(maxlen=120)
+                                                    rtd_fusion_pre_ticks[sym] = pre_dq
+                                                if not pre_dq or pre_dq[-1]["ult"] != p or (now_ms - pre_dq[-1]["tsMs"]) >= 25:
+                                                    pre_dq.append(tick_rec)
+                                                if rtd_fusion_collecting:
+                                                    blist = rtd_fusion_bundle_ticks.get(sym)
+                                                    if blist is None:
+                                                        blist = []
+                                                        rtd_fusion_bundle_ticks[sym] = blist
+                                                    if len(blist) < RTD_MAX_BUNDLE_TICKS_PER_SYM:
+                                                        if not blist or blist[-1]["ult"] != p or (now_ms - blist[-1]["tsMs"]) >= 25:
+                                                            blist.append(tick_rec)
+                                            if not first_tick_logged:
+                                                first_tick_logged = True
+                                                print(f"[RTD] Primeira cotação recebida: {sym} = {p}")
 
-                    pruned_any = False
-                    for dq in tick_windows.values():
-                        while dq and dq[0]["tsMs"] < cutoff_ms:
-                            dq.popleft()
-                            pruned_any = True
+                        if now_ms - last_heartbeat_ms >= 5000:
+                            last_heartbeat_ms = now_ms
+                            try:
+                                hb = server.Heartbeat()
+                                if hb is not None and int(hb) <= 0:
+                                    raise RuntimeError("Profit RTD Heartbeat encerrado")
+                            except Exception:
+                                raise
 
-                    if data_changed or pruned_any or (now_ms - last_publish_ms >= 1000):
-                        last_publish_ms = now_ms
-                        snapshot_quotes = {}
-                        for sym, q in quotes.items():
-                            dq = tick_windows[sym]
-                            q_copy = dict(q)
-                            if dq:
-                                prices = [item["ult"] for item in dq]
-                                q_copy["high2s"] = max(prices)
-                                q_copy["low2s"] = min(prices)
-                                q_copy["recentTicks"] = list(dq)[-40:]
-                            snapshot_quotes[sym] = q_copy
+                        pruned_any = False
+                        for dq in tick_windows.values():
+                            while dq and dq[0]["tsMs"] < cutoff_ms:
+                                dq.popleft()
+                                pruned_any = True
 
-                        with state_lock:
-                            latest_payload = {
-                                "ok": True,
-                                "source": "PROFIT_RTD",
-                                "connectorVersion": CONNECTOR_VERSION,
-                                "tsMs": now_ms,
-                                "exportWatchDir": str(EXPORT_WATCH_DIR),
-                                "quotes": snapshot_quotes,
-                            }
-                except Exception as exc:
-                    consecutive_refresh_errors += 1
-                    print(f"[RTD] Aviso RefreshData ({consecutive_refresh_errors}/5): {exc}")
-                    if consecutive_refresh_errors >= 5:
-                        break
-                    time.sleep(0.4)
-                time.sleep(POLL_INTERVAL_SEC)
+                        if data_changed or pruned_any or (now_ms - last_publish_ms >= 1000):
+                            last_publish_ms = now_ms
+                            snapshot_quotes = {}
+                            fusion_snap = {}
+                            for sym, q in quotes.items():
+                                dq = tick_windows[sym]
+                                q_copy = dict(q)
+                                if dq:
+                                    prices = [item["ult"] for item in dq]
+                                    q_copy["high2s"] = max(prices)
+                                    q_copy["low2s"] = min(prices)
+                                    q_copy["recentTicks"] = list(dq)[-40:]
+                                snapshot_quotes[sym] = q_copy
+                                fusion_snap[sym] = {
+                                    "symbol": sym,
+                                    "ult": parse_float(q.get("ult")),
+                                    "ocp": parse_float(q.get("ocp")),
+                                    "ovd": parse_float(q.get("ovd")),
+                                    "ptax": parse_float(q.get("ptax")),
+                                    "aju": parse_float(q.get("aju")),
+                                    "fec": parse_float(q.get("fec")),
+                                    "agrSaldo": parse_float(q.get("agrSaldo")),
+                                    "isReplay": bool(q.get("isReplay")),
+                                }
+
+                            with rtd_fusion_lock:
+                                rtd_fusion_quotes_snap.clear()
+                                rtd_fusion_quotes_snap.update(fusion_snap)
+
+                            with state_lock:
+                                latest_payload = {
+                                    "ok": True,
+                                    "source": "PROFIT_RTD",
+                                    "connectorVersion": CONNECTOR_VERSION,
+                                    "tsMs": now_ms,
+                                    "exportWatchDir": str(EXPORT_WATCH_DIR),
+                                    "quotes": snapshot_quotes,
+                                }
+                    except Exception as exc:
+                        consecutive_refresh_errors += 1
+                        print(f"[RTD] Aviso RefreshData ({consecutive_refresh_errors}/5): {exc}")
+                        if consecutive_refresh_errors >= 5:
+                            break
+                        time.sleep(0.4)
+
+                wait_ms = max(5, int(min_refresh_gap * 1000))
+                wait_windows_messages_or_timeout(wait_ms)
         except Exception as exc:
             with state_lock:
                 latest_payload = {
@@ -2224,6 +2731,7 @@ class RtdHttpHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Expose-Headers", "X-Bundle-Encoding, X-Bundle-Remaining")
         self.send_header("Access-Control-Allow-Private-Network", "true")
         self.send_header("Cache-Control", "no-store")
 
@@ -2484,12 +2992,37 @@ class RtdHttpHandler(BaseHTTPRequestHandler):
                 if sealed_bundles:
                     popped = sealed_bundles.popleft()
                 remaining = len(sealed_bundles)
-            payload = {
-                "ok": True,
-                "bundle": _serialize_sealed_bundle(popped) if popped is not None else None,
-                "remaining": remaining,
-            }
-            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            want_json = qs.get("format", [""])[0].lower() == "json"
+            if want_json:
+                payload = {
+                    "ok": True,
+                    "bundle": _serialize_sealed_bundle(popped) if popped is not None else None,
+                    "remaining": remaining,
+                }
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            else:
+                if popped is None:
+                    try:
+                        self.send_response(204)
+                        self._send_cors_headers()
+                        self.send_header("X-Bundle-Remaining", "0")
+                        self.end_headers()
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                        pass
+                    return
+                bin_body = _pack_sealed_bundle_dvbd(popped)
+                try:
+                    self.send_response(200)
+                    self._send_cors_headers()
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("X-Bundle-Encoding", "dvbd-zlib")
+                    self.send_header("X-Bundle-Remaining", str(remaining))
+                    self.send_header("Content-Length", str(len(bin_body)))
+                    self.end_headers()
+                    self.wfile.write(bin_body)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+                return
         elif route in ("/rtd", "/health", "/"):
             with state_lock:
                 body = json.dumps(latest_payload, ensure_ascii=False, default=str).encode("utf-8")

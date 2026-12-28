@@ -1,6 +1,6 @@
 'use strict';
 
-const { spawn, execFileSync } = require('node:child_process');
+const { spawn, execFile } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -155,11 +155,10 @@ function probeLocalConnectorPort(timeoutMs = 700) {
 function killStaleConnectorExecutables() {
   if (process.platform !== 'win32') return;
   try {
-    execFileSync('taskkill', ['/IM', 'diario-vivo-connector.exe', '/T', '/F'], {
+    execFile('taskkill', ['/IM', 'diario-vivo-connector.exe', '/T', '/F'], {
       windowsHide: true,
-      stdio: 'ignore',
       timeout: 3000,
-    });
+    }, () => undefined);
   } catch {
     // None running or already exited
   }
@@ -177,11 +176,10 @@ function stopNativeConnector() {
     }
     if (process.platform === 'win32' && proc.pid) {
       try {
-        execFileSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], {
+        execFile('taskkill', ['/PID', String(proc.pid), '/T', '/F'], {
           windowsHide: true,
-          stdio: 'ignore',
           timeout: 2000,
-        });
+        }, () => undefined);
       } catch {
         // Already exited
       }
@@ -483,11 +481,14 @@ function setupReplayProtocol() {
       const wsDir = getWorkspaceReplaysDir(parts[0]);
       const safeName = sanitizeFileName(parts[1]);
       const fullPath = path.resolve(wsDir, safeName);
-      if (!fullPath.startsWith(wsDir + path.sep) || !fs.existsSync(fullPath)) {
+      if (!fullPath.startsWith(wsDir + path.sep)) {
         return new Response('Replay não encontrado', { status: 404 });
       }
 
-      const stat = fs.statSync(fullPath);
+      const stat = await fs.promises.stat(fullPath).catch(() => null);
+      if (!stat || !stat.isFile()) {
+        return new Response('Replay não encontrado', { status: 404 });
+      }
       const totalSize = stat.size;
       const ext = path.extname(fullPath).toLowerCase();
       const contentType = ext === '.mp4' ? 'video/mp4' : ext === '.mov' ? 'video/quicktime' : 'video/webm';
@@ -692,43 +693,63 @@ function registerIpcHandlers() {
     }
   });
 
+  const replayMetaCache = new Map();
+
   ipcMain.handle('desktop:list-replays', async (event, workspaceId) => {
     assertTrustedIpc(event);
     try {
       const wsId = sanitizeWorkspaceId(workspaceId);
       const dir = getWorkspaceReplaysDir(wsId);
       const entries = await fs.promises.readdir(dir, { withFileTypes: true });
-      const results = [];
+      const videoEntries = entries.filter((entry) => entry.isFile() && VIDEO_EXT_RE.test(entry.name));
 
-      for (const entry of entries) {
-        if (!entry.isFile() || !VIDEO_EXT_RE.test(entry.name)) continue;
-        const filePath = path.join(dir, entry.name);
-        const stat = await fs.promises.stat(filePath).catch(() => null);
-        if (!stat || stat.size <= 0) continue;
+      const items = await Promise.all(
+        videoEntries.map(async (entry) => {
+          const filePath = path.join(dir, entry.name);
+          const stat = await fs.promises.stat(filePath).catch(() => null);
+          if (!stat || stat.size <= 0) return null;
 
-        let meta = null;
-        try {
-          const rawMeta = await fs.promises.readFile(`${filePath}.meta.json`, 'utf8');
-          meta = JSON.parse(rawMeta);
-        } catch {
-          meta = null;
-        }
+          const cacheKey = `${wsId}:${entry.name}`;
+          const metaPath = `${filePath}.meta.json`;
+          const metaStat = await fs.promises.stat(metaPath).catch(() => null);
+          const metaSig = metaStat ? `${stat.mtimeMs}:${metaStat.mtimeMs}:${metaStat.size}` : `${stat.mtimeMs}:none`;
 
-        const replayUrl = `${REPLAY_SCHEME}://local/${encodeURIComponent(wsId)}/${encodeURIComponent(entry.name)}`;
-        results.push({
-          opId: meta?.opId ?? null,
-          slot: Number(meta?.slot ?? 1),
-          slotLabel: String(meta?.slotLabel ?? 'Tela 1'),
-          isPrimary: meta?.isPrimary !== false,
-          fileName: entry.name,
-          sizeBytes: stat.size,
-          savedAt: Number(meta?.savedAt ?? stat.mtimeMs),
-          resolution: meta?.resolution,
-          fps: meta?.fps,
-          replayUrl,
-        });
-      }
+          let meta = null;
+          const cached = replayMetaCache.get(cacheKey);
+          if (cached && cached.sig === metaSig) {
+            meta = cached.meta;
+          } else {
+            if (metaStat) {
+              try {
+                const rawMeta = await fs.promises.readFile(metaPath, 'utf8');
+                meta = JSON.parse(rawMeta);
+              } catch {
+                meta = null;
+              }
+            }
+            if (replayMetaCache.size > 500) {
+              replayMetaCache.clear();
+            }
+            replayMetaCache.set(cacheKey, { sig: metaSig, meta });
+          }
 
+          const replayUrl = `${REPLAY_SCHEME}://local/${encodeURIComponent(wsId)}/${encodeURIComponent(entry.name)}`;
+          return {
+            opId: meta?.opId ?? null,
+            slot: Number(meta?.slot ?? 1),
+            slotLabel: String(meta?.slotLabel ?? 'Tela 1'),
+            isPrimary: meta?.isPrimary !== false,
+            fileName: entry.name,
+            sizeBytes: stat.size,
+            savedAt: Number(meta?.savedAt ?? stat.mtimeMs),
+            resolution: meta?.resolution,
+            fps: meta?.fps,
+            replayUrl,
+          };
+        })
+      );
+
+      const results = items.filter(Boolean);
       results.sort((a, b) => b.savedAt - a.savedAt);
       return results;
     } catch {

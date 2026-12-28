@@ -3,6 +3,7 @@ import { isPlausiblePrice, isWideBoletaRow, type RgbaBuffer } from './profitOcr.
 import { canUpgradeAuditSource } from './profitAudit.ts';
 import { getTickMoney } from './profitFinancials.ts';
 import { enforceMepMenInvariant, getTickSize, getValorPonto, roundHalfUp } from './tradingMath.ts';
+import type { RtdBundleTick, RtdEntrySnapshot } from './rtdBridge.ts';
 
 export type HighFreqRoiKind = 'ultimo' | 'res_aberto';
 
@@ -435,6 +436,47 @@ export class FastDigitReader {
   clear(): void {
     this.prototypes.clear();
   }
+
+  serialize(): { v: number; protos: Array<{ ch: string; sum: number[]; count: number; avgAspect: number }> } {
+    const protos: Array<{ ch: string; sum: number[]; count: number; avgAspect: number }> = [];
+    for (const [ch, p] of this.prototypes.entries()) {
+      protos.push({
+        ch,
+        sum: Array.from(p.sum, (v) => Number(v.toFixed(3))),
+        count: p.count,
+        avgAspect: Number(p.avgAspect.toFixed(4)),
+      });
+    }
+    return { v: 1, protos };
+  }
+
+  hydrate(raw: unknown): boolean {
+    if (!raw || typeof raw !== 'object') return false;
+    const obj = raw as { v?: number; protos?: Array<{ ch?: string; sum?: number[]; count?: number; avgAspect?: number }> };
+    if (obj.v !== 1 || !Array.isArray(obj.protos)) return false;
+    let loaded = 0;
+    for (const item of obj.protos) {
+      if (
+        typeof item?.ch === 'string' &&
+        ALLOWED_GLYPHS.has(item.ch) &&
+        Array.isArray(item.sum) &&
+        item.sum.length === GLYPH_BITS &&
+        typeof item.count === 'number' &&
+        item.count >= 1 &&
+        item.count <= 48 &&
+        typeof item.avgAspect === 'number' &&
+        Number.isFinite(item.avgAspect)
+      ) {
+        this.prototypes.set(item.ch, {
+          sum: Float32Array.from(item.sum),
+          count: Math.min(24, Math.floor(item.count)),
+          avgAspect: item.avgAspect,
+        });
+        loaded += 1;
+      }
+    }
+    return loaded > 0;
+  }
 }
 
 /**
@@ -500,6 +542,251 @@ export function decodeBase64RgbaBuffer(b64: string, width: number, height: numbe
   }
 }
 
+export interface DvbdDecodedFrame {
+  tsMs: number;
+  hash: string;
+  width: number;
+  height: number;
+  buffer: RgbaBuffer;
+}
+
+export interface DvbdDecodedBundle {
+  bundleId: number;
+  side: 'COMPRA' | 'VENDA';
+  startedMs: number;
+  closedMs: number;
+  rtdTicksBySym: Record<string, RtdBundleTick[]>;
+  rtdEntrySnapshot: Record<string, RtdEntrySnapshot>;
+  rdBefore: DvbdDecodedFrame[];
+  rdAfter: DvbdDecodedFrame[];
+  frames: {
+    qtd: DvbdDecodedFrame[];
+    medio: DvbdDecodedFrame[];
+    res_aberto: DvbdDecodedFrame[];
+    ultimo: DvbdDecodedFrame[];
+  };
+}
+
+interface DvbdMetaFrameDesc {
+  tsMs: number;
+  hash: string;
+  width: number;
+  height: number;
+  offset: number;
+  length: number;
+  bgra?: boolean;
+}
+
+interface DvbdMetaJson {
+  bundleId: number;
+  side: 'COMPRA' | 'VENDA';
+  startedMs: number;
+  closedMs: number;
+  pixelFormat?: string;
+  rtdTicksBySym?: Record<string, RtdBundleTick[]>;
+  rtdEntrySnapshot?: Record<string, RtdEntrySnapshot>;
+  rdBefore?: DvbdMetaFrameDesc[];
+  rdAfter?: DvbdMetaFrameDesc[];
+  frames?: {
+    qtd?: DvbdMetaFrameDesc[];
+    medio?: DvbdMetaFrameDesc[];
+    res_aberto?: DvbdMetaFrameDesc[];
+    ultimo?: DvbdMetaFrameDesc[];
+  };
+}
+
+/**
+ * Copies a raw BGRA/RGBA frame block out of a DVBD buffer into its own Uint8ClampedArray
+ * and performs a single-pass Uint32Array BGRA->RGBA swap when needed.
+ */
+export function convertBgraSliceToRgbaBuffer(
+  src: Uint8Array,
+  offset: number,
+  width: number,
+  height: number,
+  isBgra: boolean
+): RgbaBuffer | null {
+  const expectedLen = width * height * 4;
+  if (width <= 0 || height <= 0 || offset < 0 || offset + expectedLen > src.byteLength) {
+    return null;
+  }
+  const out = new Uint8ClampedArray(expectedLen);
+  out.set(src.subarray(offset, offset + expectedLen));
+  if (isBgra) {
+    const px32 = new Uint32Array(out.buffer, out.byteOffset, width * height);
+    for (let i = 0; i < px32.length; i++) {
+      const p = px32[i];
+      // Little-endian BGRA (0xAA_RR_GG_BB) -> RGBA (0xFF_BB_GG_RR)
+      px32[i] = ((p & 0x0000ff00) | ((p & 0x00ff0000) >>> 16) | ((p & 0x000000ff) << 16) | 0xff000000) >>> 0;
+    }
+  }
+  return { data: out, width, height };
+}
+
+/**
+ * Unpacks a zlib-compressed DVBD v1 binary sealed bundle emitted by Windows connector v1.0.12+.
+ * Uses browser-native DecompressionStream('deflate') (also built into Node 22 for tests).
+ */
+export async function parseDvbdBundleArrayBuffer(compressedBuf: ArrayBuffer): Promise<DvbdDecodedBundle | null> {
+  if (!compressedBuf || compressedBuf.byteLength < 12) return null;
+  try {
+    let rawBytes: Uint8Array;
+    if (typeof DecompressionStream === 'function') {
+      const ds = new DecompressionStream('deflate');
+      const writer = ds.writable.getWriter();
+      void writer.write(new Uint8Array(compressedBuf));
+      void writer.close();
+      const inflated = await new Response(ds.readable).arrayBuffer();
+      rawBytes = new Uint8Array(inflated);
+    } else {
+      return null;
+    }
+    if (rawBytes.byteLength < 12) return null;
+    // Check magic 'DVBD'
+    if (
+      rawBytes[0] !== 0x44 ||
+      rawBytes[1] !== 0x56 ||
+      rawBytes[2] !== 0x42 ||
+      rawBytes[3] !== 0x44
+    ) {
+      return null;
+    }
+    const view = new DataView(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength);
+    const version = view.getUint32(4, true);
+    const metaLen = view.getUint32(8, true);
+    if ((version !== 1 && version !== 2) || metaLen <= 0 || 12 + metaLen > rawBytes.byteLength) {
+      return null;
+    }
+    const metaText = new TextDecoder('utf-8').decode(rawBytes.subarray(12, 12 + metaLen));
+    const meta = JSON.parse(metaText) as DvbdMetaJson & {
+      uniqueBitmaps?: Partial<Record<'qtd' | 'medio' | 'res_aberto' | 'ultimo', Record<string, DvbdMetaFrameDesc>>>;
+      timeline?: Partial<Record<'qtd' | 'medio' | 'res_aberto' | 'ultimo', Array<[number, string]>>>;
+    };
+    const metaPad = (4 - (metaLen % 4)) % 4;
+    const dataStart = 12 + metaLen + metaPad;
+    const defaultBgra = (meta.pixelFormat || '').toUpperCase() === 'BGRA';
+
+    const decodeList = (list?: DvbdMetaFrameDesc[]): DvbdDecodedFrame[] => {
+      if (!Array.isArray(list)) return [];
+      const out: DvbdDecodedFrame[] = [];
+      for (const d of list) {
+        if (!d || typeof d.width !== 'number' || typeof d.height !== 'number') continue;
+        const buf = convertBgraSliceToRgbaBuffer(
+          rawBytes,
+          dataStart + (d.offset || 0),
+          d.width,
+          d.height,
+          typeof d.bgra === 'boolean' ? d.bgra : defaultBgra
+        );
+        if (!buf) continue;
+        out.push({
+          tsMs: Number(d.tsMs || 0),
+          hash: String(d.hash || ''),
+          width: d.width,
+          height: d.height,
+          buffer: buf,
+        });
+      }
+      return out;
+    };
+
+    const decodeDictKind = (kind: 'qtd' | 'medio' | 'res_aberto' | 'ultimo'): DvbdDecodedFrame[] => {
+      if (version === 2 && meta.uniqueBitmaps?.[kind] && Array.isArray(meta.timeline?.[kind])) {
+        const dict = meta.uniqueBitmaps[kind]!;
+        const cache = new Map<string, { buffer: RgbaBuffer; width: number; height: number }>();
+        for (const [h, d] of Object.entries(dict)) {
+          if (!d || typeof d.width !== 'number' || typeof d.height !== 'number') continue;
+          const buf = convertBgraSliceToRgbaBuffer(
+            rawBytes,
+            dataStart + (d.offset || 0),
+            d.width,
+            d.height,
+            typeof d.bgra === 'boolean' ? d.bgra : defaultBgra
+          );
+          if (buf) cache.set(h, { buffer: buf, width: d.width, height: d.height });
+        }
+        const out: DvbdDecodedFrame[] = [];
+        for (const entry of meta.timeline[kind]!) {
+          if (!Array.isArray(entry) || entry.length < 2) continue;
+          const tsMs = Number(entry[0] || 0);
+          const hash = String(entry[1] || '');
+          const hit = cache.get(hash);
+          if (!hit) continue;
+          out.push({ tsMs, hash, width: hit.width, height: hit.height, buffer: hit.buffer });
+        }
+        return out;
+      }
+      return decodeList(meta.frames?.[kind]);
+    };
+
+    return {
+      bundleId: Number(meta.bundleId || 0),
+      side: meta.side === 'VENDA' ? 'VENDA' : 'COMPRA',
+      startedMs: Number(meta.startedMs || 0),
+      closedMs: Number(meta.closedMs || 0),
+      rtdTicksBySym: meta.rtdTicksBySym && typeof meta.rtdTicksBySym === 'object' ? meta.rtdTicksBySym : {},
+      rtdEntrySnapshot:
+        meta.rtdEntrySnapshot && typeof meta.rtdEntrySnapshot === 'object' ? meta.rtdEntrySnapshot : {},
+      rdBefore: decodeList(meta.rdBefore),
+      rdAfter: decodeList(meta.rdAfter),
+      frames: {
+        qtd: decodeDictKind('qtd'),
+        medio: decodeDictKind('medio'),
+        res_aberto: decodeDictKind('res_aberto'),
+        ultimo: decodeDictKind('ultimo'),
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Timestamp-preserving high-frequency LAST price spike filter.
+ * Keeps temporal neighbor checks intact without collapsing values through a Set<number>.
+ */
+export function filterPlausibleHighFreqPriceItems(params: {
+  samples: Array<{ tsMs: number; value: number }>;
+  ativoBase: string;
+  refPrice: number | null | undefined;
+  workspace?: Partial<Workspace>;
+  maxSingleFrameJumpTicks?: number;
+}): Array<{ tsMs: number; value: number }> {
+  const { samples, ativoBase, refPrice, workspace, maxSingleFrameJumpTicks = 12 } = params;
+  const tick = getTickSize(workspace, ativoBase) ?? 0.5;
+  const maxJump = tick * maxSingleFrameJumpTicks;
+
+  const cleaned: Array<{ tsMs: number; value: number }> = [];
+  for (const s of samples) {
+    const v = s.value;
+    if (!isPlausiblePrice(v, ativoBase, refPrice)) continue;
+    const snapped = Number((Math.round(v / tick) * tick).toFixed(4));
+    if (Math.abs(v - snapped) > Math.max(0.06, tick * 0.2)) continue;
+    cleaned.push({ tsMs: s.tsMs, value: snapped });
+  }
+  if (cleaned.length <= 2) return cleaned;
+
+  const result: Array<{ tsMs: number; value: number }> = [];
+  for (let i = 0; i < cleaned.length; i++) {
+    const cur = cleaned[i];
+    const prev = i > 0 ? cleaned[i - 1].value : null;
+    const next = i < cleaned.length - 1 ? cleaned[i + 1].value : null;
+    const farFromPrev = prev != null && Math.abs(cur.value - prev) > maxJump;
+    const farFromNext = next != null && Math.abs(cur.value - next) > maxJump;
+    if (farFromPrev && farFromNext) {
+      continue;
+    }
+    if (i === 0 && next != null && refPrice != null && Math.abs(cur.value - next) > maxJump && Math.abs(cur.value - refPrice) > maxJump) {
+      continue;
+    }
+    if (i === cleaned.length - 1 && prev != null && refPrice != null && Math.abs(cur.value - prev) > maxJump && Math.abs(cur.value - refPrice) > maxJump) {
+      continue;
+    }
+    result.push(cur);
+  }
+  return result;
+}
+
 /**
  * Filters high-frequency LAST price samples for isolated 1-frame OCR glitch spikes while
  * keeping genuine fast wicks on the asset's tick grid.
@@ -511,37 +798,82 @@ export function filterPlausibleHighFreqPrices(params: {
   workspace?: Partial<Workspace>;
   maxSingleFrameJumpTicks?: number;
 }): number[] {
-  const { samples, ativoBase, refPrice, workspace, maxSingleFrameJumpTicks = 12 } = params;
-  const tick = getTickSize(workspace, ativoBase) ?? 0.5;
-  const maxJump = tick * maxSingleFrameJumpTicks;
+  return filterPlausibleHighFreqPriceItems(params).map((item) => item.value);
+}
 
-  const cleaned: number[] = [];
+/**
+ * Timestamp-preserving Res. Aberto (R$) spike & sign-flip filter.
+ */
+export function filterPlausibleHighFreqMoneyItems(params: {
+  samples: Array<{ tsMs: number; value: number }>;
+  maxContratos?: number | null;
+  ativoBase: string;
+  workspace?: Partial<Workspace>;
+  refMoney?: number | null;
+  maxSingleFrameJumpTicks?: number;
+}): Array<{ tsMs: number; value: number }> {
+  const { samples, maxContratos, ativoBase, workspace, refMoney, maxSingleFrameJumpTicks = 12 } = params;
+  const vp = getValorPonto(workspace, ativoBase);
+  const tickM = getTickMoney(workspace, ativoBase);
+  const effCtrs = Math.max(1, maxContratos ?? 1);
+  const maxPlausibleMoney = vp && vp > 0 ? Math.max(5000, effCtrs * vp * 120) : 50_000;
+  const baseTickM = tickM && tickM > 0 ? tickM : vp && vp > 0 ? vp * 0.5 : 10;
+  const maxJumpRs = Math.max(baseTickM * effCtrs * maxSingleFrameJumpTicks, 200);
+
+  const cleaned: Array<{ tsMs: number; value: number }> = [];
   for (const s of samples) {
     const v = s.value;
-    if (!isPlausiblePrice(v, ativoBase, refPrice)) continue;
-    const snapped = Number((Math.round(v / tick) * tick).toFixed(4));
-    if (Math.abs(v - snapped) > Math.max(0.06, tick * 0.2)) continue;
-    cleaned.push(snapped);
+    if (!Number.isFinite(v) || Math.abs(v) > maxPlausibleMoney) continue;
+    cleaned.push({ tsMs: s.tsMs, value: v });
   }
   if (cleaned.length <= 2) return cleaned;
 
-  // Reject isolated 1-sample spike that jumps > maxJump away from BOTH immediate neighbors
-  const result: number[] = [];
+  const result: Array<{ tsMs: number; value: number }> = [];
   for (let i = 0; i < cleaned.length; i++) {
     const cur = cleaned[i];
-    const prev = i > 0 ? cleaned[i - 1] : null;
-    const next = i < cleaned.length - 1 ? cleaned[i + 1] : null;
-    const farFromPrev = prev != null && Math.abs(cur - prev) > maxJump;
-    const farFromNext = next != null && Math.abs(cur - next) > maxJump;
+    const prev = i > 0 ? cleaned[i - 1].value : null;
+    const next = i < cleaned.length - 1 ? cleaned[i + 1].value : null;
+
+    const farFromPrev = prev != null && Math.abs(cur.value - prev) > maxJumpRs;
+    const farFromNext = next != null && Math.abs(cur.value - next) > maxJumpRs;
     if (farFromPrev && farFromNext) {
       continue;
     }
-    if (i === 0 && next != null && refPrice != null && Math.abs(cur - next) > maxJump && Math.abs(cur - refPrice) > maxJump) {
+
+    if (
+      prev != null &&
+      next != null &&
+      Math.abs(cur.value) >= Math.max(baseTickM * 2, 15) &&
+      ((cur.value > 0 && prev < -baseTickM && next < -baseTickM) ||
+        (cur.value < 0 && prev > baseTickM && next > baseTickM))
+    ) {
+      const avgNeighbor = (prev + next) / 2;
+      if (Math.abs(cur.value - avgNeighbor) > Math.max(baseTickM * effCtrs * 3, 25)) {
+        continue;
+      }
+    }
+
+    if (
+      i === 0 &&
+      next != null &&
+      refMoney != null &&
+      Number.isFinite(refMoney) &&
+      Math.abs(cur.value - next) > maxJumpRs &&
+      Math.abs(cur.value - refMoney) > maxJumpRs
+    ) {
       continue;
     }
-    if (i === cleaned.length - 1 && prev != null && refPrice != null && Math.abs(cur - prev) > maxJump && Math.abs(cur - refPrice) > maxJump) {
+    if (
+      i === cleaned.length - 1 &&
+      prev != null &&
+      refMoney != null &&
+      Number.isFinite(refMoney) &&
+      Math.abs(cur.value - prev) > maxJumpRs &&
+      Math.abs(cur.value - refMoney) > maxJumpRs
+    ) {
       continue;
     }
+
     result.push(cur);
   }
   return result;
@@ -559,72 +891,7 @@ export function filterPlausibleHighFreqMoney(params: {
   refMoney?: number | null;
   maxSingleFrameJumpTicks?: number;
 }): number[] {
-  const { samples, maxContratos, ativoBase, workspace, refMoney, maxSingleFrameJumpTicks = 12 } = params;
-  const vp = getValorPonto(workspace, ativoBase);
-  const tickM = getTickMoney(workspace, ativoBase);
-  const effCtrs = Math.max(1, maxContratos ?? 1);
-  const maxPlausibleMoney = vp && vp > 0 ? Math.max(5000, effCtrs * vp * 120) : 50_000;
-  const baseTickM = tickM && tickM > 0 ? tickM : vp && vp > 0 ? vp * 0.5 : 10;
-  const maxJumpRs = Math.max(baseTickM * effCtrs * maxSingleFrameJumpTicks, 200);
-
-  const cleaned: number[] = [];
-  for (const s of samples) {
-    const v = s.value;
-    if (!Number.isFinite(v) || Math.abs(v) > maxPlausibleMoney) continue;
-    cleaned.push(v);
-  }
-  if (cleaned.length <= 2) return cleaned;
-
-  const result: number[] = [];
-  for (let i = 0; i < cleaned.length; i++) {
-    const cur = cleaned[i];
-    const prev = i > 0 ? cleaned[i - 1] : null;
-    const next = i < cleaned.length - 1 ? cleaned[i + 1] : null;
-
-    const farFromPrev = prev != null && Math.abs(cur - prev) > maxJumpRs;
-    const farFromNext = next != null && Math.abs(cur - next) > maxJumpRs;
-    if (farFromPrev && farFromNext) {
-      continue;
-    }
-
-    // Reject isolated sign-flip glitch (e.g. -50, +50, -50 or +80, -80, +80)
-    if (
-      prev != null &&
-      next != null &&
-      Math.abs(cur) >= Math.max(baseTickM * 2, 15) &&
-      ((cur > 0 && prev < -baseTickM && next < -baseTickM) ||
-        (cur < 0 && prev > baseTickM && next > baseTickM))
-    ) {
-      const avgNeighbor = (prev + next) / 2;
-      if (Math.abs(cur - avgNeighbor) > Math.max(baseTickM * effCtrs * 3, 25)) {
-        continue;
-      }
-    }
-
-    if (
-      i === 0 &&
-      next != null &&
-      refMoney != null &&
-      Number.isFinite(refMoney) &&
-      Math.abs(cur - next) > maxJumpRs &&
-      Math.abs(cur - refMoney) > maxJumpRs
-    ) {
-      continue;
-    }
-    if (
-      i === cleaned.length - 1 &&
-      prev != null &&
-      refMoney != null &&
-      Number.isFinite(refMoney) &&
-      Math.abs(cur - prev) > maxJumpRs &&
-      Math.abs(cur - refMoney) > maxJumpRs
-    ) {
-      continue;
-    }
-
-    result.push(cur);
-  }
-  return result;
+  return filterPlausibleHighFreqMoneyItems(params).map((item) => item.value);
 }
 
 /**

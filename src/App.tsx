@@ -16,7 +16,7 @@ import {
   UploadCloud,
 } from 'lucide-react';
 import { doc, serverTimestamp, updateDoc } from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js';
-import { db, ensureFirestoreOnline, formatFirestoreErrorForUser } from './firebase.ts';
+import { db, ensureFirestoreOnline, formatFirestoreErrorForUser, getFirebaseAuthHeaders } from './firebase.ts';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { AuthProvider, useAuth } from './contexts/AuthContext.tsx';
 import { LoginScreen } from './components/LoginScreen.tsx';
@@ -442,9 +442,10 @@ function DiarioVivoShell() {
       const includeKeyframes = opts?.includeKeyframes !== false;
       const keyframes = includeKeyframes ? await getTradeKeyframes(latestOp.id) : [];
 
+      const authHeaders = await getFirebaseAuthHeaders();
       const resp = await fetch('/api/ai/analyze-operation', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({
           operation: latestOp,
           operacionais: activeWorkspace.operacionais ?? {},

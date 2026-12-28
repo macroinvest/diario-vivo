@@ -1,5 +1,7 @@
 import 'dotenv/config';
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
@@ -19,15 +21,183 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const isProd = process.env.NODE_ENV === 'production';
 
+const FIREBASE_PROJECT_ID = (() => {
+  if (process.env.FIREBASE_PROJECT_ID?.trim()) return process.env.FIREBASE_PROJECT_ID.trim();
+  try {
+    const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { projectId?: string };
+    return String(cfg.projectId || '').trim();
+  } catch {
+    return '';
+  }
+})();
+
+let _aiClient: GoogleGenAI | null = null;
+let _aiClientKey: string | null = null;
+
 function getAiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY não está configurada no ambiente do servidor.');
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
+  if (!_aiClient || _aiClientKey !== apiKey) {
+    _aiClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+    _aiClientKey = apiKey;
+  }
+  return _aiClient;
+}
+
+const GOOGLE_CERTS_URL =
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+let _certsCache: Record<string, string> | null = null;
+let _certsExpiresAt = 0;
+let _certsInFlight: Promise<Record<string, string>> | null = null;
+
+async function getGooglePublicCerts(forceRefresh = false): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (!forceRefresh && _certsCache && now < _certsExpiresAt) {
+    return _certsCache;
+  }
+  if (!_certsInFlight) {
+    _certsInFlight = (async () => {
+      const resp = await fetch(GOOGLE_CERTS_URL, { method: 'GET' });
+      if (!resp.ok) {
+        throw new Error('Falha ao obter chaves públicas de autenticação.');
+      }
+      const data = (await resp.json()) as Record<string, string>;
+      const cc = resp.headers.get('cache-control') || '';
+      const maxAgeMatch = /max-age=(\d+)/i.exec(cc);
+      const ttlSec = maxAgeMatch ? Math.max(300, Math.min(86400, Number(maxAgeMatch[1]))) : 3600;
+      _certsCache = data;
+      _certsExpiresAt = Date.now() + ttlSec * 1000;
+      return data;
+    })().finally(() => {
+      _certsInFlight = null;
+    });
+  }
+  return _certsInFlight;
+}
+
+interface VerifiedFirebaseToken {
+  uid: string;
+  email?: string;
+}
+
+function decodeBase64Url(input: string): Buffer {
+  const pad = '='.repeat((4 - (input.length % 4)) % 4);
+  return Buffer.from(input.replace(/-/g, '+').replace(/_/g, '/') + pad, 'base64');
+}
+
+async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedFirebaseToken | null> {
+  if (!FIREBASE_PROJECT_ID) return null;
+  const parts = idToken.split('.');
+  if (parts.length !== 3) return null;
+  const [headerB64, payloadB64, sigB64] = parts;
+  let header: { alg?: string; kid?: string };
+  let payload: {
+    iss?: string;
+    aud?: string;
+    sub?: string;
+    exp?: number;
+    iat?: number;
+    email?: string;
+  };
+  try {
+    header = JSON.parse(decodeBase64Url(headerB64).toString('utf8')) as { alg?: string; kid?: string };
+    payload = JSON.parse(decodeBase64Url(payloadB64).toString('utf8')) as typeof payload;
+  } catch {
+    return null;
+  }
+  if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
+    return null;
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  const expectedIss = `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`;
+  if (
+    payload.iss !== expectedIss ||
+    payload.aud !== FIREBASE_PROJECT_ID ||
+    typeof payload.sub !== 'string' ||
+    payload.sub.length === 0 ||
+    payload.sub.length > 128 ||
+    typeof payload.exp !== 'number' ||
+    payload.exp <= nowSec ||
+    typeof payload.iat !== 'number' ||
+    payload.iat > nowSec + 60
+  ) {
+    return null;
+  }
+
+  let certs = await getGooglePublicCerts(false);
+  let certPem = certs[header.kid];
+  if (!certPem) {
+    certs = await getGooglePublicCerts(true);
+    certPem = certs[header.kid];
+  }
+  if (!certPem) return null;
+
+  const verifier = crypto.createVerify('RSA-SHA256');
+  verifier.update(`${headerB64}.${payloadB64}`);
+  verifier.end();
+  const sigBuf = decodeBase64Url(sigB64);
+  if (!verifier.verify(certPem, sigBuf)) {
+    return null;
+  }
+  return { uid: payload.sub, email: typeof payload.email === 'string' ? payload.email : undefined };
+}
+
+type AuthedRequest = Request & { firebaseUid?: string };
+
+async function requireFirebaseAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Autenticação necessária para usar recursos de IA.' });
+    return;
+  }
+  const token = authHeader.slice(7).trim();
+  if (!token || token.length > 8192) {
+    res.status(401).json({ error: 'Token de autenticação inválido.' });
+    return;
+  }
+  try {
+    const verified = await verifyFirebaseIdToken(token);
+    if (!verified) {
+      res.status(401).json({ error: 'Sessão expirada ou inválida. Faça login novamente.' });
+      return;
+    }
+    req.firebaseUid = verified.uid;
+    next();
+  } catch {
+    res.status(401).json({ error: 'Não foi possível validar sua sessão.' });
+  }
+}
+
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_AI_MAX = 30;
+const rateBuckets = new Map<string, number[]>();
+
+function aiRateLimiter(req: AuthedRequest, res: Response, next: NextFunction): void {
+  const key = req.firebaseUid ? `uid:${req.firebaseUid}` : `ip:${req.ip || 'unknown'}`;
+  const now = Date.now();
+  const cutoff = now - RATE_LIMIT_WINDOW_MS;
+  const list = (rateBuckets.get(key) ?? []).filter((ts) => ts >= cutoff);
+  if (list.length >= RATE_LIMIT_AI_MAX) {
+    res.setHeader('Retry-After', '60');
+    res.status(429).json({ error: 'Muitas solicitações de IA em seguida. Aguarde um minuto e tente novamente.' });
+    return;
+  }
+  list.push(now);
+  rateBuckets.set(key, list);
+  if (rateBuckets.size > 2000) {
+    for (const [k, vals] of rateBuckets.entries()) {
+      const fresh = vals.filter((ts) => ts >= cutoff);
+      if (fresh.length === 0) rateBuckets.delete(k);
+      else rateBuckets.set(k, fresh);
+    }
+  }
+  next();
 }
 
 function extractJsonObject(text: string): Record<string, unknown> {
@@ -103,12 +273,16 @@ Responda APENAS JSON válido:
 }`;
 
 const app = express();
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '15mb' }));
 
-// Health check
+// Health check (public)
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({ ok: true, aiConfigured: Boolean(process.env.GEMINI_API_KEY) });
 });
+
+// Protect all AI routes with Firebase ID Token (RS256) + per-uid rate limiting
+app.use('/api/ai', requireFirebaseAuth, aiRateLimiter);
 
 // 1. OCR Profit Screenshot
 app.post('/api/ai/ocr-profit-print', async (req: Request, res: Response) => {

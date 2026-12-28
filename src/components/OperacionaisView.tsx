@@ -25,6 +25,7 @@ import {
 } from '../types/diario.ts';
 import { localStressChecks } from '../utils/analyticsEngine.ts';
 import { makeSafeId } from '../utils/tradingMath.ts';
+import { getFirebaseAuthHeaders } from '../firebase.ts';
 
 function slugKey(raw: string): string {
   return (
@@ -270,9 +271,10 @@ export function OperacionaisView({
     setStressLoading(true);
     setAiReview(null);
     try {
+      const authHeaders = await getFirebaseAuthHeaders();
       const resp = await fetch('/api/ai/architect/stress-test', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ opDraft: current, workspace }),
       });
       const data = (await resp.json()) as { error?: string; review?: AiStressReview };
@@ -396,9 +398,10 @@ export function OperacionaisView({
     setDictLoading(true);
     setDictResult(null);
     try {
+      const authHeaders = await getFirebaseAuthHeaders();
       const resp = await fetch('/api/ai/architect/dictate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ audioDataUrl, textInput: dictText, workspace }),
       });
       const data = (await resp.json()) as {
@@ -441,9 +444,10 @@ export function OperacionaisView({
         poi: op.ficha?.ponto_interesse ?? [],
         nota: (op.nota || '').slice(0, 140),
       }));
+      const authHeaders = await getFirebaseAuthHeaders();
       const resp = await fetch('/api/ai/architect/discover', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ tradesSummary: summary, workspace }),
       });
       const data = (await resp.json()) as typeof discResult & { error?: string };

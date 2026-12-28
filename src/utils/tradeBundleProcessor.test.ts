@@ -2,9 +2,11 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   computeRobustMedian,
+  extractMatchedRtdUltimoSamples,
   filterPlausibleQtdSamples,
   reconstructTradeFromBundle,
   selectBundleDecodeIndices,
+  selectMedioIndicesForQtdTransitions,
 } from './tradeBundleProcessor.ts';
 
 const WDO_WORKSPACE = {
@@ -238,5 +240,69 @@ describe('tradeBundleProcessor (Lossless Capture-Only -> Offline High-Precision 
     assert.equal(res.draft.corretora?.preco_entrada, 129000);
     assert.equal(res.draft.corretora?.res_pontos, 100);
     assert.equal(res.draft.corretora?.res_bruto, 100);
+  });
+
+  it('aligns medio decode indices to Qtd partial transitions (+140ms repaint lag) and isolates RTD ticks by asset + replay mode', () => {
+    const medioFrames = Array.from({ length: 40 }, (_, i) => ({
+      tsMs: 1000 + i * 100,
+      hash: `m-${i}`,
+    }));
+    // Qtd changes from 2 -> 4 at ts=2300ms -> target repaint frame near 2440ms (index 14 = 2400ms)
+    const picked = selectMedioIndicesForQtdTransitions(
+      medioFrames,
+      [
+        { tsMs: 1000, qty: 2, side: 'COMPRA' },
+        { tsMs: 2300, qty: 4, side: 'COMPRA' },
+        { tsMs: 4900, qty: 4, side: 'COMPRA' },
+      ],
+      10
+    );
+    assert.ok(picked.length <= 10);
+    assert.ok(picked.includes(14));
+
+    const rtdTicksBySym = {
+      WINFUT_G_0: [{ tsMs: 1100, ult: 129000 }],
+      WDOFUT_F_0: [{ tsMs: 1100, ult: 5040.0 }],
+      WDOFUT_G_0: [
+        { tsMs: 1050, ult: 5036.0 },
+        { tsMs: 1400, ult: 5037.5 },
+      ],
+    };
+    const entrySnap = {
+      WDOFUT_G_0: { symbol: 'WDOFUT_G_0', ult: 5036.0, ocp: null, ovd: null, med: null, ra: null, qtd: null, ptax: null, aju: null, fec: null, agrSaldo: null, tsMs: 1000, isReplay: true },
+      WDOFUT_F_0: { symbol: 'WDOFUT_F_0', ult: 5040.0, ocp: null, ovd: null, med: null, ra: null, qtd: null, ptax: null, aju: null, fec: null, agrSaldo: null, tsMs: 1000, isReplay: false },
+    };
+    const replayMatch = extractMatchedRtdUltimoSamples({
+      rtdTicksBySym,
+      rtdEntrySnapshot: entrySnap,
+      ativoBase: 'WDO',
+      preferReplay: true,
+      startedMs: 1000,
+      closedMs: 2000,
+    });
+    assert.ok(replayMatch);
+    assert.equal(replayMatch.symbol, 'WDOFUT_G_0');
+    assert.equal(replayMatch.samples.length, 2);
+
+    const liveMatch = extractMatchedRtdUltimoSamples({
+      rtdTicksBySym,
+      rtdEntrySnapshot: entrySnap,
+      ativoBase: 'WDO',
+      preferReplay: false,
+      startedMs: 1000,
+      closedMs: 2000,
+    });
+    assert.ok(liveMatch);
+    assert.equal(liveMatch.symbol, 'WDOFUT_F_0');
+    assert.equal(liveMatch.samples[0].value, 5040.0);
+
+    const missingAsset = extractMatchedRtdUltimoSamples({
+      rtdTicksBySym,
+      ativoBase: 'IND',
+      preferReplay: false,
+      startedMs: 1000,
+      closedMs: 2000,
+    });
+    assert.equal(missingAsset, null);
   });
 });
