@@ -2277,7 +2277,7 @@ export function AoVivoView({
       })
         .then(async (resp) => {
           if (resp.ok) {
-            pushFeed('sistema', 'Replay nativo 4 telas (.mp4) salvo sem recodificação na aba Replays.');
+            pushFeed('sistema', 'Replays nativos salvos: Boleta Full HD 24fps + telas auxiliares HD 10fps.');
           }
         })
         .catch(() => {});
@@ -6861,8 +6861,68 @@ export function AoVivoView({
           </div>
         </div>
 
-        {/* Right column: compact Session Controls + Check-in Pré-Pregão */}
+        {/* Right column: Check-in Pré-Pregão + compact Session Controls */}
         <div className="lg:col-span-4 space-y-3 lg:sticky lg:top-44 self-start">
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11161E] p-4 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-bold inline-flex items-center gap-1.5">
+                <HeartPulse className="w-4 h-4 text-emerald-500" />
+                Check-in Pré-Pregão
+              </h2>
+              {todayCheckin && (
+                <span className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 shrink-0">
+                  Feito ({todayCheckin.emocional})
+                </span>
+              )}
+            </div>
+            <form onSubmit={(e) => void handleSaveCheckin(e)} className="space-y-2 text-xs">
+              <div className="grid grid-cols-3 gap-1.5">
+                {(['BOM', 'NEUTRO', 'RUIM'] as EmotionalState[]).map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => setChkEmo(st)}
+                    className={`rounded-lg border py-1 font-semibold transition ${
+                      chkEmo === st
+                        ? st === 'BOM'
+                          ? 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                          : st === 'NEUTRO'
+                            ? 'border-sky-500 bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                            : 'border-rose-500 bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-500'
+                    }`}
+                  >
+                    {st}
+                  </button>
+                ))}
+              </div>
+              <div className="flex flex-wrap gap-x-4 gap-y-1">
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input type="checkbox" checked={chkDormiu} onChange={(e) => setChkDormiu(e.target.checked)} className="accent-emerald-500" />
+                  Dormi bem
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input type="checkbox" checked={chkProblema} onChange={(e) => setChkProblema(e.target.checked)} className="accent-rose-500" />
+                  Distração recente
+                </label>
+              </div>
+              <textarea
+                value={chkNota}
+                onChange={(e) => setChkNota(e.target.value)}
+                rows={2}
+                placeholder="Lembrete de disciplina para o dia..."
+                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-2.5 py-1.5 text-xs"
+              />
+              <button
+                type="submit"
+                disabled={savingChk}
+                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 py-1.5 font-semibold transition"
+              >
+                {savingChk ? 'Salvando...' : 'Salvar Check-in do Dia'}
+              </button>
+            </form>
+          </div>
+
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11161E] p-4 space-y-3">
             <h2 className="text-sm font-bold">Controle de Sessão</h2>
             {(() => {
@@ -7138,66 +7198,6 @@ export function AoVivoView({
                 </div>
               )}
             </div>
-          </div>
-
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11161E] p-4 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-sm font-bold inline-flex items-center gap-1.5">
-                <HeartPulse className="w-4 h-4 text-emerald-500" />
-                Check-in Pré-Pregão
-              </h2>
-              {todayCheckin && (
-                <span className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 shrink-0">
-                  Feito ({todayCheckin.emocional})
-                </span>
-              )}
-            </div>
-            <form onSubmit={(e) => void handleSaveCheckin(e)} className="space-y-2 text-xs">
-              <div className="grid grid-cols-3 gap-1.5">
-                {(['BOM', 'NEUTRO', 'RUIM'] as EmotionalState[]).map((st) => (
-                  <button
-                    key={st}
-                    type="button"
-                    onClick={() => setChkEmo(st)}
-                    className={`rounded-lg border py-1 font-semibold transition ${
-                      chkEmo === st
-                        ? st === 'BOM'
-                          ? 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                          : st === 'NEUTRO'
-                            ? 'border-sky-500 bg-sky-500/15 text-sky-700 dark:text-sky-300'
-                            : 'border-rose-500 bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                        : 'border-slate-200 dark:border-slate-700 text-slate-500'
-                    }`}
-                  >
-                    {st}
-                  </button>
-                ))}
-              </div>
-              <div className="flex flex-wrap gap-x-4 gap-y-1">
-                <label className="flex items-center gap-1.5 cursor-pointer">
-                  <input type="checkbox" checked={chkDormiu} onChange={(e) => setChkDormiu(e.target.checked)} className="accent-emerald-500" />
-                  Dormi bem
-                </label>
-                <label className="flex items-center gap-1.5 cursor-pointer">
-                  <input type="checkbox" checked={chkProblema} onChange={(e) => setChkProblema(e.target.checked)} className="accent-rose-500" />
-                  Distração recente
-                </label>
-              </div>
-              <textarea
-                value={chkNota}
-                onChange={(e) => setChkNota(e.target.value)}
-                rows={2}
-                placeholder="Lembrete de disciplina para o dia..."
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-2.5 py-1.5 text-xs"
-              />
-              <button
-                type="submit"
-                disabled={savingChk}
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 py-1.5 font-semibold transition"
-              >
-                {savingChk ? 'Salvando...' : 'Salvar Check-in do Dia'}
-              </button>
-            </form>
           </div>
         </div>
       </div>

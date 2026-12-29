@@ -14,6 +14,7 @@ import {
   writeBatch,
 } from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js';
 import {
+  auth,
   db,
   ensureFirestoreOnline,
   handleFirestoreError,
@@ -209,9 +210,28 @@ export async function deleteWorkspaceDoc(uid: string, wsId: string): Promise<voi
 
 export async function setActiveWorkspacePref(uid: string, wsId: string): Promise<void> {
   const path = `users/${uid}`;
+  const ref = doc(db, path);
   try {
-    await updateDoc(doc(db, path), {
-      activeWorkspaceId: wsId,
+    const snap = await withOfflineRetry(() => getDoc(ref));
+    if (!snap.exists()) {
+      const currentUser = auth.currentUser;
+      const currentTheme =
+        typeof document !== 'undefined' && document.documentElement.classList.contains('dark') ? 'dark' : 'light';
+      await setDoc(ref, {
+        ownerId: uid,
+        displayName: (currentUser?.displayName || currentUser?.email?.split('@')[0] || 'Trader').slice(0, 120),
+        email: (currentUser?.email || '').slice(0, 200),
+        activeWorkspaceId: wsId.slice(0, 128),
+        theme: currentTheme,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      return;
+    }
+    const existing = snap.data() as { activeWorkspaceId?: string | null } | undefined;
+    if (existing?.activeWorkspaceId === wsId) return;
+    await updateDoc(ref, {
+      activeWorkspaceId: wsId.slice(0, 128),
       updatedAt: serverTimestamp(),
     });
   } catch (err) {

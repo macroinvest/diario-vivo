@@ -15,7 +15,7 @@ import {
   Sun,
   UploadCloud,
 } from 'lucide-react';
-import { doc, serverTimestamp, updateDoc } from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js';
+import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js';
 import { db, ensureFirestoreOnline, formatFirestoreErrorForUser, getFirebaseAuthHeaders } from './firebase.ts';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { AuthProvider, useAuth } from './contexts/AuthContext.tsx';
@@ -152,10 +152,24 @@ function DiarioVivoShell() {
     setTheme(next);
     if (user) {
       try {
-        await updateDoc(doc(db, 'users', user.uid), {
-          theme: next,
-          updatedAt: serverTimestamp(),
-        });
+        const ref = doc(db, 'users', user.uid);
+        const snap = await getDoc(ref);
+        if (!snap.exists()) {
+          await setDoc(ref, {
+            ownerId: user.uid,
+            displayName: (user.displayName || user.email?.split('@')[0] || 'Trader').slice(0, 120),
+            email: (user.email || '').slice(0, 200),
+            activeWorkspaceId: activeWsId || null,
+            theme: next,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await updateDoc(ref, {
+            theme: next,
+            updatedAt: serverTimestamp(),
+          });
+        }
       } catch {
         // Non-blocking theme preference sync
       }
@@ -241,7 +255,6 @@ function DiarioVivoShell() {
       setConnectionError(null);
       setLoadingStalled(false);
       try {
-        await withTimeout(ensureFirestoreOnline(), 6000, 'conexão com a nuvem').catch(() => undefined);
         let wsList = await withTimeout(listWorkspaces(user.uid), 12_000, 'workspaces');
         if (wsList.length === 0) {
           const defaultWs = buildWorkspaceFromTemplate(user.uid, 'B3 Futuros (WDO/WIN)', 'b3_futuros', 'ws_b3_principal');

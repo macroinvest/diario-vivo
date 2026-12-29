@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       app_version:
-        description: 'Versão do instalador (ex: 2.0.3 — deixe vazio para usar a do package.json)'
+        description: 'Versão do instalador (ex: 2.0.4 — deixe vazio para usar a do package.json)'
         required: false
-        default: '2.0.3'
+        default: '2.0.4'
         type: string
       publish_release:
         description: 'Publicar Release no GitHub para ativar Auto-Update?'

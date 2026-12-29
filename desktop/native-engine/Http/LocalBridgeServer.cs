@@ -118,6 +118,12 @@ public sealed class LocalBridgeServer : IDisposable
                     {
                         var cfg = ReadJson(req, EngineJsonContext.Default.BundleConfigRequest) ?? new BundleConfigRequest();
                         _rtd.SetArmed(cfg.enabled);
+                        if (cfg.rois != null && cfg.rois.TryGetValue("qtd", out var qtdRoi) && qtdRoi.width > 0 && qtdRoi.height > 0)
+                        {
+                            _video.SetPrimaryMonitorByPoint(
+                                qtdRoi.left + qtdRoi.width / 2,
+                                qtdRoi.top + qtdRoi.height / 2);
+                        }
                         _video.SetArmed(cfg.enabled);
                         WriteJson(res, _boleta.Configure(cfg), EngineJsonContext.Default.BundleConfigResponse);
                         return;

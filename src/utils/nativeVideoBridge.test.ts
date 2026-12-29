@@ -92,4 +92,25 @@ test('parseNativeVideoStatus and shouldUseNativeExternalRecorder detect healthy 
   assert.equal(shouldUseNativeExternalRecorder({ desktopMode: true, nativeVideoStatus: parsed }), true);
   assert.equal(shouldUseNativeExternalRecorder({ desktopMode: false, nativeVideoStatus: parsed }), false);
   assert.equal(formatNativeVideoBadge(parsed), 'Vídeo Nativo 4t · 1440p@10 (QuickSync)');
+
+  const multiHd = parseNativeVideoStatus({
+    ok: true,
+    running: true,
+    engineKind: 'dotnet-aot',
+    connectorVersion: '2.0.4',
+    encoder: 'mf_hw',
+    encoderName: 'Hardware H.264 MFT (1 GPU)',
+    captureBackend: 'dxgi',
+    boletaBackend: 'dxgi_crop',
+    windowsBuild: 22631,
+    width: 1920,
+    height: 1080,
+    fps: 24,
+    monitorCount: 4,
+    ringBufferedSec: 12,
+    ringRamKb: 9800,
+    activePins: 1,
+  });
+  assert.ok(multiHd);
+  assert.equal(formatNativeVideoBadge(multiHd), 'Vídeo Nativo 4t · 1080p@24 + HD@10 (GPU Win)');
 });

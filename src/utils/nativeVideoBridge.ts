@@ -206,5 +206,9 @@ export function formatNativeVideoBadge(status: NativeVideoStatusPayload | null):
     unknown: 'H.264',
   };
   const resTag = status.height >= 1400 ? '1440p' : status.height >= 1000 ? '1080p' : `${status.height}p`;
-  return `Vídeo Nativo ${status.monitorCount}t · ${resTag}@${status.fps} (${encMap[status.encoder]})`;
+  const multiTag =
+    status.monitorCount > 1 && status.fps >= 20 && status.height >= 1000
+      ? `${resTag}@${status.fps} + HD@10`
+      : `${resTag}@${status.fps}`;
+  return `Vídeo Nativo ${status.monitorCount}t · ${multiTag} (${encMap[status.encoder]})`;
 }

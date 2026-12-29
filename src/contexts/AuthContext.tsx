@@ -61,10 +61,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [authError, setAuthError] = useState<string | null>(null);
 
   useEffect(() => {
+    let authSeq = 0;
     const unsub = onAuthStateChanged(auth, async (nextUser) => {
+      const seq = ++authSeq;
       try {
-        setUser(nextUser);
-
         if (nextUser && nextUser.emailVerified) {
           await nextUser.getIdToken(false).catch(() => undefined);
           const profileRef = doc(db, 'users', nextUser.uid);
@@ -103,12 +103,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             }
           }
         }
+        if (seq === authSeq) {
+          setUser(nextUser);
+        }
       } catch (err) {
         if (!isFirestoreOfflineError(err)) {
           console.error(err);
         }
+        if (seq === authSeq) {
+          setUser(nextUser);
+        }
       } finally {
-        setAuthReady(true);
+        if (seq === authSeq) {
+          setAuthReady(true);
+        }
       }
     });
     return unsub;

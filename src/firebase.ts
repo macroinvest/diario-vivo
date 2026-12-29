@@ -5,8 +5,6 @@ import {
   enableNetwork,
   getDocFromServer,
   initializeFirestore,
-  persistentLocalCache,
-  persistentMultipleTabManager,
   type FirestoreSettings,
 } from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js';
 import firebaseConfig from '../firebase-applet-config.json';
@@ -14,19 +12,11 @@ import firebaseConfig from '../firebase-applet-config.json';
 const app = initializeApp(firebaseConfig);
 
 function buildFirestoreSettings(): FirestoreSettings {
-  const settings: FirestoreSettings = {
+  // Use clean in-memory cache (avoids Firebase JS v13 IndexedDB persistentMultipleTabManager
+  // "Target ID already exists" watch-stream collisions across tabs / iframe reloads).
+  return {
     experimentalAutoDetectLongPolling: true,
   };
-  try {
-    if (typeof window !== 'undefined' && typeof indexedDB !== 'undefined') {
-      settings.localCache = persistentLocalCache({
-        tabManager: persistentMultipleTabManager(),
-      });
-    }
-  } catch {
-    // Private browsing or sandboxed iframe without IndexedDB: fall back to in-memory cache
-  }
-  return settings;
 }
 
 export const db = initializeFirestore(app, buildFirestoreSettings(), firebaseConfig.firestoreDatabaseId);
@@ -69,6 +59,7 @@ export function isFirestoreOfflineError(error: unknown): boolean {
     msg.includes("backend didn't respond") ||
     msg.includes('could not reach cloud firestore') ||
     msg.includes('failed to get document because the client is offline') ||
+    msg.includes('target id already exists') ||
     msg.includes('unavailable')
   );
 }
@@ -110,11 +101,6 @@ export async function ensureFirestoreOnline(): Promise<void> {
 if (typeof window !== 'undefined') {
   window.addEventListener('online', () => {
     void ensureFirestoreOnline();
-  });
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') {
-      void ensureFirestoreOnline();
-    }
   });
 }
 
