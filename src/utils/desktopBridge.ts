@@ -56,6 +56,15 @@ export type DesktopUpdatePhase =
   | 'downloaded'
   | 'error';
 
+export interface DesktopReplayWindowInput {
+  url: string;
+  title?: string;
+  resolution?: string;
+  fps?: number;
+  initialTime?: number;
+  mosaicLayout?: MosaicVideoLayout | null;
+}
+
 export interface DesktopUpdateState {
   phase: DesktopUpdatePhase;
   currentVersion: string;
@@ -111,6 +120,7 @@ export interface DiarioDesktopAPI {
   listReplayFiles: (workspaceId: string) => Promise<DesktopReplayFileRecord[]>;
   deleteReplayFiles: (workspaceId: string, opId: string) => Promise<{ ok: boolean; deletedCount: number }>;
   openReplaysFolder: (workspaceId?: string) => Promise<boolean>;
+  openReplayWindow?: (input: DesktopReplayWindowInput) => Promise<{ ok: boolean; error?: string }>;
   getUpdateStatus: () => Promise<DesktopUpdateState>;
   checkForUpdates: () => Promise<DesktopUpdateState>;
   downloadUpdate: () => Promise<DesktopUpdateState>;

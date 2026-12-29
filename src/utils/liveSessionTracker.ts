@@ -16,6 +16,8 @@ export interface ScreenSnapshot {
   ativo: string | null;
   ativo_base?: string | null;
   lado: 'COMPRA' | 'VENDA' | null;
+  /** True when lado came from explicit OCR text ("C"/"V") or AI Vision; false when inferred solely from P&L pill color. */
+  lado_explicito?: boolean;
   contratos: number | null;
   preco_medio: number | null;
   preco_atual: number | null;
@@ -988,8 +990,69 @@ export function applyScreenSnapshot(
     };
   }
 
-  // CASE 3: In Position -> Snapshot still in Position (UPDATE telemetry)
+  // CASE 3: In Position -> Snapshot still in Position
   if (prev.inPosition && snap.em_posicao) {
+    // CRITICAL: Direction flip (VENDA <-> COMPRA with explicit side, e.g. rapid scalp re-entry or direct reversal)
+    // ALWAYS closes the previous trade and opens a brand-new operation — matching Profit Pro's "Operações" report!
+    if (prev.lado && snap.lado && prev.lado !== snap.lado && snap.lado_explicito !== false) {
+      const prevElapsed =
+        prev.startedMs != null ? Math.max(0, Math.floor((nowMs - prev.startedMs) / 1000)) : prev.elapsedSec;
+      const closeLine = pushEvt(
+        'sistema',
+        `Posição zerada (${prevElapsed}s | Giro ${prev.qtdTotalGirada || prev.maxContratos || 1} cts | MEP ${prev.mep != null ? `+${prev.mep}` : '—'} | MEN ${prev.men ?? '—'}).`
+      );
+      const flipEvt = pushEvt('ia', `Virada de mão: ${prev.lado} → ${snap.lado}.`);
+      let closeTranscript = appendTranscript(prev.transcript, closeLine);
+      closeTranscript = appendTranscript(closeTranscript, flipEvt);
+
+      const closedDraft = buildClosedDraft(
+        prev,
+        nowMs,
+        nowIso,
+        workspace,
+        mode,
+        activeOpKey,
+        closeTranscript,
+        origemTag,
+        {
+          resDiaDepois: snap.res_dia_depois ?? prev.resDiaDepois,
+          priorFeeCt: params.priorFeeCt ?? null,
+        }
+      );
+
+      // Immediately initialize the newly opened reverse operation on the same frame
+      const newSnap: ScreenSnapshot = {
+        ...snap,
+        res_dia_antes: snap.res_dia_depois ?? snap.res_dia_antes ?? null,
+        rd_antes_fonte: snap.res_dia_depois != null ? 'FLIP_CLOSE_RD' : snap.rd_antes_fonte,
+      };
+      const openStep = applyScreenSnapshot(
+        {
+          ...emptyTrackedTrade(),
+          readsCount: prev.readsCount,
+        },
+        newSnap,
+        params
+      );
+      const nextTranscript = [...openStep.nextState.transcript];
+      if (activeOperacional?.perguntas?.mudanca_lado) {
+        const shortSideQ = shortenLiveQuestion(activeOperacional.perguntas.mudanca_lado, 7);
+        if (shortSideQ) {
+          const q = pushEvt('ia', shortSideQ);
+          nextTranscript.push(q);
+        }
+      }
+      return {
+        nextState: {
+          ...openStep.nextState,
+          transcript: nextTranscript.slice(-100),
+        },
+        opened: true,
+        closedDraft,
+        events: [...events, ...openStep.events],
+      };
+    }
+
     let transcript = prev.transcript;
     const nextElapsed = prev.startedMs != null ? Math.max(0, Math.floor((nowMs - prev.startedMs) / 1000)) : prev.elapsedSec;
     const nextCtrs = snap.contratos != null && snap.contratos > 0 ? snap.contratos : prev.currentContratos;
@@ -1058,17 +1121,7 @@ export function applyScreenSnapshot(
       }
     }
 
-    if (prev.lado && snap.lado && prev.lado !== snap.lado) {
-      const e = pushEvt('ia', `Virada de mão: ${prev.lado} → ${snap.lado}.`);
-      transcript = appendTranscript(transcript, e);
-      if (activeOperacional?.perguntas?.mudanca_lado) {
-        const shortSideQ = shortenLiveQuestion(activeOperacional.perguntas.mudanca_lado, 7);
-        if (shortSideQ) {
-          const q = pushEvt('ia', shortSideQ);
-          transcript = appendTranscript(transcript, q);
-        }
-      }
-    }
+    // Direction flip with explicit side is already split into separate closed + opened operations above.
 
     let timeExceededNotified = prev.timeExceededNotified;
     const expectedSec = Number(activeOperacional?.duracao_esperada_seg ?? 0);

@@ -244,7 +244,7 @@ public sealed class BundlePopEmptyResponse
 
 public static class EngineConstants
 {
-    public const string Version = "2.0.5";
+    public const string Version = "2.0.6";
     public const int Port = 8765;
     public const int Win11MinBuild = 22000;
 }

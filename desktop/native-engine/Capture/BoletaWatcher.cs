@@ -6,6 +6,7 @@ using System.Text.Json;
 using DiarioVivo.Engine.Models;
 using DiarioVivo.Engine.Platform;
 using DiarioVivo.Engine.Rtd;
+using DiarioVivo.Engine.Video;
 
 namespace DiarioVivo.Engine.Capture;
 
@@ -39,23 +40,22 @@ public sealed class SealedTradeBundle
 }
 
 /// <summary>
-/// Ultra-lightweight Zero-Allocation Union-Box Boleta Watcher (15 Hz idle / 35 Hz in-position):
-/// - Captures ALL active Boleta ROIs (Qtd, Medio, Res. Aberto, Ultimo) in ONE single BitBlt into a
-///   persistent ReusableGdiCapture DIBSection (zero per-tick GDI kernel allocations, zero GC churn).
-/// - NEVER calls PrintWindow() on profitchart.exe during live ticks (eliminating Profit UI freezes
-///   and mouse click delays completely).
-/// - Performs in-place pointer pill analysis and 64-bit FNV-1a sub-rect hashing directly in DIB memory;
-///   only copies BGRA bytes onto the heap when a mask's pixels actually change!
-/// - Preserves 100% exact MEP, MEN, entry price, partials, rdBefore/rdAfter, and RTD tick precision,
-///   emitting zlib-compressed DVBD v1 binary bundles compatible with parseDvbdBundleArrayBuffer().
+/// Zero-GDI DXGI Shared-VRAM Boleta Watcher (v2.0.6, 15 Hz idle / 30 Hz in-position):
+/// - Reads ONLY the compact Boleta union bounding box (~300 KB) directly from NativeVideoEngine's
+///   shared DXGI Desktop Duplication VRAM surface via CopySubresourceRegion!
+/// - ZERO GetDC(0) / BitBlt desktop locks during live trading -> ZERO Windows mouse cursor lag
+///   and ZERO Profit Pro UI freezes!
+/// - When the desktop did not repaint since the last tick, returns in ~0.01 ms with 0 GPU/CPU work.
+/// - Never alters system-wide Windows timer resolution (no timeBeginPeriod).
+/// - Transparently falls back to ReusableGdiCapture ONLY on non-DXGI monitors (e.g. RDP/DisplayLink).
 /// </summary>
 public sealed unsafe class BoletaWatcher : IDisposable
 {
     private const int MaxUnionWidth = 1000;
     private const int MaxUnionHeight = 600;
-    private const uint ActiveTimerPeriodMs = 4;
 
     private readonly ProfitRtdClient _rtd;
+    private readonly NativeVideoEngine? _videoEngine;
     private readonly CancellationTokenSource _cts = new();
     private readonly object _lock = new();
     private readonly Queue<SealedTradeBundle> _sealedQueue = new();
@@ -63,9 +63,9 @@ public sealed unsafe class BoletaWatcher : IDisposable
 
     private bool _enabled;
     private int _idleHz = 15;
-    private int _activeHz = 35;
+    private int _activeHz = 30;
     private Dictionary<string, RoiRectDto> _rois = new(StringComparer.OrdinalIgnoreCase);
-    private string _boletaBackend = "dxgi_crop";
+    private string _boletaBackend = "dxgi_zero_gdi";
 
     private string _phase = "IDLE";
     private bool _inPosition;
@@ -82,9 +82,10 @@ public sealed unsafe class BoletaWatcher : IDisposable
 
     private Thread? _worker;
 
-    public BoletaWatcher(ProfitRtdClient rtd)
+    public BoletaWatcher(ProfitRtdClient rtd, NativeVideoEngine? videoEngine = null)
     {
         _rtd = rtd;
+        _videoEngine = videoEngine;
     }
 
     public string CurrentBackend
@@ -108,9 +109,9 @@ public sealed unsafe class BoletaWatcher : IDisposable
         lock (_lock)
         {
             _enabled = req.enabled;
-            // Lightweight precision cadence: 15 Hz flat (66ms), 35 Hz in-position (28ms — matches Profit UI refresh)
+            // Lightweight zero-lag cadence: 15 Hz flat (~66ms), 30 Hz in-position (~33ms — matches Profit UI refresh)
             _idleHz = Math.Clamp(req.idleHz <= 0 ? 15 : req.idleHz, 10, 15);
-            _activeHz = Math.Clamp(req.activeHz <= 0 ? 35 : req.activeHz, 20, 35);
+            _activeHz = Math.Clamp(req.activeHz <= 0 ? 30 : req.activeHz, 20, 30);
             _rois = req.rois != null
                 ? new Dictionary<string, RoiRectDto>(req.rois, StringComparer.OrdinalIgnoreCase)
                 : new Dictionary<string, RoiRectDto>(StringComparer.OrdinalIgnoreCase);
@@ -174,7 +175,6 @@ public sealed unsafe class BoletaWatcher : IDisposable
             int h = Math.Max(4, Math.Min(200, (int)Math.Round(req.relRect.h * m.height)));
             var bgra = Win32Native.CaptureScreenRectBgra(left, top, w, h);
             if (bgra == null) continue;
-            // Convert BGRA -> RGBA for browser similarity MAE check
             var rgba = new byte[bgra.Length];
             for (int i = 0; i < bgra.Length; i += 4)
             {
@@ -213,264 +213,342 @@ public sealed unsafe class BoletaWatcher : IDisposable
         using var unionSurface = new ReusableGdiCapture();
         using var fallbackSurface = new ReusableGdiCapture();
 
+        // Reusable RAM buffers for Zero-GDI DXGI sub-rect capture (0 per-tick allocations!)
+        byte[] dxgiUnionBuf = Array.Empty<byte>();
+        byte[] dxgiSingleBuf = Array.Empty<byte>();
+        ulong lastDxgiUnionSeq = 0;
+        int lastUnionL = int.MinValue, lastUnionT = int.MinValue, lastUnionW = 0, lastUnionH = 0;
+
         SealedTradeBundle? active = null;
         int openStreak = 0;
         int flatStreak = 0;
         int loopCount = 0;
         long hzWindowStart = sw.ElapsedMilliseconds;
         long lastIdleRdMs = 0;
-        bool activeTimerSet = false;
 
-        try
+        // Cached pill state when DXGI reports desktop pixels completely unchanged (0 GPU/CPU work!)
+        bool hasCachedPill = false;
+        int cachedBuyPx = 0, cachedRedPx = 0, cachedBrightPx = 0;
+        bool cachedWhiteOccluded = false;
+        string? cachedSide = null;
+
+        while (!_cts.Token.IsCancellationRequested)
         {
-            while (!_cts.Token.IsCancellationRequested)
+            bool enabled;
+            int idleHz, activeHz;
+            Dictionary<string, RoiRectDto> rois;
+            lock (_lock)
             {
-                bool enabled;
-                int idleHz, activeHz;
-                Dictionary<string, RoiRectDto> rois;
-                lock (_lock)
-                {
-                    enabled = _enabled;
-                    idleHz = _idleHz;
-                    activeHz = _activeHz;
-                    rois = new Dictionary<string, RoiRectDto>(_rois, StringComparer.OrdinalIgnoreCase);
-                }
+                enabled = _enabled;
+                idleHz = _idleHz;
+                activeHz = _activeHz;
+                rois = new Dictionary<string, RoiRectDto>(_rois, StringComparer.OrdinalIgnoreCase);
+            }
 
-                if (!enabled || !rois.TryGetValue("qtd", out var qtdRoi) || qtdRoi.width <= 0 || qtdRoi.height <= 0)
-                {
-                    if (activeTimerSet)
-                    {
-                        Win32Native.timeEndPeriod(ActiveTimerPeriodMs);
-                        activeTimerSet = false;
-                    }
-                    if (active != null)
-                    {
-                        CapturePostCloseResDia(active, rois, fallbackSurface);
-                        SealActiveBundle(active);
-                        active = null;
-                    }
-                    openStreak = 0;
-                    flatStreak = 0;
-                    lock (_lock)
-                    {
-                        _phase = "IDLE";
-                        _inPosition = false;
-                        _activeSide = null;
-                        _activeStartedMs = null;
-                        _actualHz = 0;
-                        _activeBundleId = null;
-                    }
-                    if (_cts.Token.WaitHandle.WaitOne(150)) break;
-                    continue;
-                }
-
-                // Only tighten OS timer to 4ms while actively inside a trade; leave Windows scheduler completely untouched when flat
-                if (active != null && !activeTimerSet)
-                {
-                    Win32Native.timeBeginPeriod(ActiveTimerPeriodMs);
-                    activeTimerSet = true;
-                }
-                else if (active == null && activeTimerSet)
-                {
-                    Win32Native.timeEndPeriod(ActiveTimerPeriodMs);
-                    activeTimerSet = false;
-                }
-
-                long tickStart = sw.ElapsedMilliseconds;
-                long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                bool includeUltimoFallback = !_rtd.IsRtdConnected;
-
-                // Determine which masks are needed on this tick
-                bool wantIdleRd = active == null && (nowMs - lastIdleRdMs >= 600) &&
-                                  rois.TryGetValue("res_dia", out var idleRdRoi) && idleRdRoi.width > 0 && idleRdRoi.height > 0;
-
-                // Single union-box BitBlt for active trade (or compact Qtd-only BitBlt when flat!)
-                bool capturedQtd = false;
-                int unionLeft = 0, unionTop = 0;
-                bool hasUnion = false;
-
+            if (!enabled || !rois.TryGetValue("qtd", out var qtdRoi) || qtdRoi.width <= 0 || qtdRoi.height <= 0)
+            {
                 if (active != null)
                 {
-                    hasUnion = TryCaptureUnion(rois, includeUltimoFallback, unionSurface, out unionLeft, out unionTop);
-                    if (hasUnion && ContainsRect(unionLeft, unionTop, unionSurface.Width, unionSurface.Height, qtdRoi))
-                    {
-                        capturedQtd = true;
-                    }
+                    CapturePostCloseResDia(active, rois, fallbackSurface, ref dxgiSingleBuf);
+                    SealActiveBundle(active);
+                    active = null;
                 }
-
-                ReusableGdiCapture qtdSurface = unionSurface;
-                int qtdRelX = qtdRoi.left - unionLeft;
-                int qtdRelY = qtdRoi.top - unionTop;
-
-                if (!capturedQtd)
+                openStreak = 0;
+                flatStreak = 0;
+                hasCachedPill = false;
+                lastDxgiUnionSeq = 0;
+                lock (_lock)
                 {
-                    if (fallbackSurface.CaptureScreenRect(qtdRoi.left, qtdRoi.top, qtdRoi.width, qtdRoi.height))
-                    {
-                        qtdSurface = fallbackSurface;
-                        qtdRelX = 0;
-                        qtdRelY = 0;
-                        capturedQtd = true;
-                    }
+                    _phase = "IDLE";
+                    _inPosition = false;
+                    _activeSide = null;
+                    _activeStartedMs = null;
+                    _actualHz = 0;
+                    _activeBundleId = null;
                 }
+                if (_cts.Token.WaitHandle.WaitOne(150)) break;
+                continue;
+            }
 
-                if (capturedQtd)
+            long tickStart = sw.ElapsedMilliseconds;
+            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            bool includeUltimoFallback = !_rtd.IsRtdConnected;
+
+            bool wantIdleRd = active == null && (nowMs - lastIdleRdMs >= 650) &&
+                              rois.TryGetValue("res_dia", out var idleRdRoi) && idleRdRoi.width > 0 && idleRdRoi.height > 0;
+
+            // Compute compact capture bounding box (Qtd only when flat; active union box while in position)
+            int boxLeft, boxTop, boxW, boxH;
+            bool isActiveUnion = false;
+            if (active != null && TryComputeUnionBounds(rois, includeUltimoFallback, out int uL, out int uT, out int uW, out int uH) &&
+                ContainsRect(uL, uT, uW, uH, qtdRoi))
+            {
+                boxLeft = uL;
+                boxTop = uT;
+                boxW = uW;
+                boxH = uH;
+                isActiveUnion = true;
+            }
+            else
+            {
+                boxLeft = qtdRoi.left;
+                boxTop = qtdRoi.top;
+                boxW = qtdRoi.width;
+                boxH = qtdRoi.height;
+            }
+
+            // Reset DXGI change-seq whenever bounding box geometry changes (e.g. idle -> in-position expansion)
+            if (boxLeft != lastUnionL || boxTop != lastUnionT || boxW != lastUnionW || boxH != lastUnionH)
+            {
+                lastDxgiUnionSeq = 0;
+                lastUnionL = boxLeft;
+                lastUnionT = boxTop;
+                lastUnionW = boxW;
+                lastUnionH = boxH;
+            }
+
+            int neededBytes = boxW * boxH * 4;
+            if (dxgiUnionBuf.Length < neededBytes)
+            {
+                dxgiUnionBuf = new byte[neededBytes];
+            }
+
+            // FAST ZERO-GDI PATH: read directly from NativeVideoEngine's shared DXGI VRAM surface (0 GetDC/BitBlt locks!)
+            bool usedZeroGdi = false;
+            bool dxgiChanged = false;
+            bool hasSurfacePixels = false;
+            bool pixelsInDxgiBuf = false;
+
+            if (_videoEngine != null &&
+                _videoEngine.TryReadBoletaBoxZeroGdi(boxLeft, boxTop, boxW, boxH, dxgiUnionBuf, ref lastDxgiUnionSeq, out dxgiChanged))
+            {
+                usedZeroGdi = true;
+                pixelsInDxgiBuf = true;
+                hasSurfacePixels = dxgiChanged || hasCachedPill;
+            }
+            else
+            {
+                // Transparent GDI fallback ONLY if DXGI is unavailable or rect sits on a secondary monitor
+                lastDxgiUnionSeq = 0;
+                if (unionSurface.CaptureScreenRect(boxLeft, boxTop, boxW, boxH))
                 {
-                    var (buyPx, redPx, brightPx, isWhiteOccluded) = AnalyzePillPixelsFromSurface(
-                        qtdSurface, qtdRelX, qtdRelY, qtdRoi.width, qtdRoi.height);
-                    string? side = DetectPillSide(buyPx, redPx, qtdRoi.width, qtdRoi.height);
+                    hasSurfacePixels = true;
+                    dxgiChanged = true;
+                }
+            }
 
-                    lock (_lock)
+            if (hasSurfacePixels)
+            {
+                int buyPx, redPx, brightPx;
+                bool isWhiteOccluded;
+                string? side;
+
+                if (usedZeroGdi && !dxgiChanged && hasCachedPill)
+                {
+                    // Desktop pixels completely unchanged -> zero pixel scan!
+                    buyPx = cachedBuyPx;
+                    redPx = cachedRedPx;
+                    brightPx = cachedBrightPx;
+                    isWhiteOccluded = cachedWhiteOccluded;
+                    side = cachedSide;
+                }
+                else
+                {
+                    int qtdRelX = qtdRoi.left - boxLeft;
+                    int qtdRelY = qtdRoi.top - boxTop;
+                    if (pixelsInDxgiBuf)
                     {
-                        _lastBuyPx = buyPx;
-                        _lastRedPx = redPx;
-                        _lastBrightPx = brightPx;
-                        _boletaBackend = "dxgi_crop";
-                        _lastError = isWhiteOccluded ? "Boleta temporariamente coberta" : null;
-                    }
-
-                    if (active == null)
-                    {
-                        // Sample Res. do Dia at ~1.6 Hz while flat so every new trade gets clean rdBefore baselines
-                        if (!isWhiteOccluded && side == null && wantIdleRd &&
-                            rois.TryGetValue("res_dia", out var rdRoi) && rdRoi.width > 0 && rdRoi.height > 0)
+                        fixed (byte* p = dxgiUnionBuf)
                         {
-                            lastIdleRdMs = nowMs;
-                            if (fallbackSurface.CaptureScreenRect(rdRoi.left, rdRoi.top, rdRoi.width, rdRoi.height))
-                            {
-                                ulong rdHash = fallbackSurface.HashSubRectFnv1a(0, 0, rdRoi.width, rdRoi.height);
-                                byte[]? rdBgra = fallbackSurface.CopySubRectBgra(0, 0, rdRoi.width, rdRoi.height);
-                                if (rdBgra != null)
-                                {
-                                    var rdFrame = new CapturedMaskFrame
-                                    {
-                                        TsMs = nowMs,
-                                        Hash64 = rdHash,
-                                        Hash = rdHash.ToString("x16"),
-                                        Width = rdRoi.width,
-                                        Height = rdRoi.height,
-                                        Bgra = rdBgra,
-                                    };
-                                    lock (_lock)
-                                    {
-                                        _idleRdRing.Add(rdFrame);
-                                        if (_idleRdRing.Count > 5) _idleRdRing.RemoveRange(0, _idleRdRing.Count - 5);
-                                    }
-                                }
-                            }
-                        }
-
-                        if (side != null && !isWhiteOccluded)
-                        {
-                            openStreak++;
-                            if (openStreak >= 2)
-                            {
-                                int id = Interlocked.Increment(ref _nextBundleId);
-                                var entrySnap = _rtd.BeginTradeTickCollection();
-                                active = new SealedTradeBundle
-                                {
-                                    BundleId = id,
-                                    Side = side,
-                                    StartedMs = nowMs,
-                                    RtdEntrySnapshot = entrySnap,
-                                };
-                                lock (_lock)
-                                {
-                                    foreach (var f in _idleRdRing) active.RdBefore.Add(f);
-                                }
-
-                                // Capture initial union of all active masks immediately on entry!
-                                bool entryUnion = TryCaptureUnion(rois, includeUltimoFallback, unionSurface, out int eLeft, out int eTop);
-                                CaptureAllActiveMasks(active, rois, nowMs, unionSurface, entryUnion, eLeft, eTop, fallbackSurface, includeUltimoFallback);
-
-                                openStreak = 0;
-                                flatStreak = 0;
-                                lock (_lock)
-                                {
-                                    _inPosition = true;
-                                    _activeSide = side;
-                                    _activeStartedMs = nowMs;
-                                    _phase = "IN_POSITION";
-                                    _activeBundleId = id;
-                                }
-                            }
-                        }
-                        else
-                        {
-                            openStreak = 0;
+                            (buyPx, redPx, brightPx, isWhiteOccluded) = AnalyzePillPixelsPtr(
+                                p, boxW, boxH, qtdRelX, qtdRelY, qtdRoi.width, qtdRoi.height);
                         }
                     }
                     else
                     {
-                        // CRITICAL: While in position, hash EVERY active mask in-place from the single union BitBlt
-                        // and copy BGRA ONLY when its own FNV-1a hash changed (captures every MEP/MEN/partial tick!).
-                        if (!isWhiteOccluded)
-                        {
-                            CaptureAllActiveMasks(active, rois, nowMs, unionSurface, hasUnion, unionLeft, unionTop, fallbackSurface, includeUltimoFallback);
-                        }
+                        (buyPx, redPx, brightPx, isWhiteOccluded) = AnalyzePillPixelsPtr(
+                            (byte*)unionSurface.BitsPtr, unionSurface.Width, unionSurface.Height,
+                            qtdRelX, qtdRelY, qtdRoi.width, qtdRoi.height);
+                    }
+                    side = DetectPillSide(buyPx, redPx, qtdRoi.width, qtdRoi.height);
 
-                        if (side == null && !isWhiteOccluded)
+                    cachedBuyPx = buyPx;
+                    cachedRedPx = redPx;
+                    cachedBrightPx = brightPx;
+                    cachedWhiteOccluded = isWhiteOccluded;
+                    cachedSide = side;
+                    hasCachedPill = true;
+                }
+
+                lock (_lock)
+                {
+                    _lastBuyPx = buyPx;
+                    _lastRedPx = redPx;
+                    _lastBrightPx = brightPx;
+                    _boletaBackend = usedZeroGdi ? "dxgi_zero_gdi" : "gdi_fallback";
+                    _lastError = isWhiteOccluded ? "Boleta temporariamente coberta" : null;
+                }
+
+                if (active == null)
+                {
+                    // Sample Res. do Dia at ~1.5 Hz while flat using Zero-GDI DXGI first so every trade has clean rdBefore
+                    if (!isWhiteOccluded && side == null && wantIdleRd &&
+                        rois.TryGetValue("res_dia", out var rdRoi) && rdRoi.width > 0 && rdRoi.height > 0)
+                    {
+                        lastIdleRdMs = nowMs;
+                        var rdFrame = CaptureSingleMaskZeroGdiOrFallback(rdRoi, nowMs, ref dxgiSingleBuf, fallbackSurface);
+                        if (rdFrame != null)
                         {
-                            flatStreak++;
-                            if (flatStreak >= 3)
+                            lock (_lock)
                             {
-                                CapturePostCloseResDia(active, rois, fallbackSurface);
-                                SealActiveBundle(active);
-                                long closedAt = active.ClosedMs;
-                                active = null;
-                                flatStreak = 0;
-                                lock (_lock)
+                                _idleRdRing.Add(rdFrame);
+                                if (_idleRdRing.Count > 5) _idleRdRing.RemoveRange(0, _idleRdRing.Count - 5);
+                            }
+                        }
+                    }
+
+                    if (side != null && !isWhiteOccluded)
+                    {
+                        openStreak++;
+                        if (openStreak >= 2)
+                        {
+                            int id = Interlocked.Increment(ref _nextBundleId);
+                            var entrySnap = _rtd.BeginTradeTickCollection();
+                            active = new SealedTradeBundle
+                            {
+                                BundleId = id,
+                                Side = side,
+                                StartedMs = nowMs,
+                                RtdEntrySnapshot = entrySnap,
+                            };
+                            lock (_lock)
+                            {
+                                foreach (var f in _idleRdRing) active.RdBefore.Add(f);
+                            }
+
+                            // Immediately capture initial union of all active masks on entry via Zero-GDI DXGI!
+                            if (TryComputeUnionBounds(rois, includeUltimoFallback, out int eL, out int eT, out int eW, out int eH))
+                            {
+                                int eBytes = eW * eH * 4;
+                                if (dxgiUnionBuf.Length < eBytes) dxgiUnionBuf = new byte[eBytes];
+                                ulong entrySeq = 0;
+                                bool entryZeroGdi = _videoEngine != null &&
+                                    _videoEngine.TryReadBoletaBoxZeroGdi(eL, eT, eW, eH, dxgiUnionBuf, ref entrySeq, out _);
+                                if (entryZeroGdi)
                                 {
-                                    _inPosition = false;
-                                    _activeSide = null;
-                                    _activeStartedMs = null;
-                                    _lastClosedMs = closedAt;
-                                    _phase = "IDLE";
-                                    _activeBundleId = null;
+                                    fixed (byte* ep = dxgiUnionBuf)
+                                    {
+                                        CaptureAllActiveMasksPtr(active, rois, nowMs, ep, eL, eT, eW, eH, ref dxgiSingleBuf, fallbackSurface, includeUltimoFallback);
+                                    }
+                                    lastUnionL = eL;
+                                    lastUnionT = eT;
+                                    lastUnionW = eW;
+                                    lastUnionH = eH;
+                                    lastDxgiUnionSeq = entrySeq;
+                                }
+                                else if (unionSurface.CaptureScreenRect(eL, eT, eW, eH))
+                                {
+                                    CaptureAllActiveMasksPtr(active, rois, nowMs, (byte*)unionSurface.BitsPtr, eL, eT, eW, eH, ref dxgiSingleBuf, fallbackSurface, includeUltimoFallback);
                                 }
                             }
+
+                            openStreak = 0;
+                            flatStreak = 0;
+                            lock (_lock)
+                            {
+                                _inPosition = true;
+                                _activeSide = side;
+                                _activeStartedMs = nowMs;
+                                _phase = "IN_POSITION";
+                                _activeBundleId = id;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        openStreak = 0;
+                    }
+                }
+                else
+                {
+                    // While in position, hash EVERY active mask in-place from the shared DXGI buffer
+                    // ONLY when pixels actually changed (0 CPU work on static ticks, captures every MEP/MEN/partial tick!)
+                    if (!isWhiteOccluded && dxgiChanged)
+                    {
+                        if (isActiveUnion && pixelsInDxgiBuf)
+                        {
+                            fixed (byte* p = dxgiUnionBuf)
+                            {
+                                CaptureAllActiveMasksPtr(active, rois, nowMs, p, boxLeft, boxTop, boxW, boxH, ref dxgiSingleBuf, fallbackSurface, includeUltimoFallback);
+                            }
+                        }
+                        else if (isActiveUnion && !pixelsInDxgiBuf)
+                        {
+                            CaptureAllActiveMasksPtr(active, rois, nowMs, (byte*)unionSurface.BitsPtr, boxLeft, boxTop, unionSurface.Width, unionSurface.Height, ref dxgiSingleBuf, fallbackSurface, includeUltimoFallback);
                         }
                         else
                         {
-                            flatStreak = 0;
+                            CaptureAllActiveMasksPtr(active, rois, nowMs, null, 0, 0, 0, 0, ref dxgiSingleBuf, fallbackSurface, includeUltimoFallback);
                         }
                     }
-                }
 
-                loopCount++;
-                long elapsedHzWin = sw.ElapsedMilliseconds - hzWindowStart;
-                if (elapsedHzWin >= 1000)
-                {
-                    double hz = loopCount * 1000.0 / Math.Max(1, elapsedHzWin);
-                    lock (_lock) _actualHz = hz;
-                    loopCount = 0;
-                    hzWindowStart = sw.ElapsedMilliseconds;
+                    if (side == null && !isWhiteOccluded)
+                    {
+                        flatStreak++;
+                        if (flatStreak >= 3)
+                        {
+                            CapturePostCloseResDia(active, rois, fallbackSurface, ref dxgiSingleBuf);
+                            SealActiveBundle(active);
+                            long closedAt = active.ClosedMs;
+                            active = null;
+                            flatStreak = 0;
+                            lastDxgiUnionSeq = 0;
+                            lock (_lock)
+                            {
+                                _inPosition = false;
+                                _activeSide = null;
+                                _activeStartedMs = null;
+                                _lastClosedMs = closedAt;
+                                _phase = "IDLE";
+                                _activeBundleId = null;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        flatStreak = 0;
+                    }
                 }
-
-                int targetHz = active != null ? activeHz : idleHz;
-                int targetMs = Math.Max(22, 1000 / Math.Max(10, targetHz));
-                int spent = (int)(sw.ElapsedMilliseconds - tickStart);
-                int waitMs = Math.Max(4, targetMs - spent);
-                if (_cts.Token.WaitHandle.WaitOne(waitMs)) break;
             }
-        }
-        finally
-        {
-            if (activeTimerSet)
+
+            loopCount++;
+            long elapsedHzWin = sw.ElapsedMilliseconds - hzWindowStart;
+            if (elapsedHzWin >= 1000)
             {
-                Win32Native.timeEndPeriod(ActiveTimerPeriodMs);
+                double hz = loopCount * 1000.0 / Math.Max(1, elapsedHzWin);
+                lock (_lock) _actualHz = hz;
+                loopCount = 0;
+                hzWindowStart = sw.ElapsedMilliseconds;
             }
+
+            int targetHz = active != null ? activeHz : idleHz;
+            int targetMs = Math.Max(28, 1000 / Math.Max(10, targetHz));
+            int spent = (int)(sw.ElapsedMilliseconds - tickStart);
+            int waitMs = Math.Max(6, targetMs - spent);
+            if (_cts.Token.WaitHandle.WaitOne(waitMs)) break;
         }
     }
 
     private static readonly string[] ActiveKindsWithUltimo = { "qtd", "medio", "res_aberto", "ultimo" };
     private static readonly string[] ActiveKindsNoUltimo = { "qtd", "medio", "res_aberto" };
 
-    private static bool TryCaptureUnion(
+    private static bool TryComputeUnionBounds(
         Dictionary<string, RoiRectDto> rois,
         bool includeUltimoFallback,
-        ReusableGdiCapture unionSurface,
         out int unionLeft,
-        out int unionTop)
+        out int unionTop,
+        out int unionW,
+        out int unionH)
     {
         unionLeft = int.MaxValue;
         unionTop = int.MaxValue;
@@ -479,7 +557,6 @@ public sealed unsafe class BoletaWatcher : IDisposable
         int validCount = 0;
 
         string[] kinds = includeUltimoFallback ? ActiveKindsWithUltimo : ActiveKindsNoUltimo;
-
         for (int i = 0; i < kinds.Length; i++)
         {
             if (!rois.TryGetValue(kinds[i], out var r) || r.width <= 0 || r.height <= 0) continue;
@@ -492,21 +569,18 @@ public sealed unsafe class BoletaWatcher : IDisposable
 
         if (validCount == 0)
         {
-            unionLeft = 0;
-            unionTop = 0;
+            unionLeft = unionTop = unionW = unionH = 0;
             return false;
         }
 
-        int unionW = maxRight - unionLeft;
-        int unionH = maxBottom - unionTop;
+        unionW = maxRight - unionLeft;
+        unionH = maxBottom - unionTop;
         if (unionW <= 0 || unionH <= 0 || unionW > MaxUnionWidth || unionH > MaxUnionHeight)
         {
-            unionLeft = 0;
-            unionTop = 0;
+            unionLeft = unionTop = unionW = unionH = 0;
             return false;
         }
-
-        return unionSurface.CaptureScreenRect(unionLeft, unionTop, unionW, unionH);
+        return true;
     }
 
     private static bool ContainsRect(int uLeft, int uTop, int uW, int uH, RoiRectDto r)
@@ -517,14 +591,62 @@ public sealed unsafe class BoletaWatcher : IDisposable
                r.top + r.height <= uTop + uH;
     }
 
-    private static void CaptureAllActiveMasks(
+    private CapturedMaskFrame? CaptureSingleMaskZeroGdiOrFallback(
+        RoiRectDto r,
+        long tsMs,
+        ref byte[] singleBuf,
+        ReusableGdiCapture fallbackSurface)
+    {
+        int bytes = r.width * r.height * 4;
+        if (bytes <= 0) return null;
+        if (singleBuf.Length < bytes) singleBuf = new byte[bytes];
+
+        ulong seq = 0;
+        if (_videoEngine != null &&
+            _videoEngine.TryReadBoletaBoxZeroGdi(r.left, r.top, r.width, r.height, singleBuf, ref seq, out _))
+        {
+            fixed (byte* p = singleBuf)
+            {
+                ulong hash64 = HashSubRectFnv1aPtr(p, r.width, r.height, 0, 0, r.width, r.height);
+                byte[] copy = new byte[bytes];
+                Buffer.BlockCopy(singleBuf, 0, copy, 0, bytes);
+                return new CapturedMaskFrame
+                {
+                    TsMs = tsMs,
+                    Hash64 = hash64,
+                    Hash = hash64.ToString("x16"),
+                    Width = r.width,
+                    Height = r.height,
+                    Bgra = copy,
+                };
+            }
+        }
+
+        if (!fallbackSurface.CaptureScreenRect(r.left, r.top, r.width, r.height)) return null;
+        ulong gdiHash = fallbackSurface.HashSubRectFnv1a(0, 0, r.width, r.height);
+        byte[]? gdiBgra = fallbackSurface.CopySubRectBgra(0, 0, r.width, r.height);
+        if (gdiBgra == null) return null;
+        return new CapturedMaskFrame
+        {
+            TsMs = tsMs,
+            Hash64 = gdiHash,
+            Hash = gdiHash.ToString("x16"),
+            Width = r.width,
+            Height = r.height,
+            Bgra = gdiBgra,
+        };
+    }
+
+    private void CaptureAllActiveMasksPtr(
         SealedTradeBundle bundle,
         Dictionary<string, RoiRectDto> rois,
         long nowMs,
-        ReusableGdiCapture unionSurface,
-        bool hasUnion,
+        byte* unionPtr,
         int unionLeft,
         int unionTop,
+        int unionW,
+        int unionH,
+        ref byte[] singleBuf,
         ReusableGdiCapture fallbackSurface,
         bool includeUltimoFallback)
     {
@@ -538,64 +660,54 @@ public sealed unsafe class BoletaWatcher : IDisposable
             int cap = kind == "res_aberto" || kind == "ultimo" ? 420 : 180;
             if (list.Count >= cap) continue;
 
-            ReusableGdiCapture src;
-            int relX, relY;
-            if (hasUnion && ContainsRect(unionLeft, unionTop, unionSurface.Width, unionSurface.Height, r))
+            if (unionPtr != null && ContainsRect(unionLeft, unionTop, unionW, unionH, r))
             {
-                src = unionSurface;
-                relX = r.left - unionLeft;
-                relY = r.top - unionTop;
+                int relX = r.left - unionLeft;
+                int relY = r.top - unionTop;
+                ulong hash64 = HashSubRectFnv1aPtr(unionPtr, unionW, unionH, relX, relY, r.width, r.height);
+                if (list.Count > 0 && list[^1].Hash64 == hash64) continue;
+
+                byte[]? bgra = CopySubRectBgraPtr(unionPtr, unionW, unionH, relX, relY, r.width, r.height);
+                if (bgra == null) continue;
+
+                list.Add(new CapturedMaskFrame
+                {
+                    TsMs = nowMs,
+                    Hash64 = hash64,
+                    Hash = hash64.ToString("x16"),
+                    Width = r.width,
+                    Height = r.height,
+                    Bgra = bgra,
+                });
             }
             else
             {
-                if (!fallbackSurface.CaptureScreenRect(r.left, r.top, r.width, r.height)) continue;
-                src = fallbackSurface;
-                relX = 0;
-                relY = 0;
+                var frame = CaptureSingleMaskZeroGdiOrFallback(r, nowMs, ref singleBuf, fallbackSurface);
+                if (frame == null) continue;
+                if (list.Count > 0 && list[^1].Hash64 == frame.Hash64) continue;
+                list.Add(frame);
             }
-
-            ulong hash64 = src.HashSubRectFnv1a(relX, relY, r.width, r.height);
-            if (list.Count > 0 && list[^1].Hash64 == hash64) continue;
-
-            byte[]? bgra = src.CopySubRectBgra(relX, relY, r.width, r.height);
-            if (bgra == null) continue;
-
-            list.Add(new CapturedMaskFrame
-            {
-                TsMs = nowMs,
-                Hash64 = hash64,
-                Hash = hash64.ToString("x16"),
-                Width = r.width,
-                Height = r.height,
-                Bgra = bgra,
-            });
         }
     }
 
     private void CapturePostCloseResDia(
         SealedTradeBundle bundle,
         Dictionary<string, RoiRectDto> rois,
-        ReusableGdiCapture surface)
+        ReusableGdiCapture surface,
+        ref byte[] singleBuf)
     {
         if (!rois.TryGetValue("res_dia", out var rdRoi) || rdRoi.width <= 0 || rdRoi.height <= 0) return;
-        // Take 3 post-close settling samples (~120ms apart) so Profit Pro finishes updating Res. do Dia
+        // Take 3 brisk post-close settling samples (~105ms apart, ~210ms total) so Profit Pro updates Res. do Dia
+        // while keeping turnaround ultra-fast for consecutive scalps 1-3s apart!
         for (int i = 0; i < 3; i++)
         {
-            if (i > 0 && _cts.Token.WaitHandle.WaitOne(120)) break;
+            if (i > 0 && _cts.Token.WaitHandle.WaitOne(105)) break;
             long ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            if (!surface.CaptureScreenRect(rdRoi.left, rdRoi.top, rdRoi.width, rdRoi.height)) continue;
-            ulong hash64 = surface.HashSubRectFnv1a(0, 0, rdRoi.width, rdRoi.height);
-            byte[]? bgra = surface.CopySubRectBgra(0, 0, rdRoi.width, rdRoi.height);
-            if (bgra == null) continue;
-            bundle.RdAfter.Add(new CapturedMaskFrame
+            var frame = CaptureSingleMaskZeroGdiOrFallback(rdRoi, ts, ref singleBuf, surface);
+            if (frame != null)
             {
-                TsMs = ts,
-                Hash64 = hash64,
-                Hash = hash64.ToString("x16"),
-                Width = rdRoi.width,
-                Height = rdRoi.height,
-                Bgra = bgra,
-            });
+                bundle.RdAfter.Add(frame);
+            }
         }
     }
 
@@ -610,23 +722,24 @@ public sealed unsafe class BoletaWatcher : IDisposable
         }
     }
 
-    private static (int buyPx, int redPx, int brightPx, bool isWhiteOccluded) AnalyzePillPixelsFromSurface(
-        ReusableGdiCapture surface,
+    private static (int buyPx, int redPx, int brightPx, bool isWhiteOccluded) AnalyzePillPixelsPtr(
+        byte* basePtr,
+        int surfW,
+        int surfH,
         int relX,
         int relY,
         int w,
         int h)
     {
-        if (surface.BitsPtr == nint.Zero || relX < 0 || relY < 0 || w <= 0 || h <= 0 ||
-            relX + w > surface.Width || relY + h > surface.Height)
+        if (basePtr == null || relX < 0 || relY < 0 || w <= 0 || h <= 0 ||
+            relX + w > surfW || relY + h > surfH)
         {
             return (0, 0, 0, false);
         }
 
         int buyPx = 0, redPx = 0, brightPx = 0;
         int total = Math.Max(1, w * h);
-        byte* basePtr = (byte*)surface.BitsPtr;
-        int stride = surface.Width * 4;
+        int stride = surfW * 4;
 
         for (int y = 0; y < h; y++)
         {
@@ -644,6 +757,63 @@ public sealed unsafe class BoletaWatcher : IDisposable
 
         bool whiteOccluded = (brightPx / (double)total) > 0.62 && buyPx < 10 && redPx < 10;
         return (buyPx, redPx, brightPx, whiteOccluded);
+    }
+
+    private static ulong HashSubRectFnv1aPtr(byte* basePtr, int surfW, int surfH, int relX, int relY, int w, int h)
+    {
+        if (basePtr == null || relX < 0 || relY < 0 || w <= 0 || h <= 0 ||
+            relX + w > surfW || relY + h > surfH)
+        {
+            return 0;
+        }
+
+        const ulong offsetBasis = 14695981039346656037UL;
+        const ulong prime = 1099511628211UL;
+        ulong hash = offsetBasis;
+        int stride = surfW * 4;
+        int rowBytes = w * 4;
+
+        for (int y = 0; y < h; y++)
+        {
+            byte* row = basePtr + (relY + y) * stride + relX * 4;
+            int x = 0;
+            for (; x + 8 <= rowBytes; x += 8)
+            {
+                hash ^= *(ulong*)(row + x);
+                hash *= prime;
+            }
+            for (; x < rowBytes; x++)
+            {
+                hash ^= row[x];
+                hash *= prime;
+            }
+        }
+        return hash;
+    }
+
+    private static byte[]? CopySubRectBgraPtr(byte* basePtr, int surfW, int surfH, int relX, int relY, int w, int h)
+    {
+        if (basePtr == null || relX < 0 || relY < 0 || w <= 0 || h <= 0 ||
+            relX + w > surfW || relY + h > surfH)
+        {
+            return null;
+        }
+
+        int rowBytes = w * 4;
+        var dst = new byte[rowBytes * h];
+        int stride = surfW * 4;
+        fixed (byte* dstPtr = dst)
+        {
+            for (int y = 0; y < h; y++)
+            {
+                Buffer.MemoryCopy(
+                    basePtr + (relY + y) * stride + relX * 4,
+                    dstPtr + y * rowBytes,
+                    rowBytes,
+                    rowBytes);
+            }
+        }
+        return dst;
     }
 
     private static string? DetectPillSide(int buyPx, int redPx, int w, int h)

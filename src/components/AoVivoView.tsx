@@ -3558,6 +3558,8 @@ export function AoVivoView({
       }
 
       const isOpenQtd = qtdRes.state === 'COMPRA' || qtdRes.state === 'VENDA';
+      const hasExplicitQtdSide =
+        isOpenQtd && Boolean(qtdRes.raw) && !qtdRes.raw.endsWith('*');
       let emPosicao = isOpenQtd;
       let closeDebounceNeeded = 2;
       let raRes: { value: number | null; raw: string } = { value: null, raw: '' };
@@ -3628,10 +3630,6 @@ export function AoVivoView({
 
         // Cross-ROI guard: when flat, reject phantom Qtd reads (e.g. browser window grazing Qtd)
         // unless sibling boleta ROIs corroborate a real open position (valid Médio, non-zero RA, or explicit pill + readable RA).
-        const hasExplicitQtdSide =
-          (qtdRes.state === 'COMPRA' || qtdRes.state === 'VENDA') &&
-          Boolean(qtdRes.raw) &&
-          !qtdRes.raw.endsWith('*');
         if (
           !cur.inPosition &&
           shouldRejectUnconfirmedOcrOpen({
@@ -3653,7 +3651,7 @@ export function AoVivoView({
 
         // Cross-ROI flat override while already in position:
         // If the colored position pill is GONE AND both Médio and Res. Aberto are empty/zero,
-        // the boleta is actually ZERADO (OCR misread the '-' dash as a digit) — close cleanly instead of sticking open!
+        // the boleta is actually ZERADO (OCR misread the '-' dash as a digit) — close immediately so rapid scalps never merge!
         const allOpenSignalsGone =
           cur.inPosition &&
           qtdRes.pillSide === null &&
@@ -3664,7 +3662,7 @@ export function AoVivoView({
 
         if (allOpenSignalsGone) {
           emPosicao = false;
-          closeDebounceNeeded = 2;
+          closeDebounceNeeded = 1;
           const rdClose =
             rdTarget && rdSource
               ? await worker.readMoney(rdSource, rdTarget.roi)
@@ -3675,6 +3673,25 @@ export function AoVivoView({
             flatRdHistRef.current = [...flatRdHistRef.current.slice(-29), { ms: nowMs, value: rdClose.value }];
           }
         } else {
+          // Explicit direction flip (VENDA <-> COMPRA): snapshot Res. do Dia so Trade #1 closes with exact realized Δ Res.Dia
+          if (
+            cur.inPosition &&
+            cur.lado &&
+            hasExplicitQtdSide &&
+            qtdRes.state !== cur.lado &&
+            rdTarget &&
+            rdSource
+          ) {
+            const rdFlip = await worker.readMoney(rdSource, rdTarget.roi);
+            if (rdFlip.value != null) {
+              const realizedRd =
+                raOut.value != null && Number.isFinite(raOut.value)
+                  ? roundHalfUp(rdFlip.value - raOut.value, 2)
+                  : rdFlip.value;
+              resDiaDepois = realizedRd;
+              setLiveResDia(realizedRd);
+            }
+          }
           const sideForCalc = qtdRes.state === 'COMPRA' || qtdRes.state === 'VENDA' ? qtdRes.state : cur.lado;
           const medioForCalc = precoMedio ?? cur.precoEntrada;
           const rtdDirectLast =
@@ -3850,11 +3867,11 @@ export function AoVivoView({
             rdTarget && rdSource
               ? await worker.readMoney(rdSource, rdTarget.roi)
               : { value: null, raw: '' };
-          if (qtdRes.state === 'ZERADO' && raFlat && medBlank) {
-            // Triple confirmation (Qtd ZERADO + Res. Aberto blank/zero + Médio blank): instant 1-read close for fast scalps/replays!
+          if (qtdRes.state === 'ZERADO' && (raFlat || medBlank || qtdRes.pillSide === null)) {
+            // Instant 1-read close whenever Qtd is explicitly ZERADO with flat confirmation so 3-4s rapid scalps NEVER merge!
             closeDebounceNeeded = 1;
           } else if (raRes.value != null) {
-            closeDebounceNeeded = Math.abs(raRes.value) < 0.05 ? 2 : 3;
+            closeDebounceNeeded = Math.abs(raRes.value) < 0.05 ? 1 : 2;
           } else {
             closeDebounceNeeded = 2;
           }
@@ -3972,6 +3989,7 @@ export function AoVivoView({
             : emPosicao
               ? cur.lado
               : null,
+        lado_explicito: isOpenQtd ? hasExplicitQtdSide : undefined,
         contratos: qtdRes.qty && qtdRes.qty > 0 ? qtdRes.qty : emPosicao ? cur.currentContratos : 0,
         preco_medio: precoMedio,
         preco_atual: precoAtual,
@@ -4092,32 +4110,18 @@ export function AoVivoView({
         }
       }
 
-      if (step.opened) {
-        // Clear any stale high-frequency samples from before this trade opened
-        hfSamplesRef.current = { ultimo: [], res_aberto: [] };
-        // Snapshot Profit Pro RTD market context right at entry for zero-token Ficha Técnica auto-fill
-        tradeEntryRtdPayloadRef.current =
-          rtdEnabledRef.current && nowMs - rtdLastOkMsRef.current < 2500
-            ? rtdLatestPayloadRef.current
-            : null;
-        // Camada 2: Capture [ANTES] snapshot of Relatório de Performance -> Operações table right at trade open
-        const relTargetOpen = findBoletaRoi(sensorSlotsRef.current, 'relatorio_ops');
-        const relVideoOpen = relTargetOpen ? getVideoForBoletaSlot(relTargetOpen.slot.slot) : null;
-        reportBeforeCropRef.current =
-          relTargetOpen && relVideoOpen
-            ? cropRoiFromVideo(relVideoOpen, relTargetOpen.roi, relTargetOpen.slot.rois, 1500, 0.9)
-            : null;
-        // If a previous trade was still in its 10s post-answer recording tail, flush & save it cleanly first!
-        if (pendingPostTradeRef.current) {
-          await finalizePendingPostTrade();
-        }
-        const { started, preRollSec } = startAutoRecorder();
-        if (started) {
-          const preTag = preRollSec > 0 ? ` · pré-roll ${preRollSec}s` : '';
-          pushFeed(
-            'sistema',
-            `Gravando operação (${describeMultiScreenLayout(screensRef.current.length)}${preTag}).`
-          );
+      // When a direction flip closes Trade #1 AND opens Trade #2 on the exact same tick,
+      // detach Trade #1's active recording FIRST before step.opened starts Trade #2's fresh recorder!
+      const isFlipReentry = Boolean(step.closedDraft && step.opened);
+      let flipClosedNativePin: string | null = null;
+      let flipClosedBrowserRec: Awaited<ReturnType<typeof stopAutoRecorderAndGetBlobs>> | null = null;
+      if (isFlipReentry) {
+        if (nativeVideoPinKeyRef.current) {
+          flipClosedNativePin = nativeVideoPinKeyRef.current;
+          nativeVideoPinKeyRef.current = null;
+          setRecordingNow(false);
+        } else if (hasActiveRecorder()) {
+          flipClosedBrowserRec = await stopAutoRecorderAndGetBlobs();
         }
       }
 
@@ -4188,11 +4192,14 @@ export function AoVivoView({
         savedMepPtsRef.current = null;
         savedMenPtsRef.current = null;
         setLiveKeyframeCount(0);
-        setOpenTrade(null);
+        if (!isFlipReentry) setOpenTrade(null);
 
         const beforeReportCrop = reportBeforeCropRef.current;
         reportBeforeCropRef.current = null;
         hfSamplesRef.current = { ultimo: [], res_aberto: [] };
+
+        const detachedNativePin = flipClosedNativePin;
+        const detachedBrowserRec = flipClosedBrowserRec;
 
         // Persist closed trade asynchronously so Firestore network RTT (300-1200ms) NEVER blocks
         // the live OCR sensor from catching a back-to-back trade opening 1-2s later!
@@ -4207,18 +4214,72 @@ export function AoVivoView({
               void saveTradeKeyframes(created.id, framesToSave);
             }
             if (created) {
-              // Keep recording + listening until 10s AFTER the trader answers the post-trade question!
-              beginPostTradeWindow(created);
-              pushFeed('sistema', 'Aguardando resposta pós-trade (gravação encerra 10s após sua resposta).');
+              if (isFlipReentry) {
+                if (detachedNativePin) {
+                  const baseFileName = buildReplayFileName(created).replace(/\.webm$/i, '_MOSAIC.mp4');
+                  void fetch(DEFAULT_NATIVE_VIDEO_FLUSH_URL, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      tradeKey: detachedNativePin,
+                      workspaceId: workspaceRef.current.id,
+                      opId: created.id,
+                      fileName: baseFileName,
+                      flushMs: Date.now(),
+                    }),
+                  }).catch(() => {});
+                } else if (detachedBrowserRec && detachedBrowserRec.tracks.length > 0) {
+                  queueReplayUpload(created, detachedBrowserRec.tracks, detachedBrowserRec.screenCount);
+                }
+                enqueueBackgroundAiFicha(created);
+              } else {
+                // Keep recording + listening until 10s AFTER the trader answers the post-trade question!
+                beginPostTradeWindow(created);
+                pushFeed('sistema', 'Aguardando resposta pós-trade (gravação encerra 10s após sua resposta).');
+              }
               // Fire 3-Layer Official Profit MEP/MEN Audit asynchronously (Camada 1 UIA -> Camada 2 Visual Report Crop)
               void runPostTradeOfficialAudit(created, beforeReportCrop);
             }
-            notify('Trade encerrado! Responda em voz alta — gravação encerra 10s após a resposta.', 'ok');
+            notify(
+              isFlipReentry
+                ? 'Operação encerrada na virada de mão e nova operação iniciada!'
+                : 'Trade encerrado! Responda em voz alta — gravação encerra 10s após a resposta.',
+              'ok'
+            );
           } catch (saveErr) {
             console.error('Erro ao salvar operação encerrada:', saveErr);
             notify('Erro ao salvar operação no diário. Verifique sua conexão.', 'err');
           }
         })();
+      }
+
+      if (step.opened) {
+        // Clear any stale high-frequency samples from before this trade opened
+        hfSamplesRef.current = { ultimo: [], res_aberto: [] };
+        // Snapshot Profit Pro RTD market context right at entry for zero-token Ficha Técnica auto-fill
+        tradeEntryRtdPayloadRef.current =
+          rtdEnabledRef.current && nowMs - rtdLastOkMsRef.current < 2500
+            ? rtdLatestPayloadRef.current
+            : null;
+        // Camada 2: Capture [ANTES] snapshot of Relatório de Performance -> Operações table right at trade open
+        const relTargetOpen = findBoletaRoi(sensorSlotsRef.current, 'relatorio_ops');
+        const relVideoOpen = relTargetOpen ? getVideoForBoletaSlot(relTargetOpen.slot.slot) : null;
+        reportBeforeCropRef.current =
+          relTargetOpen && relVideoOpen
+            ? cropRoiFromVideo(relVideoOpen, relTargetOpen.roi, relTargetOpen.slot.rois, 1500, 0.9)
+            : null;
+        // If a previous trade was still in its 10s post-answer recording tail, flush & save it cleanly first!
+        if (pendingPostTradeRef.current) {
+          await finalizePendingPostTrade();
+        }
+        const { started, preRollSec } = startAutoRecorder();
+        if (started) {
+          const preTag = preRollSec > 0 ? ` · pré-roll ${preRollSec}s` : '';
+          pushFeed(
+            'sistema',
+            `Gravando operação (${describeMultiScreenLayout(screensRef.current.length)}${preTag}).`
+          );
+        }
       }
     } catch (err) {
       setAiError(err instanceof Error ? err.message : 'Erro no OCR Local.');
@@ -4229,15 +4290,19 @@ export function AoVivoView({
   }, [
     beginPostTradeWindow,
     captureLiveKeyframesForStep,
+    enqueueBackgroundAiFicha,
     finalizePendingPostTrade,
     getOrCreateOcrWorker,
     getVideoForBoletaSlot,
+    hasActiveRecorder,
     notify,
     onCreateOperation,
     onUpdateOperation,
     pushFeed,
+    queueReplayUpload,
     runPostTradeOfficialAudit,
     startAutoRecorder,
+    stopAutoRecorderAndGetBlobs,
   ]);
 
   const triggerSingleRead = useCallback(() => {
@@ -5251,11 +5316,32 @@ export function AoVivoView({
                 const curOpKey = activeOpKeyRef.current || null;
                 const curOpObj = curOpKey ? workspaceRef.current.operacionais?.[curOpKey] ?? null : null;
 
-                if (!wasInPos && nowInPos) {
-                  // ENTRY detected instantaneously via lossless RGB pill detector (0% OCR!)
-                  if (pendingBundlePostTradeRef.current) {
+                const switchedBundleMidPoll =
+                  wasInPos &&
+                  nowInPos &&
+                  st.activeBundleId != null &&
+                  bundleActiveIdRef.current != null &&
+                  st.activeBundleId !== bundleActiveIdRef.current;
+
+                if ((!wasInPos && nowInPos) || switchedBundleMidPoll) {
+                  // If a back-to-back scalp closed and reopened between two 250ms polls,
+                  // detach & finalize the previous bundle's recording before starting the new one!
+                  if (switchedBundleMidPoll && bundleActiveIdRef.current != null) {
+                    const prevClosedId = bundleActiveIdRef.current;
+                    const closedAt = st.lastClosedMs || Date.now();
+                    bundleLastClosedMsRef.current = closedAt;
+                    lastClosedTradeMsRef.current = closedAt;
+                    if (!pendingBundlePostTradeRef.current) {
+                      pendingBundlePostTradeRef.current = {
+                        bundleId: prevClosedId,
+                        fallbackTimer: null,
+                      };
+                    }
+                    await finalizePendingBundleRecording();
+                  } else if (pendingBundlePostTradeRef.current) {
                     await finalizePendingBundleRecording();
                   }
+                  // ENTRY detected instantaneously via lossless RGB pill detector (0% OCR!)
                   bundleInPositionRef.current = true;
                   bundleActiveIdRef.current = st.activeBundleId;
 
@@ -5338,12 +5424,12 @@ export function AoVivoView({
                   }
                 }
 
-                // Drain sealed bundles promptly when trader has been flat >= 2.5 seconds
+                // Drain sealed bundles promptly when trader has been flat >= 1.2 seconds
                 if (
                   st.sealedCount > 0 &&
                   !nowInPos &&
                   !bundleDrainingRef.current &&
-                  Date.now() - bundleLastClosedMsRef.current >= 2500
+                  Date.now() - bundleLastClosedMsRef.current >= 1200
                 ) {
                   void drainSealedBundles(false);
                 }

@@ -9,7 +9,7 @@ using DiarioVivo.Engine.Platform;
 namespace DiarioVivo.Engine.Video;
 
 /// <summary>
-/// Dedicated-GPU Zero-Lag Multi-Monitor Native Video Engine (v2.0.5):
+/// Dedicated-GPU Zero-Lag Multi-Monitor Native Video Engine (v2.0.6):
 /// - Explicitly binds Windows Media Foundation IMFSinkWriter to the laptop/PC's Dedicated GPU
 ///   (NVIDIA NVENC / AMD AMF / Intel Arc) via IMFDXGIDeviceManager (MF_SINK_WRITER_D3D_MANAGER + MF_LOW_LATENCY).
 /// - Caps simultaneous H.264 hardware encoders at MAX 2 streams (even with 4 monitors!) so consumer
@@ -18,8 +18,9 @@ namespace DiarioVivo.Engine.Video;
 ///     * Encoder #2 (Dedicated GPU): Telas 2..4 (Auxiliares) in 1 crisp HD stream @ 10 FPS
 ///       (1280x720 for 2 monitors, 2560x720 2x1 HD mosaic for 3 monitors, 2560x1440 2x2 HD mosaic for 4 monitors —
 ///       every auxiliary monitor gets full 1280x720 HD pixels with 1-click quadrant zoom in Replays!).
-/// - Capture: DXGI Desktop Duplication + GPU D3D11 VideoProcessor BGRA->NV12 & hardware downscale (0% CPU pixel loops).
-/// - Pre-Roll: 8-second Zero-CPU raw NV12 reference-shared ring while flat (0 ZLib CPU spikes, 0 SSD writes).
+/// - Capture: DXGI Desktop Duplication + GPU D3D11 VideoProcessor BGRA->NV12 + Double-Buffered Async Staging
+///   + Shared VRAM CopySubresourceRegion for Zero-GDI Boleta sensing (0 DWM locks, 0 mouse lag).
+/// - Memory: Fixed pre-allocated RAM ring buffer pool (Nv12FramePool) eliminates 130 MB/sec LOH GC pauses.
 /// </summary>
 public sealed unsafe class NativeVideoEngine : IDisposable
 {
@@ -103,22 +104,94 @@ public sealed unsafe class NativeVideoEngine : IDisposable
 
     private static readonly Regex SafeWsRe = new("^[a-zA-Z0-9_-]{1,128}$", RegexOptions.Compiled);
 
+    /// <summary>
+    /// Fixed-cap reusable RAM pool for raw NV12 frames.
+    /// Eliminates ~130 MB/sec of Large Object Heap allocations & Gen-2 GC pauses during live trading.
+    /// </summary>
+    private sealed class Nv12FramePool
+    {
+        private readonly int _frameBytes;
+        private readonly int _maxPooled;
+        private readonly ConcurrentBag<byte[]> _bag = new();
+        private int _pooledCount;
+
+        public Nv12FramePool(int frameBytes, int maxPooled)
+        {
+            _frameBytes = frameBytes;
+            _maxPooled = Math.Max(4, maxPooled);
+        }
+
+        public PooledNv12Frame Rent()
+        {
+            if (_bag.TryTake(out var buf))
+            {
+                Interlocked.Decrement(ref _pooledCount);
+                return new PooledNv12Frame(buf, this);
+            }
+            return new PooledNv12Frame(new byte[_frameBytes], this);
+        }
+
+        internal void Return(byte[] buf)
+        {
+            if (buf.Length != _frameBytes) return;
+            if (Interlocked.Increment(ref _pooledCount) <= _maxPooled)
+            {
+                _bag.Add(buf);
+            }
+            else
+            {
+                Interlocked.Decrement(ref _pooledCount);
+            }
+        }
+    }
+
+    private sealed class PooledNv12Frame
+    {
+        public byte[] Data { get; }
+        private readonly Nv12FramePool _pool;
+        private int _refCount = 1;
+
+        public PooledNv12Frame(byte[] data, Nv12FramePool pool)
+        {
+            Data = data;
+            _pool = pool;
+        }
+
+        public bool TryAddRef()
+        {
+            while (true)
+            {
+                int cur = Volatile.Read(ref _refCount);
+                if (cur <= 0) return false;
+                if (Interlocked.CompareExchange(ref _refCount, cur + 1, cur) == cur) return true;
+            }
+        }
+
+        public void Release()
+        {
+            if (Interlocked.Decrement(ref _refCount) == 0)
+            {
+                _pool.Return(Data);
+            }
+        }
+    }
+
     private sealed class PreRollFrame
     {
         public long WallClockMs { get; init; }
-        public byte[] RawNv12 { get; init; } = Array.Empty<byte>();
+        public PooledNv12Frame Frame { get; init; } = null!;
     }
 
     private sealed class QueuedEncodeFrame
     {
         public long WallClockMs { get; init; }
-        public byte[] RawNv12 { get; init; } = Array.Empty<byte>();
+        public PooledNv12Frame Frame { get; init; } = null!;
     }
 
     /// <summary>
     /// Real-time Dedicated-GPU Media Foundation IMFSinkWriter stream.
     /// Drains zero-CPU raw NV12 pre-roll frames first, then live NV12 frames straight into
-    /// NVIDIA NVENC / AMD AMF / QuickSync hardware H.264 silicon.
+    /// NVIDIA NVENC / AMD AMF / QuickSync hardware H.264 silicon with zero per-frame RAM churn.
     /// </summary>
     private sealed class LiveMp4TrackWriter : IDisposable
     {
@@ -180,21 +253,25 @@ public sealed unsafe class NativeVideoEngine : IDisposable
             _writerThread.Start();
         }
 
-        public void EnqueueLiveFrame(long wallClockMs, byte[] rawNv12)
+        public void EnqueueLiveFrame(long wallClockMs, PooledNv12Frame frame)
         {
             if (_disposed || _queue.IsAddingCompleted) return;
+            if (!frame.TryAddRef()) return;
             try
             {
                 // Non-blocking try: never stalls DXGI capture or balloons RAM
-                _queue.TryAdd(new QueuedEncodeFrame
+                if (!_queue.TryAdd(new QueuedEncodeFrame
                 {
                     WallClockMs = wallClockMs,
-                    RawNv12 = rawNv12,
-                });
+                    Frame = frame,
+                }))
+                {
+                    frame.Release();
+                }
             }
             catch
             {
-                // Adding completed concurrently
+                frame.Release();
             }
         }
 
@@ -214,17 +291,18 @@ public sealed unsafe class NativeVideoEngine : IDisposable
 
         private void WriterLoop(List<PreRollFrame> preRollSnapshot)
         {
-            if (!_mfReady)
-            {
-                Error = "Media Foundation não inicializado.";
-                return;
-            }
-
+            int preRollConsumed = 0;
             nint sinkWriter = nint.Zero;
             uint streamIndex = 0;
 
             try
             {
+                if (!_mfReady)
+                {
+                    Error = "Media Foundation não inicializado.";
+                    return;
+                }
+
                 if (!OpenSinkWriter(TempPath, (uint)Width, (uint)Height, (uint)TargetFps, BitrateBps, _dxgiManager, out sinkWriter, out streamIndex))
                 {
                     Error = "Falha ao abrir IMFSinkWriter H.264 na GPU.";
@@ -271,13 +349,28 @@ public sealed unsafe class NativeVideoEngine : IDisposable
                         long dtMs = preRollSnapshot[i + 1].WallClockMs - pr.WallClockMs;
                         durHns = Math.Clamp(dtMs, 35L, 700L) * 10_000L;
                     }
-                    WriteNv12Sample(pr.RawNv12, pr.WallClockMs, durHns);
+                    try
+                    {
+                        WriteNv12Sample(pr.Frame.Data, pr.WallClockMs, durHns);
+                    }
+                    finally
+                    {
+                        pr.Frame.Release();
+                        preRollConsumed = i + 1;
+                    }
                 }
 
                 // 2. Drain live trade frames in real time until FlushTrade calls CompleteAdding()
                 foreach (var item in _queue.GetConsumingEnumerable())
                 {
-                    WriteNv12Sample(item.RawNv12, item.WallClockMs, nominalDurHns);
+                    try
+                    {
+                        WriteNv12Sample(item.Frame.Data, item.WallClockMs, nominalDurHns);
+                    }
+                    finally
+                    {
+                        item.Frame.Release();
+                    }
                 }
 
                 // IMFSinkWriter::Finalize (vtable slot 11)
@@ -297,6 +390,11 @@ public sealed unsafe class NativeVideoEngine : IDisposable
             }
             finally
             {
+                // Always return any unconsumed pre-roll frames back to the fixed RAM pool
+                for (int i = preRollConsumed; i < preRollSnapshot.Count; i++)
+                {
+                    preRollSnapshot[i].Frame.Release();
+                }
                 if (sinkWriter != nint.Zero) Marshal.Release(sinkWriter);
             }
         }
@@ -310,6 +408,10 @@ public sealed unsafe class NativeVideoEngine : IDisposable
             }
             catch { /* ignore */ }
             _writerThread.Join(1500);
+            while (_queue.TryTake(out var leftover))
+            {
+                leftover.Frame.Release();
+            }
             _queue.Dispose();
         }
     }
@@ -353,6 +455,7 @@ public sealed unsafe class NativeVideoEngine : IDisposable
         public bool IsUsingGpuColorConvert => _capturer.IsUsingGpuColorConvert;
 
         private readonly DxgiScreenCapturer _capturer;
+        private readonly Nv12FramePool _pool;
         private readonly object _ringLock = new();
         private readonly LinkedList<PreRollFrame> _preRoll = new();
         private long _preRollBytes;
@@ -362,15 +465,28 @@ public sealed unsafe class NativeVideoEngine : IDisposable
 
         private readonly object _captureLock = new();
         private volatile bool _disposed;
-        private readonly byte[] _captureScratch;
-        private byte[]? _lastImmutableNv12;
+        private PooledNv12Frame? _lastFrame;
         private long _lastCaptureTickMs;
 
         public PrimaryMonitorStream(MonitorDto monitor)
         {
             (OutWidth, OutHeight) = ComputeTrackResolution(monitor, isPrimary: true);
             _capturer = new DxgiScreenCapturer(monitor);
-            _captureScratch = new byte[OutWidth * OutHeight * 3 / 2];
+            _pool = new Nv12FramePool(OutWidth * OutHeight * 3 / 2, maxPooled: 48);
+        }
+
+        public bool TryReadScreenRectBgraZeroGdi(
+            int screenLeft,
+            int screenTop,
+            int width,
+            int height,
+            byte[] dstBgra,
+            ref ulong lastSeq,
+            out bool changed)
+        {
+            changed = false;
+            if (_disposed) return false;
+            return _capturer.TryCopyScreenRectBgraZeroGdi(screenLeft, screenTop, width, height, dstBgra, ref lastSeq, out changed);
         }
 
         public bool HasActiveSinks
@@ -383,13 +499,25 @@ public sealed unsafe class NativeVideoEngine : IDisposable
 
         public List<PreRollFrame> SnapshotPreRoll()
         {
-            lock (_ringLock) return new List<PreRollFrame>(_preRoll);
+            lock (_ringLock)
+            {
+                var snap = new List<PreRollFrame>(_preRoll.Count);
+                foreach (var item in _preRoll)
+                {
+                    if (item.Frame.TryAddRef())
+                    {
+                        snap.Add(item);
+                    }
+                }
+                return snap;
+            }
         }
 
         public void ClearPreRoll()
         {
             lock (_ringLock)
             {
+                foreach (var item in _preRoll) item.Frame.Release();
                 _preRoll.Clear();
                 _preRollBytes = 0;
             }
@@ -433,9 +561,12 @@ public sealed unsafe class NativeVideoEngine : IDisposable
                 }
                 _lastCaptureTickMs = monoNowMs;
 
-                var capRes = _capturer.CaptureToNv12(OutWidth, OutHeight, _captureScratch, out usedDxgi);
-                if (capRes == DxgiCaptureResult.Failed && _lastImmutableNv12 == null)
+                // Capture straight into a pooled RAM buffer (0 per-frame new byte[] alloc, 0 extra memcpy!)
+                var candidate = _pool.Rent();
+                var capRes = _capturer.CaptureToNv12(OutWidth, OutHeight, candidate.Data, out usedDxgi);
+                if (capRes == DxgiCaptureResult.Failed && _lastFrame == null)
                 {
+                    candidate.Release();
                     return false;
                 }
 
@@ -443,31 +574,32 @@ public sealed unsafe class NativeVideoEngine : IDisposable
 
                 if (capRes == DxgiCaptureResult.NewFrame)
                 {
-                    var copy = new byte[_captureScratch.Length];
-                    Buffer.BlockCopy(_captureScratch, 0, copy, 0, _captureScratch.Length);
-                    _lastImmutableNv12 = copy;
+                    var prev = _lastFrame;
+                    _lastFrame = candidate;
+                    prev?.Release();
 
                     if (inTrade)
                     {
-                        for (int i = 0; i < sinksSnap.Length; i++) sinksSnap[i].EnqueueLiveFrame(wallMs, copy);
+                        for (int i = 0; i < sinksSnap.Length; i++) sinksSnap[i].EnqueueLiveFrame(wallMs, candidate);
                     }
                     else
                     {
-                        PushPreRollLocked(_ringLock, _preRoll, ref _preRollBytes, wallMs, copy);
+                        PushPreRollLocked(_ringLock, _preRoll, ref _preRollBytes, wallMs, candidate);
                     }
                     return true;
                 }
 
-                // Unchanged screen: share immutable NV12 reference (0 allocs, 0 copies!)
-                if (_lastImmutableNv12 != null)
+                // Unchanged screen: return unused candidate immediately and share ref-counted _lastFrame (0 allocs, 0 copies!)
+                candidate.Release();
+                if (_lastFrame != null)
                 {
                     if (inTrade)
                     {
-                        for (int i = 0; i < sinksSnap.Length; i++) sinksSnap[i].EnqueueLiveFrame(wallMs, _lastImmutableNv12);
+                        for (int i = 0; i < sinksSnap.Length; i++) sinksSnap[i].EnqueueLiveFrame(wallMs, _lastFrame);
                     }
                     else
                     {
-                        PushPreRollLocked(_ringLock, _preRoll, ref _preRollBytes, wallMs, _lastImmutableNv12);
+                        PushPreRollLocked(_ringLock, _preRoll, ref _preRollBytes, wallMs, _lastFrame);
                     }
                 }
                 return true;
@@ -485,6 +617,8 @@ public sealed unsafe class NativeVideoEngine : IDisposable
                     _activeSinks.Clear();
                 }
                 ClearPreRoll();
+                _lastFrame?.Release();
+                _lastFrame = null;
                 _capturer.Dispose();
             }
         }
@@ -524,6 +658,7 @@ public sealed unsafe class NativeVideoEngine : IDisposable
 
         private readonly List<AuxTile> _tiles = new();
         private readonly byte[] _canvasNv12;
+        private readonly Nv12FramePool _pool;
         private readonly object _ringLock = new();
         private readonly LinkedList<PreRollFrame> _preRoll = new();
         private long _preRollBytes;
@@ -533,7 +668,7 @@ public sealed unsafe class NativeVideoEngine : IDisposable
 
         private readonly object _captureLock = new();
         private volatile bool _disposed;
-        private byte[]? _lastImmutableNv12;
+        private PooledNv12Frame? _lastFrame;
         private long _lastCaptureTickMs;
 
         public AuxCompositeStream(List<MonitorDto> auxMonitors)
@@ -661,6 +796,7 @@ public sealed unsafe class NativeVideoEngine : IDisposable
             int yBytes = OutWidth * OutHeight;
             Array.Fill(_canvasNv12, (byte)16, 0, yBytes);
             Array.Fill(_canvasNv12, (byte)128, yBytes, _canvasNv12.Length - yBytes);
+            _pool = new Nv12FramePool(_canvasNv12.Length, maxPooled: 28);
         }
 
         public bool HasActiveSinks
@@ -673,13 +809,25 @@ public sealed unsafe class NativeVideoEngine : IDisposable
 
         public List<PreRollFrame> SnapshotPreRoll()
         {
-            lock (_ringLock) return new List<PreRollFrame>(_preRoll);
+            lock (_ringLock)
+            {
+                var snap = new List<PreRollFrame>(_preRoll.Count);
+                foreach (var item in _preRoll)
+                {
+                    if (item.Frame.TryAddRef())
+                    {
+                        snap.Add(item);
+                    }
+                }
+                return snap;
+            }
         }
 
         public void ClearPreRoll()
         {
             lock (_ringLock)
             {
+                foreach (var item in _preRoll) item.Frame.Release();
                 _preRoll.Clear();
                 _preRollBytes = 0;
             }
@@ -746,31 +894,33 @@ public sealed unsafe class NativeVideoEngine : IDisposable
 
                 long wallMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
-                if (anyDirty || _lastImmutableNv12 == null)
+                if (anyDirty || _lastFrame == null)
                 {
-                    var copy = new byte[_canvasNv12.Length];
-                    Buffer.BlockCopy(_canvasNv12, 0, copy, 0, _canvasNv12.Length);
-                    _lastImmutableNv12 = copy;
+                    var pooled = _pool.Rent();
+                    Buffer.BlockCopy(_canvasNv12, 0, pooled.Data, 0, _canvasNv12.Length);
+                    var prev = _lastFrame;
+                    _lastFrame = pooled;
+                    prev?.Release();
 
                     if (inTrade)
                     {
-                        for (int i = 0; i < sinksSnap.Length; i++) sinksSnap[i].EnqueueLiveFrame(wallMs, copy);
+                        for (int i = 0; i < sinksSnap.Length; i++) sinksSnap[i].EnqueueLiveFrame(wallMs, pooled);
                     }
                     else
                     {
-                        PushPreRollLocked(_ringLock, _preRoll, ref _preRollBytes, wallMs, copy);
+                        PushPreRollLocked(_ringLock, _preRoll, ref _preRollBytes, wallMs, pooled);
                     }
                     return true;
                 }
 
-                // All aux monitors unchanged: share reference (0 allocs, 0 copies!)
+                // All aux monitors unchanged: share ref-counted pooled frame (0 allocs, 0 copies!)
                 if (inTrade)
                 {
-                    for (int i = 0; i < sinksSnap.Length; i++) sinksSnap[i].EnqueueLiveFrame(wallMs, _lastImmutableNv12);
+                    for (int i = 0; i < sinksSnap.Length; i++) sinksSnap[i].EnqueueLiveFrame(wallMs, _lastFrame);
                 }
                 else
                 {
-                    PushPreRollLocked(_ringLock, _preRoll, ref _preRollBytes, wallMs, _lastImmutableNv12);
+                    PushPreRollLocked(_ringLock, _preRoll, ref _preRollBytes, wallMs, _lastFrame);
                 }
                 return true;
             }
@@ -813,6 +963,8 @@ public sealed unsafe class NativeVideoEngine : IDisposable
                     _activeSinks.Clear();
                 }
                 ClearPreRoll();
+                _lastFrame?.Release();
+                _lastFrame = null;
                 foreach (var t in _tiles) t.Capturer.Dispose();
                 _tiles.Clear();
             }
@@ -969,6 +1121,29 @@ public sealed unsafe class NativeVideoEngine : IDisposable
                 _rebuildTracksRequested = true;
             }
         }
+    }
+
+    /// <summary>
+    /// Zero-GDI Boleta sub-rect reader shared directly with the primary monitor's DXGI Desktop Duplication texture.
+    /// Allows BoletaWatcher to read Qtd/Médio/Res.Aberto/Res.Dia directly from VRAM with 0 GetDC(0)/BitBlt calls!
+    /// </summary>
+    public bool TryReadBoletaBoxZeroGdi(
+        int screenLeft,
+        int screenTop,
+        int width,
+        int height,
+        byte[] dstBgra,
+        ref ulong lastSeq,
+        out bool changed)
+    {
+        changed = false;
+        PrimaryMonitorStream? primary;
+        lock (_stateLock)
+        {
+            primary = _primaryStream;
+        }
+        if (primary == null) return false;
+        return primary.TryReadScreenRectBgraZeroGdi(screenLeft, screenTop, width, height, dstBgra, ref lastSeq, out changed);
     }
 
     public VideoStatusResponse GetStatus(string boletaBackend)
@@ -1385,23 +1560,25 @@ public sealed unsafe class NativeVideoEngine : IDisposable
         LinkedList<PreRollFrame> ring,
         ref long ringBytes,
         long wallMs,
-        byte[] nv12)
+        PooledNv12Frame frame)
     {
+        if (!frame.TryAddRef()) return;
         lock (ringLock)
         {
-            bool isNewRef = ring.Last == null || !ReferenceEquals(ring.Last.Value.RawNv12, nv12);
-            ring.AddLast(new PreRollFrame { WallClockMs = wallMs, RawNv12 = nv12 });
-            if (isNewRef) ringBytes += nv12.Length;
+            bool isNewRef = ring.Last == null || !ReferenceEquals(ring.Last.Value.Frame, frame);
+            ring.AddLast(new PreRollFrame { WallClockMs = wallMs, Frame = frame });
+            if (isNewRef) ringBytes += frame.Data.Length;
 
             long cutoff = wallMs - PreRollWindowMs - 1000;
             while (ring.First != null && ring.Count > 3 && ring.First.Value.WallClockMs < cutoff)
             {
                 var removed = ring.First.Value;
                 ring.RemoveFirst();
-                if (ring.First == null || !ReferenceEquals(ring.First.Value.RawNv12, removed.RawNv12))
+                if (ring.First == null || !ReferenceEquals(ring.First.Value.Frame, removed.Frame))
                 {
-                    ringBytes = Math.Max(0, ringBytes - removed.RawNv12.Length);
+                    ringBytes = Math.Max(0, ringBytes - removed.Frame.Data.Length);
                 }
+                removed.Frame.Release();
             }
         }
     }

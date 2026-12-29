@@ -118,7 +118,7 @@ test('parseNativeVideoStatus and shouldUseNativeExternalRecorder detect healthy 
     ok: true,
     running: true,
     engineKind: 'dotnet-aot',
-    connectorVersion: '2.0.5',
+    connectorVersion: '2.0.6',
     encoder: 'nvenc',
     encoderName: 'NVIDIA GeForce RTX 3050 Laptop GPU (GPU Dedicada · NVENC)',
     captureBackend: 'dxgi',

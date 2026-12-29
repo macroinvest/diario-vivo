@@ -1738,6 +1738,176 @@ describe('liveSessionTracker', () => {
     assert.equal(closed.closedDraft.ficha?.men, -0.5);
     assert.equal(closed.closedDraft.ficha?.mep, 11);
   });
+
+  it('splits into two distinct trades immediately on explicit direction flip (2V -> 1C) when lado_explicito is true', () => {
+    const t0 = Date.parse('2026-12-29T09:01:22.000Z');
+    const wsAuto: Partial<Workspace> = {
+      id: 'ws_b3',
+      modo_custo: 'auto',
+      ativos: [{ ticker: 'WDO', nome: 'Mini Dólar', tick: 0.5, valor_ponto: 10, custo_contrato: 2.5 }],
+    };
+
+    // Trade 1: SHORT 2V WDO @ 5050.00 -> moves +4.0 pts (+R$80 gross, ~R$70.91 net)
+    let state = emptyTrackedTrade();
+    state = applyScreenSnapshot(
+      state,
+      makeSnap({
+        em_posicao: true,
+        source: 'OCR_LOCAL',
+        lado: 'VENDA',
+        lado_explicito: true,
+        contratos: 2,
+        preco_medio: 5050.0,
+        preco_atual: 5046.0,
+        preco_atual_direto: true,
+        resultado_aberto: 75.45,
+        res_dia_antes: 0,
+        rd_antes_fonte: 'FLAT_PRE_1.5S',
+      }),
+      { nowMs: t0, nowIso: '2026-12-29T09:01:22', workspace: wsAuto, mode: 'TREINO', activeOpKey: 'GIRO' }
+    ).nextState;
+
+    // Fast flip with missed flat gap: OCR sees explicit 1C (COMPRA) + updated res_dia_depois = 70.91
+    const flipStep = applyScreenSnapshot(
+      state,
+      makeSnap({
+        em_posicao: true,
+        source: 'OCR_LOCAL',
+        lado: 'COMPRA',
+        lado_explicito: true,
+        contratos: 1,
+        preco_medio: 5047.0,
+        preco_atual: 5048.0,
+        preco_atual_direto: true,
+        resultado_aberto: 7.73,
+        res_dia_depois: 70.91,
+      }),
+      { nowMs: t0 + 9_000, nowIso: '2026-12-29T09:01:31', workspace: wsAuto, mode: 'TREINO', activeOpKey: 'GIRO' }
+    );
+
+    // Must close Trade 1 (VENDA 2 cts) AND open Trade 2 (COMPRA 1 ct) in the same step!
+    assert.ok(flipStep.closedDraft, 'Trade 1 must be closed on explicit direction flip');
+    assert.equal(flipStep.opened, true, 'Trade 2 must be opened immediately after closing Trade 1');
+    assert.equal(flipStep.closedDraft.corretora?.lado, 'VENDA');
+    assert.equal(flipStep.closedDraft.corretora?.qtd, 2);
+    assert.equal(flipStep.closedDraft.corretora?.res_bruto, 80);
+
+    assert.equal(flipStep.nextState.inPosition, true);
+    assert.equal(flipStep.nextState.lado, 'COMPRA');
+    assert.equal(flipStep.nextState.currentContratos, 1);
+    assert.equal(flipStep.nextState.qtdTotalGirada, 1);
+    assert.equal(flipStep.nextState.resDiaAntes, 70.91);
+  });
+
+  it('does NOT split a profitable SHORT when Profit Pro pill color turns green (lado_explicito: false)', () => {
+    const t0 = Date.parse('2026-12-29T09:05:00.000Z');
+    const wsAuto: Partial<Workspace> = {
+      id: 'ws_b3',
+      modo_custo: 'auto',
+      ativos: [{ ticker: 'WDO', nome: 'Mini Dólar', tick: 0.5, valor_ponto: 10, custo_contrato: 2.5 }],
+    };
+
+    let state = emptyTrackedTrade();
+    state = applyScreenSnapshot(
+      state,
+      makeSnap({
+        em_posicao: true,
+        source: 'OCR_LOCAL',
+        lado: 'VENDA',
+        lado_explicito: true,
+        contratos: 2,
+        preco_medio: 5050.0,
+        preco_atual: 5050.5,
+        resultado_aberto: -14.55,
+      }),
+      { nowMs: t0, nowIso: '2026-12-29T09:05:00', workspace: wsAuto, mode: 'TREINO', activeOpKey: 'GIRO' }
+    ).nextState;
+
+    // Color-only heuristic guesses COMPRA because Profit Pro pill turned green on profit (lado_explicito: false)
+    const colorOnlyStep = applyScreenSnapshot(
+      state,
+      makeSnap({
+        em_posicao: true,
+        source: 'OCR_LOCAL',
+        lado: 'COMPRA',
+        lado_explicito: false,
+        contratos: 2,
+        preco_medio: 5050.0,
+        preco_atual: 5047.0,
+        resultado_aberto: 55.45,
+      }),
+      { nowMs: t0 + 3_000, nowIso: '2026-12-29T09:05:03', workspace: wsAuto, mode: 'TREINO', activeOpKey: 'GIRO' }
+    );
+
+    assert.equal(colorOnlyStep.closedDraft, null);
+    assert.equal(colorOnlyStep.opened, false);
+    assert.equal(colorOnlyStep.nextState.inPosition, true);
+    assert.equal(colorOnlyStep.nextState.qtdTotalGirada, 2);
+  });
+
+  it('separates 3 rapid consecutive scalps (2V + 1C + 2C with 3-4s flat gaps) into 3 distinct trades', () => {
+    const t0 = Date.parse('2026-12-29T09:01:22.000Z');
+    const wsAuto: Partial<Workspace> = {
+      id: 'ws_b3',
+      modo_custo: 'auto',
+      ativos: [{ ticker: 'WDO', nome: 'Mini Dólar', tick: 0.5, valor_ponto: 10, custo_contrato: 2.5 }],
+    };
+
+    const closedTrades = [];
+    let state = emptyTrackedTrade();
+
+    // Scalp 1: 09:01:22-27 (5s) 2V +R$80 gross
+    state = applyScreenSnapshot(
+      state,
+      makeSnap({ em_posicao: true, source: 'OCR_LOCAL', lado: 'VENDA', lado_explicito: true, contratos: 2, preco_medio: 5050, preco_atual: 5046, resultado_aberto: 75.45, res_dia_antes: 0 }),
+      { nowMs: t0, nowIso: '2026-12-29T09:01:22', workspace: wsAuto, mode: 'TREINO', activeOpKey: 'GIRO' }
+    ).nextState;
+    let close1 = applyScreenSnapshot(
+      state,
+      makeSnap({ em_posicao: false, source: 'OCR_LOCAL', res_dia_depois: 70.91 }),
+      { nowMs: t0 + 5_000, nowIso: '2026-12-29T09:01:27', workspace: wsAuto, mode: 'TREINO', activeOpKey: 'GIRO', closeDebounceNeeded: 1 }
+    );
+    assert.ok(close1.closedDraft);
+    closedTrades.push(close1.closedDraft);
+    state = close1.nextState;
+
+    // Scalp 2: 09:01:31-35 (4s) 1C +R$40 gross
+    state = applyScreenSnapshot(
+      state,
+      makeSnap({ em_posicao: true, source: 'OCR_LOCAL', lado: 'COMPRA', lado_explicito: true, contratos: 1, preco_medio: 5047, preco_atual: 5051, resultado_aberto: 37.73, res_dia_antes: 70.91 }),
+      { nowMs: t0 + 9_000, nowIso: '2026-12-29T09:01:31', workspace: wsAuto, mode: 'TREINO', activeOpKey: 'GIRO' }
+    ).nextState;
+    let close2 = applyScreenSnapshot(
+      state,
+      makeSnap({ em_posicao: false, source: 'OCR_LOCAL', res_dia_depois: 106.36 }),
+      { nowMs: t0 + 13_000, nowIso: '2026-12-29T09:01:35', workspace: wsAuto, mode: 'TREINO', activeOpKey: 'GIRO', closeDebounceNeeded: 1 }
+    );
+    assert.ok(close2.closedDraft);
+    closedTrades.push(close2.closedDraft);
+    state = close2.nextState;
+
+    // Scalp 3: 09:01:38-52 (14s) 2C +R$65 gross
+    state = applyScreenSnapshot(
+      state,
+      makeSnap({ em_posicao: true, source: 'OCR_LOCAL', lado: 'COMPRA', lado_explicito: true, contratos: 2, preco_medio: 5050, preco_atual: 5053.25, resultado_aberto: 60.45, res_dia_antes: 106.36 }),
+      { nowMs: t0 + 16_000, nowIso: '2026-12-29T09:01:38', workspace: wsAuto, mode: 'TREINO', activeOpKey: 'GIRO' }
+    ).nextState;
+    let close3 = applyScreenSnapshot(
+      state,
+      makeSnap({ em_posicao: false, source: 'OCR_LOCAL', res_dia_depois: 162.27 }),
+      { nowMs: t0 + 30_000, nowIso: '2026-12-29T09:01:52', workspace: wsAuto, mode: 'TREINO', activeOpKey: 'GIRO', closeDebounceNeeded: 1 }
+    );
+    assert.ok(close3.closedDraft);
+    closedTrades.push(close3.closedDraft);
+
+    assert.equal(closedTrades.length, 3);
+    assert.equal(closedTrades[0].corretora?.lado, 'VENDA');
+    assert.equal(closedTrades[0].corretora?.qtd, 2);
+    assert.equal(closedTrades[1].corretora?.lado, 'COMPRA');
+    assert.equal(closedTrades[1].corretora?.qtd, 1);
+    assert.equal(closedTrades[2].corretora?.lado, 'COMPRA');
+    assert.equal(closedTrades[2].corretora?.qtd, 2);
+  });
 });
 
 

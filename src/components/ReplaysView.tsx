@@ -75,6 +75,15 @@ interface MountedVideoFile {
   relativePath: string;
 }
 
+interface TheaterVideoState {
+  url: string;
+  title: string;
+  resolution?: string;
+  fps?: number;
+  initialTime: number;
+  mosaicLayout?: MosaicVideoLayout | null;
+}
+
 const FOLDER_INPUT_ATTRS = {
   webkitdirectory: '',
   directory: '',
@@ -140,11 +149,30 @@ export function ReplaysView({
   const [keyframes, setKeyframes] = useState<TradeKeyframe[]>([]);
   const [includeKeyframesInAudit, setIncludeKeyframesInAudit] = useState(true);
   const [previewKeyframe, setPreviewKeyframe] = useState<TradeKeyframe | null>(null);
+  const [theaterVideo, setTheaterVideo] = useState<TheaterVideoState | null>(null);
+  const [theaterZoom, setTheaterZoom] = useState<MosaicZoomTarget>('ALL');
+  const [theaterSpeed, setTheaterSpeed] = useState<number>(1);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const slotVideoRefs = useRef<Map<number, HTMLVideoElement>>(new Map());
+  const theaterStageRef = useRef<HTMLDivElement>(null);
+  const theaterVideoRef = useRef<HTMLVideoElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const folderRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!theaterVideo) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        if (document.fullscreenElement) {
+          void document.exitFullscreen?.().catch(() => undefined);
+        }
+        setTheaterVideo(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [theaterVideo]);
 
   // Precompute local folder match for every operation
   const folderMatches = useMemo(() => {
@@ -331,6 +359,7 @@ export function ReplaysView({
     setMosaicZoom('ALL');
     setDetectedVideoDims(null);
     setPreviewKeyframe(null);
+    setTheaterVideo(null);
     setSavedVideos([]);
     let cancelled = false;
     void getTradeVideos(activeOp.id).then((recs) => {
@@ -445,13 +474,16 @@ export function ReplaysView({
     setFolderName('');
   };
 
-  const downloadVideoRecord = (rec: SavedVideoRecord) => {
-    const url = URL.createObjectURL(rec.blob);
+  const downloadVideoRecord = (rec: SavedVideoRecord, existingUrl?: string) => {
+    const useExisting = Boolean(existingUrl && (!rec.blob || rec.blob.size === 0));
+    const url = useExisting ? existingUrl! : URL.createObjectURL(rec.blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = rec.fileName;
     a.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    if (!useExisting) {
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
   };
 
   const handleDownloadSavedVideos = () => {
@@ -461,25 +493,99 @@ export function ReplaysView({
     });
   };
 
-  const openVideoInNewWindow = (rec: SavedVideoRecord, existingUrl?: string) => {
-    const blobUrl = existingUrl || URL.createObjectURL(rec.blob);
-    const popupTitle = rec.slotLabel ? `${rec.slotLabel} — ${rec.fileName}` : rec.fileName;
-    const html = `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>${popupTitle.replace(/[<>]/g, '')}</title><style>html,body{margin:0;height:100%;background:#020617;color:#e2e8f0;font-family:ui-sans-serif,system-ui,sans-serif;display:flex;flex-direction:column}header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 14px;background:#0f172a;border-bottom:1px solid #1e293b;font-size:12px}.meta{color:#94a3b8;font-family:ui-monospace,monospace;font-size:11px}video{flex:1;width:100%;height:calc(100vh - 38px);object-fit:contain;background:#000}</style></head><body><header><strong>${popupTitle.replace(/[<>]/g, '')}</strong><span class="meta">${rec.resolution || ''}${rec.fps ? ` · ${rec.fps} fps` : ''}</span></header><video src="${blobUrl}" controls autoplay playsinline></video></body></html>`;
+  const openVideoTheater = (opts: {
+    url: string;
+    title: string;
+    resolution?: string;
+    fps?: number;
+    sourceEl?: HTMLVideoElement | null;
+    mosaicLayout?: MosaicVideoLayout | null;
+    initialZoom?: MosaicZoomTarget;
+  }) => {
+    const initialTime = Number.isFinite(opts.sourceEl?.currentTime) ? opts.sourceEl!.currentTime : curTime;
+    getAllActiveVideos().forEach((v) => v.pause());
+    setPlaying(false);
+    setTheaterZoom(opts.initialZoom ?? 'ALL');
+    setTheaterSpeed(speed);
+    setTheaterVideo({
+      url: opts.url,
+      title: opts.title,
+      resolution: opts.resolution,
+      fps: opts.fps,
+      initialTime: Math.max(0, initialTime || 0),
+      mosaicLayout: opts.mosaicLayout ?? null,
+    });
+  };
+
+  const openVideoInNewWindow = async (opts: {
+    url: string;
+    title: string;
+    resolution?: string;
+    fps?: number;
+    sourceEl?: HTMLVideoElement | null;
+    mosaicLayout?: MosaicVideoLayout | null;
+    blob?: Blob | null;
+  }) => {
+    const initialTime = Number.isFinite(opts.sourceEl?.currentTime) ? opts.sourceEl!.currentTime : curTime;
+    const desktopApi = getDesktopApi();
+    const isDirectDesktopUrl =
+      opts.url.startsWith('diario-replay://') ||
+      opts.url.startsWith('https://') ||
+      opts.url.startsWith('http://');
+
+    if (desktopApi?.openReplayWindow && isDirectDesktopUrl) {
+      try {
+        const res = await desktopApi.openReplayWindow({
+          url: opts.url,
+          title: opts.title,
+          resolution: opts.resolution,
+          fps: opts.fps,
+          initialTime: Math.max(0, initialTime || 0),
+          mosaicLayout: opts.mosaicLayout ?? null,
+        });
+        if (res?.ok) {
+          getAllActiveVideos().forEach((v) => v.pause());
+          setPlaying(false);
+          return;
+        }
+      } catch {
+        // Fall through to popup / theater fallback below
+      }
+    }
+
+    const blobUrl = opts.url || (opts.blob ? URL.createObjectURL(opts.blob) : '');
+    if (!blobUrl) return;
+    const safeTitle = opts.title.replace(/[<>]/g, '');
+    const safeMeta = `${opts.resolution || ''}${opts.fps ? ` · ${opts.fps} fps` : ''}`.replace(/[<>]/g, '');
+    const html = `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>${safeTitle}</title><style>html,body{margin:0;height:100%;background:#020617;color:#e2e8f0;font-family:ui-sans-serif,system-ui,sans-serif;display:flex;flex-direction:column}header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 14px;background:#0f172a;border-bottom:1px solid #1e293b;font-size:12px}.meta{color:#94a3b8;font-family:ui-monospace,monospace;font-size:11px}video{flex:1;width:100%;height:calc(100vh - 38px);object-fit:contain;background:#000}</style></head><body><header><strong>${safeTitle}</strong><span class="meta">${safeMeta}</span></header><video id="v" src="${blobUrl}" controls autoplay playsinline></video><script>const v=document.getElementById('v');v.addEventListener('loadedmetadata',()=>{if(${Math.max(0, initialTime || 0)}>0.1)v.currentTime=${Math.max(0, initialTime || 0)};},{once:true});</script></body></html>`;
     const htmlBlob = new Blob([html], { type: 'text/html;charset=utf-8' });
     const viewerUrl = URL.createObjectURL(htmlBlob);
-    const win = window.open(viewerUrl, '_blank', 'noopener,width=1280,height=780');
+    const win = window.open(viewerUrl, '_blank', 'noopener,width=1280,height=760');
     if (!win) {
-      notify('O navegador bloqueou a nova janela. Libere pop-ups para este site.', 'warn');
+      URL.revokeObjectURL(viewerUrl);
+      if (!opts.url && blobUrl.startsWith('blob:')) URL.revokeObjectURL(blobUrl);
+      openVideoTheater({
+        url: opts.url,
+        title: opts.title,
+        resolution: opts.resolution,
+        fps: opts.fps,
+        sourceEl: opts.sourceEl,
+        mosaicLayout: opts.mosaicLayout,
+      });
+      return;
     }
+    getAllActiveVideos().forEach((v) => v.pause());
+    setPlaying(false);
     window.setTimeout(() => {
       URL.revokeObjectURL(viewerUrl);
-      if (!existingUrl) URL.revokeObjectURL(blobUrl);
+      if (!opts.url && blobUrl.startsWith('blob:')) URL.revokeObjectURL(blobUrl);
     }, 60_000);
   };
 
-  const requestVideoFullscreen = (el: HTMLElement | null) => {
+  const toggleTheaterNativeFullscreen = () => {
+    const el = theaterStageRef.current ?? theaterVideoRef.current;
     if (!el) return;
-    if (document.fullscreenElement === el) {
+    if (document.fullscreenElement) {
       void document.exitFullscreen?.().catch(() => undefined);
     } else {
       void el.requestFullscreen?.().catch(() => undefined);
@@ -833,16 +939,36 @@ export function ReplaysView({
                         )}
                         <button
                           type="button"
-                          onClick={() => requestVideoFullscreen(slotVideoRefs.current.get(slotNum) ?? null)}
+                          onClick={() =>
+                            openVideoTheater({
+                              url,
+                              title: rec.slotLabel ? `${rec.slotLabel} — ${rec.fileName}` : rec.fileName,
+                              resolution: rec.resolution,
+                              fps: rec.fps,
+                              sourceEl: slotVideoRefs.current.get(slotNum) ?? null,
+                              mosaicLayout: mosaicLayout ?? null,
+                              initialZoom: tileHasMosaic ? mosaicZoom : 'ALL',
+                            })
+                          }
                           className="rounded p-0.5 text-slate-300 hover:bg-slate-800 hover:text-white"
-                          title="Abrir em tela cheia"
+                          title="Expandir em tela grande"
                           aria-label={`Tela cheia ${rec.slotLabel || `Tela ${slotNum}`}`}
                         >
                           <Maximize2 className="w-3 h-3" />
                         </button>
                         <button
                           type="button"
-                          onClick={() => openVideoInNewWindow(rec, url)}
+                          onClick={() =>
+                            void openVideoInNewWindow({
+                              url,
+                              title: rec.slotLabel ? `${rec.slotLabel} — ${rec.fileName}` : rec.fileName,
+                              resolution: rec.resolution,
+                              fps: rec.fps,
+                              sourceEl: slotVideoRefs.current.get(slotNum) ?? null,
+                              mosaicLayout: mosaicLayout ?? null,
+                              blob: rec.blob,
+                            })
+                          }
                           className="rounded p-0.5 text-slate-300 hover:bg-slate-800 hover:text-white"
                           title="Abrir em nova janela (arrastar para outro monitor)"
                           aria-label={`Nova janela ${rec.slotLabel || `Tela ${slotNum}`}`}
@@ -851,7 +977,7 @@ export function ReplaysView({
                         </button>
                         <button
                           type="button"
-                          onClick={() => downloadVideoRecord(rec)}
+                          onClick={() => downloadVideoRecord(rec, url)}
                           className="rounded p-0.5 text-sky-400 hover:bg-slate-800"
                           title={`Baixar ${rec.fileName}`}
                           aria-label={`Baixar ${rec.slotLabel || `Tela ${slotNum}`}`}
@@ -952,28 +1078,56 @@ export function ReplaysView({
                 </div>
               )}
               <div className="w-full relative overflow-hidden rounded-lg bg-black">
-                {(primarySaved || primaryDesktop) && !activeManualFile && (
-                  <div className="absolute top-2 right-2 z-10 flex items-center gap-1 rounded-md bg-slate-950/80 border border-slate-700 px-1.5 py-1">
+                {nativeVideoSrc && (
+                  <div className="absolute top-2 right-2 z-10 flex items-center gap-1 rounded-md bg-slate-950/85 border border-slate-700 px-1.5 py-1">
                     <button
                       type="button"
-                      onClick={() => requestVideoFullscreen(videoRef.current)}
+                      onClick={() =>
+                        openVideoTheater({
+                          url: nativeVideoSrc,
+                          title:
+                            primarySaved?.slotLabel
+                              ? `${primarySaved.slotLabel} — ${primarySaved.fileName}`
+                              : primaryDesktop?.slotLabel
+                                ? `${primaryDesktop.slotLabel} — ${primaryDesktop.fileName}`
+                                : activeSourceLabel || 'Replay do trade',
+                          resolution: primarySaved?.resolution ?? primaryDesktop?.resolution,
+                          fps: primarySaved?.fps ?? primaryDesktop?.fps,
+                          sourceEl: videoRef.current,
+                          mosaicLayout: activeMosaicLayout,
+                          initialZoom: activeMosaicLayout ? mosaicZoom : 'ALL',
+                        })
+                      }
                       className="rounded p-1 text-slate-200 hover:bg-slate-800"
-                      title="Tela cheia"
+                      title="Expandir em tela grande"
                       aria-label="Tela cheia"
                     >
                       <Maximize2 className="w-3.5 h-3.5" />
                     </button>
-                    {primarySaved && (
-                      <button
-                        type="button"
-                        onClick={() => openVideoInNewWindow(primarySaved, nativeVideoSrc)}
-                        className="rounded p-1 text-slate-200 hover:bg-slate-800"
-                        title="Abrir em nova janela"
-                        aria-label="Abrir em nova janela"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void openVideoInNewWindow({
+                          url: nativeVideoSrc,
+                          title:
+                            primarySaved?.slotLabel
+                              ? `${primarySaved.slotLabel} — ${primarySaved.fileName}`
+                              : primaryDesktop?.slotLabel
+                                ? `${primaryDesktop.slotLabel} — ${primaryDesktop.fileName}`
+                                : activeSourceLabel || 'Replay do trade',
+                          resolution: primarySaved?.resolution ?? primaryDesktop?.resolution,
+                          fps: primarySaved?.fps ?? primaryDesktop?.fps,
+                          sourceEl: videoRef.current,
+                          mosaicLayout: activeMosaicLayout,
+                          blob: primarySaved?.blob ?? activeManualFile ?? activeFolderMatch?.file ?? null,
+                        })
+                      }
+                      className="rounded p-1 text-slate-200 hover:bg-slate-800"
+                      title="Abrir em nova janela (arrastar para outro monitor)"
+                      aria-label="Abrir em nova janela"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 )}
                 <video
@@ -1756,6 +1910,165 @@ export function ReplaysView({
           )}
         </div>
       </div>
+
+      {/* Theater full-viewport video lightbox modal */}
+      {theaterVideo && (
+        <div
+          data-testid="replay-theater-modal"
+          className="fixed inset-0 z-50 bg-black/92 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5"
+          onClick={() => setTheaterVideo(null)}
+        >
+          <div
+            ref={theaterStageRef}
+            className="w-[95vw] h-[90vh] max-w-[1760px] rounded-xl border border-slate-700 bg-[#0B0F17] flex flex-col overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 bg-slate-900/95 border-b border-slate-800">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="truncate text-xs sm:text-sm font-semibold text-slate-100" title={theaterVideo.title}>
+                  {theaterVideo.title}
+                </span>
+                {(theaterVideo.resolution || theaterVideo.fps) && (
+                  <span className="shrink-0 rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300">
+                    {theaterVideo.resolution || ''}
+                    {theaterVideo.fps ? `${theaterVideo.resolution ? ' · ' : ''}${theaterVideo.fps} fps` : ''}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {theaterVideo.mosaicLayout && theaterVideo.mosaicLayout.quadrants.length > 1 && (
+                  <div className="flex items-center gap-1 mr-1">
+                    <button
+                      type="button"
+                      onClick={() => setTheaterZoom('ALL')}
+                      className={`rounded px-2 py-1 text-[11px] font-semibold transition ${
+                        theaterZoom === 'ALL'
+                          ? 'bg-emerald-500 text-slate-950'
+                          : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                      }`}
+                    >
+                      Todas
+                    </button>
+                    {theaterVideo.mosaicLayout.quadrants.map((q) => (
+                      <button
+                        key={q.slot}
+                        type="button"
+                        onClick={() => setTheaterZoom(q.slot)}
+                        className={`rounded px-2 py-1 text-[11px] font-semibold transition ${
+                          theaterZoom === q.slot
+                            ? 'bg-sky-500 text-slate-950'
+                            : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                        }`}
+                      >
+                        {q.label || `T${q.slot}`}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex items-center gap-0.5 rounded-lg border border-slate-700 bg-slate-950 p-0.5">
+                  {[0.5, 1, 1.5, 2].map((s) => (
+                    <button
+                      key={s}
+                      type="button"
+                      onClick={() => {
+                        setTheaterSpeed(s);
+                        if (theaterVideoRef.current) theaterVideoRef.current.playbackRate = s;
+                      }}
+                      className={`rounded px-1.5 py-0.5 font-mono text-[11px] transition ${
+                        theaterSpeed === s
+                          ? 'bg-slate-700 text-white font-bold'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {s}x
+                    </button>
+                  ))}
+                </div>
+
+                {desktopMode && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const currentT = theaterVideoRef.current?.currentTime ?? theaterVideo.initialTime;
+                      void openVideoInNewWindow({
+                        url: theaterVideo.url,
+                        title: theaterVideo.title,
+                        resolution: theaterVideo.resolution,
+                        fps: theaterVideo.fps,
+                        sourceEl: theaterVideoRef.current,
+                        mosaicLayout: theaterVideo.mosaicLayout,
+                      }).then(() => {
+                        if (theaterVideoRef.current) theaterVideoRef.current.currentTime = currentT;
+                      });
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800"
+                    title="Abrir em janela separada para outro monitor"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    Nova janela
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={toggleTheaterNativeFullscreen}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800"
+                  title="Alternar tela cheia do monitor"
+                  aria-label="Alternar tela cheia do monitor"
+                >
+                  <Maximize2 className="w-3.5 h-3.5" />
+                  Tela cheia
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (document.fullscreenElement) {
+                      void document.exitFullscreen?.().catch(() => undefined);
+                    }
+                    setTheaterVideo(null);
+                  }}
+                  className="rounded-lg border border-slate-700 p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white"
+                  aria-label="Fechar player expandido"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 bg-black relative overflow-hidden flex items-center justify-center">
+              <video
+                key={theaterVideo.url}
+                ref={theaterVideoRef}
+                src={theaterVideo.url}
+                controls
+                autoPlay
+                playsInline
+                onLoadedMetadata={(e) => {
+                  const v = e.currentTarget;
+                  v.playbackRate = theaterSpeed;
+                  if (theaterVideo.initialTime > 0.1 && Number.isFinite(v.duration)) {
+                    v.currentTime = Math.min(v.duration, theaterVideo.initialTime);
+                  }
+                }}
+                style={
+                  theaterVideo.mosaicLayout && theaterZoom !== 'ALL'
+                    ? {
+                        transformOrigin: '0 0',
+                        transform: computeQuadrantZoomTransform(theaterVideo.mosaicLayout, theaterZoom).cssTransform,
+                      }
+                    : undefined
+                }
+                className={`w-full h-full bg-black transition-transform duration-150 ${
+                  theaterVideo.mosaicLayout && theaterZoom !== 'ALL' ? 'object-fill' : 'object-contain'
+                }`}
+              />
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Keyframe full-size preview modal */}
       {previewKeyframe && (

@@ -29,13 +29,13 @@ public static class Program
             }
 
             using var rtd = new ProfitRtdClient();
-            using var boleta = new BoletaWatcher(rtd);
             using var video = new NativeVideoEngine();
+            using var boleta = new BoletaWatcher(rtd, video);
             using var server = new LocalBridgeServer(rtd, boleta, video);
 
             rtd.Start();
-            boleta.Start();
             video.Start();
+            boleta.Start();
             server.Start();
 
             using var exitEvent = new ManualResetEventSlim(false);
