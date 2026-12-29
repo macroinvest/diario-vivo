@@ -188,6 +188,10 @@ public sealed class VideoStatusResponse
     public double ringBufferedSec { get; set; }
     public long ringRamKb { get; set; }
     public int activePins { get; set; }
+    public string? gpuName { get; set; }
+    public bool dedicatedGpu { get; set; }
+    public int activeEncoderCount { get; set; }
+    public bool gpuColorConvert { get; set; }
     public MosaicLayoutDto? layout { get; set; }
     public string? lastError { get; set; }
 }
@@ -240,7 +244,7 @@ public sealed class BundlePopEmptyResponse
 
 public static class EngineConstants
 {
-    public const string Version = "2.0.4";
+    public const string Version = "2.0.5";
     public const int Port = 8765;
     public const int Win11MinBuild = 22000;
 }

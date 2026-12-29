@@ -191,6 +191,8 @@ service cloud.firestore {
         data.emocional is string && data.emocional in ['BOM', 'NEUTRO', 'RUIM'] &&
         (!('dormiuBem' in data) || isBoolVal(data.dormiuBem)) &&
         (!('problemaRecente' in data) || isBoolVal(data.problemaRecente)) &&
+        (!('noticiaBoaRecente' in data) || isBoolVal(data.noticiaBoaRecente)) &&
+        (!('noticiaRuimRecente' in data) || isBoolVal(data.noticiaRuimRecente)) &&
         (!('nota' in data) || isStrLen(data.nota, 1000)) &&
         data.createdAt is timestamp;
     }
@@ -324,7 +326,7 @@ service cloud.firestore {
           isValidId(checkinId) &&
           isValidCheckin(incoming(), userId, checkinId) &&
           incoming().keys().hasAll(['ownerId', 'id', 'workspaceId', 'date', 'emocional', 'createdAt']) &&
-          incoming().keys().hasOnly(['ownerId', 'id', 'workspaceId', 'date', 'emocional', 'dormiuBem', 'problemaRecente', 'nota', 'createdAt']) &&
+          incoming().keys().hasOnly(['ownerId', 'id', 'workspaceId', 'date', 'emocional', 'dormiuBem', 'problemaRecente', 'noticiaBoaRecente', 'noticiaRuimRecente', 'nota', 'createdAt']) &&
           incoming().createdAt == request.time &&
           workspaceExists(userId, incoming().workspaceId);
         allow update: if false;

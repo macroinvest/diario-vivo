@@ -15,7 +15,7 @@ export const DEFAULT_BUNDLE_POP_URL = 'http://127.0.0.1:8765/bundle-pop';
 export const DEFAULT_BUNDLE_PROBE_URL = 'http://127.0.0.1:8765/bundle-probe';
 export const TURBO_IDLE_HZ = 30;
 export const TURBO_IN_POSITION_HZ = 90;
-export const CONNECTOR_VERSION = '2.0.4';
+export const CONNECTOR_VERSION = '2.0.5';
 
 export function computeTurboTargetHz(inPosition: boolean): number {
   return inPosition ? TURBO_IN_POSITION_HZ : TURBO_IDLE_HZ;

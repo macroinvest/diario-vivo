@@ -33,6 +33,10 @@ export interface NativeVideoStatusPayload {
   ringBufferedSec: number;
   ringRamKb: number;
   activePins: number;
+  gpuName: string | null;
+  dedicatedGpu: boolean;
+  activeEncoderCount: number;
+  gpuColorConvert: boolean;
   layout: MosaicVideoLayout | null;
   lastError: string | null;
 }
@@ -76,6 +80,10 @@ export function parseNativeVideoStatus(raw: unknown): NativeVideoStatusPayload |
     ringBufferedSec: Number.isFinite(Number(obj.ringBufferedSec)) ? Number(obj.ringBufferedSec) : 0,
     ringRamKb: Number.isFinite(Number(obj.ringRamKb)) ? Number(obj.ringRamKb) : 0,
     activePins: Number.isFinite(Number(obj.activePins)) ? Number(obj.activePins) : 0,
+    gpuName: typeof obj.gpuName === 'string' && obj.gpuName.trim() ? obj.gpuName.trim() : null,
+    dedicatedGpu: Boolean(obj.dedicatedGpu),
+    activeEncoderCount: Number.isFinite(Number(obj.activeEncoderCount)) ? Number(obj.activeEncoderCount) : 0,
+    gpuColorConvert: Boolean(obj.gpuColorConvert),
     layout: parseMosaicVideoLayout(obj.layout),
     lastError: typeof obj.lastError === 'string' && obj.lastError.trim() ? obj.lastError.trim() : null,
   };
@@ -210,5 +218,8 @@ export function formatNativeVideoBadge(status: NativeVideoStatusPayload | null):
     status.monitorCount > 1 && status.fps >= 20 && status.height >= 1000
       ? `${resTag}@${status.fps} + HD@10`
       : `${resTag}@${status.fps}`;
-  return `Vídeo Nativo ${status.monitorCount}t · ${multiTag} (${encMap[status.encoder]})`;
+  const gpuTag = status.dedicatedGpu
+    ? `GPU Dedicada · ${encMap[status.encoder]}`
+    : encMap[status.encoder];
+  return `Vídeo Nativo ${status.monitorCount}t · ${multiTag} (${gpuTag})`;
 }

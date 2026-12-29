@@ -13,25 +13,39 @@ public enum DxgiCaptureResult
 
 /// <summary>
 /// Zero-lag Windows DXGI Desktop Duplication (IDXGIOutputDuplication) screen capturer
-/// with automatic transparent fallback to ReusableGdiCapture on exotic monitors (RDP / USB DisplayLink).
+/// with GPU-accelerated D3D11 VideoProcessor BGRA->NV12 conversion & hardware scaling,
+/// plus automatic transparent fallback to CPU NV12 / GDI on exotic monitors (RDP / DisplayLink).
 /// - Zero DWM locks, zero yellow border on Win10 & Win11, zero mouse cursor hitching.
-/// - Returns Unchanged in ~0.01 ms when a monitor did not repaint (0 GPU copy, 0 CPU conversion).
-/// - Converts directly to crisp BT.709 NV12: 1:1 native pixel fidelity for Full HD (1920x1080)
-///   and center-aligned bilinear area-filtered downscale for HD (1280x720) so 1px Profit Pro fonts stay legible.
+/// - Returns Unchanged in ~0.01 ms when a monitor did not repaint (0 GPU copy, 0 CPU work).
+/// - Hardware GPU VideoProcessorBlt converts BGRA -> NV12 & downscales 1080p -> 720p in VRAM,
+///   cutting CPU conversion load to ~0% and slashing PCIe readback bandwidth by up to 83%.
 /// </summary>
 public sealed unsafe class DxgiScreenCapturer : IDisposable
 {
     private static readonly Guid IID_IDXGIFactory1 = new("770aae78-f26f-4dba-a829-253c83d1b387");
     private static readonly Guid IID_IDXGIOutput1 = new("00cddea8-939b-4b83-a340-a685226666cc");
     private static readonly Guid IID_ID3D11Texture2D = new("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
+    private static readonly Guid IID_ID3D11VideoDevice = new("10ec4d5b-975a-4689-b9e4-d0aac30fe333");
+    private static readonly Guid IID_ID3D11VideoContext = new("61f21c45-3c0e-4a74-9cea-67100d9ad5e4");
 
     private const uint D3D_DRIVER_TYPE_UNKNOWN = 0;
     private const uint D3D11_CREATE_DEVICE_BGRA_SUPPORT = 0x20;
+    private const uint D3D11_CREATE_DEVICE_VIDEO_SUPPORT = 0x800;
     private const uint D3D11_SDK_VERSION = 7;
+
     private const uint DXGI_FORMAT_B8G8R8A8_UNORM = 87;
+    private const uint DXGI_FORMAT_NV12 = 103;
+
+    private const uint D3D11_USAGE_DEFAULT = 0;
     private const uint D3D11_USAGE_STAGING = 3;
+    private const uint D3D11_BIND_RENDER_TARGET = 0x20;
     private const uint D3D11_CPU_ACCESS_READ = 0x20000;
     private const uint D3D11_MAP_READ = 1;
+
+    private const uint D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE = 0;
+    private const uint D3D11_VIDEO_USAGE_PLAYBACK_NORMAL = 0;
+    private const uint D3D11_VPIV_DIMENSION_TEXTURE2D = 1;
+    private const uint D3D11_VPOV_DIMENSION_TEXTURE2D = 1;
 
     private const int DXGI_ERROR_WAIT_TIMEOUT = unchecked((int)0x887A0027);
     private const int DXGI_ERROR_ACCESS_LOST = unchecked((int)0x887A0026);
@@ -70,6 +84,13 @@ public sealed unsafe class DxgiScreenCapturer : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    private struct DXGI_RATIONAL
+    {
+        public uint Numerator;
+        public uint Denominator;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     private struct D3D11_TEXTURE2D_DESC
     {
         public uint Width;
@@ -90,6 +111,53 @@ public sealed unsafe class DxgiScreenCapturer : IDisposable
         public nint pData;
         public uint RowPitch;
         public uint DepthPitch;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct D3D11_VIDEO_PROCESSOR_CONTENT_DESC
+    {
+        public uint InputFrameFormat;
+        public DXGI_RATIONAL InputFrameRate;
+        public uint InputWidth;
+        public uint InputHeight;
+        public DXGI_RATIONAL OutputFrameRate;
+        public uint OutputWidth;
+        public uint OutputHeight;
+        public uint Usage;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC
+    {
+        public uint FourCC;
+        public uint ViewDimension;
+        public uint MipSlice;
+        public uint ArraySlice;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC
+    {
+        public uint ViewDimension;
+        public uint MipSlice;
+        public uint FirstArraySlice;
+        public uint ArraySize;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct D3D11_VIDEO_PROCESSOR_STREAM
+    {
+        public int Enable;
+        public uint OutputIndex;
+        public uint InputFrameOrField;
+        public uint PastFrames;
+        public uint FutureFrames;
+        public nint ppPastSurfaces;
+        public nint pInputSurface;
+        public nint ppFutureSurfaces;
+        public nint ppPastSurfacesRight;
+        public nint pInputSurfaceRight;
+        public nint ppFutureSurfacesRight;
     }
 
     [DllImport("dxgi.dll")]
@@ -114,6 +182,22 @@ public sealed unsafe class DxgiScreenCapturer : IDisposable
     private nint _d3dDevice = nint.Zero;
     private nint _d3dContext = nint.Zero;
     private nint _duplication = nint.Zero;
+
+    // GPU Hardware VideoProcessor BGRA -> NV12 pipeline
+    private nint _videoDevice = nint.Zero;
+    private nint _videoContext = nint.Zero;
+    private nint _vpEnum = nint.Zero;
+    private nint _vp = nint.Zero;
+    private nint _bgraGpuTex = nint.Zero;
+    private nint _nv12GpuTex = nint.Zero;
+    private nint _nv12StagingTex = nint.Zero;
+    private nint _vpInputView = nint.Zero;
+    private nint _vpOutputView = nint.Zero;
+    private int _vpSrcW, _vpSrcH, _vpDstW, _vpDstH;
+    private uint _vpSrcFmt;
+    private bool _gpuVpDisabled;
+
+    // CPU fallback staging texture (only allocated if GPU VideoProcessor is unsupported)
     private nint _stagingTex = nint.Zero;
     private int _stagingW;
     private int _stagingH;
@@ -123,7 +207,7 @@ public sealed unsafe class DxgiScreenCapturer : IDisposable
     private long _nextDxgiRetryMs;
     private ulong _lastGdiSig;
 
-    // Cached bilinear lookup tables to avoid division in inner pixel loops
+    // Cached bilinear lookup tables for CPU fallback path
     private int _lutSrcW, _lutDstW, _lutSrcH, _lutDstH;
     private int[] _lutX0 = Array.Empty<int>();
     private int[] _lutX1 = Array.Empty<int>();
@@ -134,6 +218,7 @@ public sealed unsafe class DxgiScreenCapturer : IDisposable
 
     public MonitorDto Monitor => _monitor;
     public bool IsUsingDxgi => _dxgiReady;
+    public bool IsUsingGpuColorConvert => _dxgiReady && !_gpuVpDisabled && _vp != nint.Zero;
 
     public DxgiScreenCapturer(MonitorDto monitor)
     {
@@ -245,20 +330,56 @@ public sealed unsafe class DxgiScreenCapturer : IDisposable
             int srcH = (int)srcDesc.Height;
             if (srcW <= 0 || srcH <= 0) return DxgiCaptureResult.Failed;
 
+            // ID3D11DeviceContext::CopyResource (vtable slot 47)
+            var copyResource = (delegate* unmanaged[Stdcall]<nint, nint, nint, void>)GetVtableMethod(_d3dContext, 47);
+
+            // FAST PATH: Hardware GPU VideoProcessor BGRA -> NV12 + hardware scaling (0% CPU pixel loops!)
+            if (!_gpuVpDisabled && _videoDevice != nint.Zero && _videoContext != nint.Zero &&
+                EnsureGpuNv12Pipeline(srcW, srcH, dstW, dstH, srcDesc.Format))
+            {
+                // VRAM-to-VRAM copy (<0.05 ms), then release DXGI frame IMMEDIATELY so DWM is never held!
+                copyResource(_d3dContext, _bgraGpuTex, desktopTex);
+                releaseFrame(_duplication);
+                frameReleased = true;
+
+                var stream = new D3D11_VIDEO_PROCESSOR_STREAM
+                {
+                    Enable = 1,
+                    OutputIndex = 0,
+                    InputFrameOrField = 0,
+                    PastFrames = 0,
+                    FutureFrames = 0,
+                    pInputSurface = _vpInputView,
+                };
+
+                // ID3D11VideoContext::VideoProcessorBlt (vtable slot 53)
+                var vpBlt = (delegate* unmanaged[Stdcall]<nint, nint, nint, uint, uint, D3D11_VIDEO_PROCESSOR_STREAM*, int>)GetVtableMethod(_videoContext, 53);
+                int hrBlt = vpBlt(_videoContext, _vp, _vpOutputView, 0, 1, &stream);
+                if (hrBlt >= 0)
+                {
+                    copyResource(_d3dContext, _nv12StagingTex, _nv12GpuTex);
+                    if (ReadNv12StagingToBuffer(_nv12StagingTex, dstW, dstH, nv12Out))
+                    {
+                        return DxgiCaptureResult.NewFrame;
+                    }
+                }
+
+                // Driver rejected VideoProcessorBlt: cleanly disable GPU VP and use CPU staging on next frame
+                ReleaseGpuVpResources();
+                _gpuVpDisabled = true;
+                return DxgiCaptureResult.Failed;
+            }
+
+            // FALLBACK PATH: BGRA Staging + CPU BT.709 NV12 converter
             if (!EnsureStagingTexture(srcW, srcH, srcDesc.Format))
             {
                 return DxgiCaptureResult.Failed;
             }
 
-            // ID3D11DeviceContext::CopyResource (vtable slot 47) — fast GPU DMA copy (<0.3 ms)
-            var copyResource = (delegate* unmanaged[Stdcall]<nint, nint, nint, void>)GetVtableMethod(_d3dContext, 47);
             copyResource(_d3dContext, _stagingTex, desktopTex);
-
-            // Release the DXGI frame IMMEDIATELY before CPU mapping so DWM is never held!
             releaseFrame(_duplication);
             frameReleased = true;
 
-            // ID3D11DeviceContext::Map (slot 14) & Unmap (slot 15)
             var map = (delegate* unmanaged[Stdcall]<nint, nint, uint, uint, uint, D3D11_MAPPED_SUBRESOURCE*, int>)GetVtableMethod(_d3dContext, 14);
             var unmap = (delegate* unmanaged[Stdcall]<nint, nint, uint, void>)GetVtableMethod(_d3dContext, 15);
 
@@ -286,6 +407,212 @@ public sealed unsafe class DxgiScreenCapturer : IDisposable
             {
                 try { releaseFrame(_duplication); } catch { /* ignore */ }
             }
+        }
+    }
+
+    private bool ReadNv12StagingToBuffer(nint stagingTex, int dstW, int dstH, byte[] nv12Out)
+    {
+        // ID3D11DeviceContext::Map (slot 14) & Unmap (slot 15)
+        var map = (delegate* unmanaged[Stdcall]<nint, nint, uint, uint, uint, D3D11_MAPPED_SUBRESOURCE*, int>)GetVtableMethod(_d3dContext, 14);
+        var unmap = (delegate* unmanaged[Stdcall]<nint, nint, uint, void>)GetVtableMethod(_d3dContext, 15);
+
+        D3D11_MAPPED_SUBRESOURCE mapped = default;
+        if (map(_d3dContext, stagingTex, 0, D3D11_MAP_READ, 0, &mapped) < 0 || mapped.pData == nint.Zero)
+        {
+            return false;
+        }
+
+        try
+        {
+            int pitch = (int)mapped.RowPitch;
+            if (pitch < dstW) return false;
+
+            byte* srcBase = (byte*)mapped.pData;
+            int yPlaneBytes = dstW * dstH;
+            int uvRows = dstH >> 1;
+
+            fixed (byte* dstBase = nv12Out)
+            {
+                if (pitch == dstW)
+                {
+                    // Single contiguous DMA memcpy for both Y and UV planes!
+                    long totalBytes = (long)dstW * dstH * 3 / 2;
+                    Buffer.MemoryCopy(srcBase, dstBase, nv12Out.Length, totalBytes);
+                }
+                else
+                {
+                    for (int y = 0; y < dstH; y++)
+                    {
+                        Buffer.MemoryCopy(srcBase + (long)y * pitch, dstBase + (long)y * dstW, dstW, dstW);
+                    }
+                    byte* srcUv = srcBase + (long)dstH * pitch;
+                    byte* dstUv = dstBase + yPlaneBytes;
+                    for (int y = 0; y < uvRows; y++)
+                    {
+                        Buffer.MemoryCopy(srcUv + (long)y * pitch, dstUv + (long)y * dstW, dstW, dstW);
+                    }
+                }
+            }
+            return true;
+        }
+        finally
+        {
+            unmap(_d3dContext, stagingTex, 0);
+        }
+    }
+
+    private bool EnsureGpuNv12Pipeline(int srcW, int srcH, int dstW, int dstH, uint srcFormat)
+    {
+        uint fmt = srcFormat != 0 ? srcFormat : DXGI_FORMAT_B8G8R8A8_UNORM;
+        if (_vp != nint.Zero &&
+            _vpSrcW == srcW && _vpSrcH == srcH &&
+            _vpDstW == dstW && _vpDstH == dstH &&
+            _vpSrcFmt == fmt)
+        {
+            return true;
+        }
+
+        ReleaseGpuVpResources();
+
+        try
+        {
+            // ID3D11Device::CreateTexture2D (vtable slot 5)
+            var createTex = (delegate* unmanaged[Stdcall]<nint, D3D11_TEXTURE2D_DESC*, nint, out nint, int>)GetVtableMethod(_d3dDevice, 5);
+
+            // 1. Default GPU BGRA input texture (owned by us, compatible with CreateVideoProcessorInputView)
+            var bgraDesc = new D3D11_TEXTURE2D_DESC
+            {
+                Width = (uint)srcW,
+                Height = (uint)srcH,
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = fmt,
+                SampleDesc = new DXGI_SAMPLE_DESC { Count = 1, Quality = 0 },
+                Usage = D3D11_USAGE_DEFAULT,
+                BindFlags = D3D11_BIND_RENDER_TARGET,
+                CPUAccessFlags = 0,
+                MiscFlags = 0,
+            };
+            if (createTex(_d3dDevice, &bgraDesc, nint.Zero, out _bgraGpuTex) < 0 || _bgraGpuTex == nint.Zero)
+            {
+                ReleaseGpuVpResources();
+                _gpuVpDisabled = true;
+                return false;
+            }
+
+            // 2. Default GPU NV12 output texture (D3D11_BIND_RENDER_TARGET required for VideoProcessorOutputView)
+            var nv12GpuDesc = new D3D11_TEXTURE2D_DESC
+            {
+                Width = (uint)dstW,
+                Height = (uint)dstH,
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = DXGI_FORMAT_NV12,
+                SampleDesc = new DXGI_SAMPLE_DESC { Count = 1, Quality = 0 },
+                Usage = D3D11_USAGE_DEFAULT,
+                BindFlags = D3D11_BIND_RENDER_TARGET,
+                CPUAccessFlags = 0,
+                MiscFlags = 0,
+            };
+            if (createTex(_d3dDevice, &nv12GpuDesc, nint.Zero, out _nv12GpuTex) < 0 || _nv12GpuTex == nint.Zero)
+            {
+                ReleaseGpuVpResources();
+                _gpuVpDisabled = true;
+                return false;
+            }
+
+            // 3. Staging NV12 readback texture (62.5% to 83% smaller than BGRA staging!)
+            var nv12StageDesc = new D3D11_TEXTURE2D_DESC
+            {
+                Width = (uint)dstW,
+                Height = (uint)dstH,
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = DXGI_FORMAT_NV12,
+                SampleDesc = new DXGI_SAMPLE_DESC { Count = 1, Quality = 0 },
+                Usage = D3D11_USAGE_STAGING,
+                BindFlags = 0,
+                CPUAccessFlags = D3D11_CPU_ACCESS_READ,
+                MiscFlags = 0,
+            };
+            if (createTex(_d3dDevice, &nv12StageDesc, nint.Zero, out _nv12StagingTex) < 0 || _nv12StagingTex == nint.Zero)
+            {
+                ReleaseGpuVpResources();
+                _gpuVpDisabled = true;
+                return false;
+            }
+
+            // 4. ID3D11VideoDevice::CreateVideoProcessorEnumerator (vtable slot 10)
+            var contentDesc = new D3D11_VIDEO_PROCESSOR_CONTENT_DESC
+            {
+                InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputFrameRate = new DXGI_RATIONAL { Numerator = 30, Denominator = 1 },
+                InputWidth = (uint)srcW,
+                InputHeight = (uint)srcH,
+                OutputFrameRate = new DXGI_RATIONAL { Numerator = 30, Denominator = 1 },
+                OutputWidth = (uint)dstW,
+                OutputHeight = (uint)dstH,
+                Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+            };
+            var createVpEnum = (delegate* unmanaged[Stdcall]<nint, D3D11_VIDEO_PROCESSOR_CONTENT_DESC*, out nint, int>)GetVtableMethod(_videoDevice, 10);
+            if (createVpEnum(_videoDevice, &contentDesc, out _vpEnum) < 0 || _vpEnum == nint.Zero)
+            {
+                ReleaseGpuVpResources();
+                _gpuVpDisabled = true;
+                return false;
+            }
+
+            // 5. ID3D11VideoDevice::CreateVideoProcessor (vtable slot 4)
+            var createVp = (delegate* unmanaged[Stdcall]<nint, nint, uint, out nint, int>)GetVtableMethod(_videoDevice, 4);
+            if (createVp(_videoDevice, _vpEnum, 0, out _vp) < 0 || _vp == nint.Zero)
+            {
+                ReleaseGpuVpResources();
+                _gpuVpDisabled = true;
+                return false;
+            }
+
+            // 6. ID3D11VideoDevice::CreateVideoProcessorInputView (vtable slot 8)
+            var inViewDesc = new D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC
+            {
+                FourCC = 0,
+                ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D,
+                MipSlice = 0,
+                ArraySlice = 0,
+            };
+            var createInView = (delegate* unmanaged[Stdcall]<nint, nint, nint, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC*, out nint, int>)GetVtableMethod(_videoDevice, 8);
+            if (createInView(_videoDevice, _bgraGpuTex, _vpEnum, &inViewDesc, out _vpInputView) < 0 || _vpInputView == nint.Zero)
+            {
+                ReleaseGpuVpResources();
+                _gpuVpDisabled = true;
+                return false;
+            }
+
+            // 7. ID3D11VideoDevice::CreateVideoProcessorOutputView (vtable slot 9)
+            var outViewDesc = new D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC
+            {
+                ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D,
+                MipSlice = 0,
+            };
+            var createOutView = (delegate* unmanaged[Stdcall]<nint, nint, nint, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC*, out nint, int>)GetVtableMethod(_videoDevice, 9);
+            if (createOutView(_videoDevice, _nv12GpuTex, _vpEnum, &outViewDesc, out _vpOutputView) < 0 || _vpOutputView == nint.Zero)
+            {
+                ReleaseGpuVpResources();
+                _gpuVpDisabled = true;
+                return false;
+            }
+
+            _vpSrcW = srcW;
+            _vpSrcH = srcH;
+            _vpDstW = dstW;
+            _vpDstH = dstH;
+            _vpSrcFmt = fmt;
+            return true;
+        }
+        catch
+        {
+            ReleaseGpuVpResources();
+            _gpuVpDisabled = true;
+            return false;
         }
     }
 
@@ -354,17 +681,36 @@ public sealed unsafe class DxgiScreenCapturer : IDisposable
 
                             if (!coordMatch) continue;
 
+                            // Request VIDEO_SUPPORT for GPU VideoProcessor BGRA->NV12, falling back to BGRA_SUPPORT
                             int hrDev = D3D11CreateDevice(
                                 adapter,
                                 D3D_DRIVER_TYPE_UNKNOWN,
                                 nint.Zero,
-                                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
                                 null,
                                 0,
                                 D3D11_SDK_VERSION,
                                 out nint dev,
                                 out _,
                                 out nint ctx);
+
+                            if (hrDev < 0 || dev == nint.Zero || ctx == nint.Zero)
+                            {
+                                if (dev != nint.Zero) Marshal.Release(dev);
+                                if (ctx != nint.Zero) Marshal.Release(ctx);
+
+                                hrDev = D3D11CreateDevice(
+                                    adapter,
+                                    D3D_DRIVER_TYPE_UNKNOWN,
+                                    nint.Zero,
+                                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                    null,
+                                    0,
+                                    D3D11_SDK_VERSION,
+                                    out dev,
+                                    out _,
+                                    out ctx);
+                            }
 
                             if (hrDev < 0 || dev == nint.Zero || ctx == nint.Zero)
                             {
@@ -393,6 +739,8 @@ public sealed unsafe class DxgiScreenCapturer : IDisposable
                                     _d3dContext = ctx;
                                     _duplication = dupl;
                                     _dxgiReady = true;
+                                    _gpuVpDisabled = false;
+                                    TryQueryVideoInterfaces();
                                     return true;
                                 }
                                 if (dupl != nint.Zero) Marshal.Release(dupl);
@@ -430,6 +778,37 @@ public sealed unsafe class DxgiScreenCapturer : IDisposable
         return false;
     }
 
+    private void TryQueryVideoInterfaces()
+    {
+        if (_d3dDevice == nint.Zero || _d3dContext == nint.Zero) return;
+        try
+        {
+            Guid vdIid = IID_ID3D11VideoDevice;
+            var qiDev = (delegate* unmanaged[Stdcall]<nint, Guid*, out nint, int>)GetVtableMethod(_d3dDevice, 0);
+            if (qiDev(_d3dDevice, &vdIid, out nint vd) < 0 || vd == nint.Zero)
+            {
+                _gpuVpDisabled = true;
+                return;
+            }
+
+            Guid vcIid = IID_ID3D11VideoContext;
+            var qiCtx = (delegate* unmanaged[Stdcall]<nint, Guid*, out nint, int>)GetVtableMethod(_d3dContext, 0);
+            if (qiCtx(_d3dContext, &vcIid, out nint vc) < 0 || vc == nint.Zero)
+            {
+                Marshal.Release(vd);
+                _gpuVpDisabled = true;
+                return;
+            }
+
+            _videoDevice = vd;
+            _videoContext = vc;
+        }
+        catch
+        {
+            _gpuVpDisabled = true;
+        }
+    }
+
     private bool EnsureStagingTexture(int width, int height, uint format)
     {
         if (_stagingTex != nint.Zero && _stagingW == width && _stagingH == height) return true;
@@ -465,11 +844,6 @@ public sealed unsafe class DxgiScreenCapturer : IDisposable
         return true;
     }
 
-    /// <summary>
-    /// Converts BGRA pixels to studio-range BT.709 NV12:
-    /// - Fast 2x2 block-unrolled native 1:1 path when src == dst (Full HD 1920x1080 Boleta — 100% razor sharp!).
-    /// - Center-aligned bilinear area-filtered downscale when resizing (e.g., 1920x1080 -> 1280x720 HD) so 1px Profit text stays readable.
-    /// </summary>
     private void ConvertBgraToNv12(byte* src, int srcPitch, int srcW, int srcH, int dstW, int dstH, byte[] nv12Out)
     {
         if (srcW == dstW && srcH == dstH)
@@ -507,13 +881,11 @@ public sealed unsafe class DxgiScreenCapturer : IDisposable
                     int b10 = sRow1[ox0];     int g10 = sRow1[ox0 + 1]; int r10 = sRow1[ox0 + 2];
                     int b11 = sRow1[ox1];     int g11 = sRow1[ox1 + 1]; int r11 = sRow1[ox1 + 2];
 
-                    // BT.709 studio-range Y (16..235)
                     yRow0[x]     = (byte)(((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16);
                     yRow0[x + 1] = (byte)(((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16);
                     yRow1[x]     = (byte)(((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16);
                     yRow1[x + 1] = (byte)(((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16);
 
-                    // 2x2 averaged chroma for crisp red/green numbers on dark backgrounds
                     int rAvg = (r00 + r01 + r10 + r11 + 2) >> 2;
                     int gAvg = (g00 + g01 + g10 + g11 + 2) >> 2;
                     int bAvg = (b00 + b01 + b10 + b11 + 2) >> 2;
@@ -624,9 +996,28 @@ public sealed unsafe class DxgiScreenCapturer : IDisposable
         return Marshal.ReadIntPtr(vtable, slot * nint.Size);
     }
 
+    private void ReleaseGpuVpResources()
+    {
+        if (_vpOutputView != nint.Zero) { Marshal.Release(_vpOutputView); _vpOutputView = nint.Zero; }
+        if (_vpInputView != nint.Zero) { Marshal.Release(_vpInputView); _vpInputView = nint.Zero; }
+        if (_vp != nint.Zero) { Marshal.Release(_vp); _vp = nint.Zero; }
+        if (_vpEnum != nint.Zero) { Marshal.Release(_vpEnum); _vpEnum = nint.Zero; }
+        if (_nv12StagingTex != nint.Zero) { Marshal.Release(_nv12StagingTex); _nv12StagingTex = nint.Zero; }
+        if (_nv12GpuTex != nint.Zero) { Marshal.Release(_nv12GpuTex); _nv12GpuTex = nint.Zero; }
+        if (_bgraGpuTex != nint.Zero) { Marshal.Release(_bgraGpuTex); _bgraGpuTex = nint.Zero; }
+        _vpSrcW = 0;
+        _vpSrcH = 0;
+        _vpDstW = 0;
+        _vpDstH = 0;
+        _vpSrcFmt = 0;
+    }
+
     private void ReleaseDxgi()
     {
         _dxgiReady = false;
+        ReleaseGpuVpResources();
+        if (_videoContext != nint.Zero) { Marshal.Release(_videoContext); _videoContext = nint.Zero; }
+        if (_videoDevice != nint.Zero) { Marshal.Release(_videoDevice); _videoDevice = nint.Zero; }
         if (_stagingTex != nint.Zero) { Marshal.Release(_stagingTex); _stagingTex = nint.Zero; }
         if (_duplication != nint.Zero) { Marshal.Release(_duplication); _duplication = nint.Zero; }
         if (_d3dContext != nint.Zero) { Marshal.Release(_d3dContext); _d3dContext = nint.Zero; }

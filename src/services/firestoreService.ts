@@ -513,6 +513,8 @@ export async function createCheckin(
       emocional: checkin.emocional,
       dormiuBem: Boolean(checkin.dormiuBem),
       problemaRecente: Boolean(checkin.problemaRecente),
+      noticiaBoaRecente: Boolean(checkin.noticiaBoaRecente),
+      noticiaRuimRecente: Boolean(checkin.noticiaRuimRecente),
       nota: (checkin.nota || '').slice(0, 1000),
       createdAt: serverTimestamp(),
     }));

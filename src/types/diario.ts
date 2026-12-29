@@ -280,6 +280,8 @@ export interface Checkin {
   emocional: EmotionalState;
   dormiuBem?: boolean;
   problemaRecente?: boolean;
+  noticiaBoaRecente?: boolean;
+  noticiaRuimRecente?: boolean;
   nota?: string;
   createdAt?: unknown;
 }

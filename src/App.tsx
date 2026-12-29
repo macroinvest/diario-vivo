@@ -680,7 +680,7 @@ function DiarioVivoShell() {
                   aria-label="Workspace ativo"
                   value={activeWsId}
                   onChange={(e) => void handleSwitchWorkspace(e.target.value)}
-                  className="mt-0.5 text-[11px] font-medium text-slate-500 dark:text-slate-400 bg-transparent border-0 p-0 focus:ring-0 cursor-pointer max-w-[190px] truncate"
+                  className="mt-0.5 text-[11px] leading-normal font-medium text-slate-500 dark:text-slate-400 bg-transparent border-0 py-0.5 px-0 focus:ring-0 cursor-pointer max-w-[190px] truncate"
                 >
                   {workspaces.map((ws) => (
                     <option key={ws.id} value={ws.id} className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100">
@@ -693,7 +693,7 @@ function DiarioVivoShell() {
           </div>
 
           {/* Zone 2: Horizontal Primary Navigation (desktop) */}
-          <nav className="hidden xl:flex items-center gap-1 overflow-x-auto">
+          <nav className="hidden lg:flex items-center gap-0.5 xl:gap-1 overflow-x-auto">
             {NAV_TABS.map((item) => {
               const Icon = item.icon;
               const active = tab === item.id;
@@ -703,7 +703,7 @@ function DiarioVivoShell() {
                   type="button"
                   title={`${item.label} (${item.shortcut})`}
                   onClick={() => setTab(item.id)}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition ${
+                  className={`inline-flex items-center gap-1.5 px-2.5 xl:px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition ${
                     active
                       ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                       : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/70'
@@ -757,7 +757,7 @@ function DiarioVivoShell() {
         </div>
 
         {/* Mobile / tablet horizontal nav strip */}
-        <div className="xl:hidden border-t border-slate-200 dark:border-slate-800/80 overflow-x-auto">
+        <div className="lg:hidden border-t border-slate-200 dark:border-slate-800/80 overflow-x-auto">
           <div className="flex items-center gap-1 px-3 py-1.5 min-w-max">
             {NAV_TABS.map((item) => {
               const Icon = item.icon;

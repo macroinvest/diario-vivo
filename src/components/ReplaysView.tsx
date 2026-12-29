@@ -111,7 +111,7 @@ export function ReplaysView({
   const [folderName, setFolderName] = useState('');
   const [savedVideoIds, setSavedVideoIds] = useState<Set<string>>(() => new Set());
   const [savedVideos, setSavedVideos] = useState<SavedVideoRecord[]>([]);
-  const [slotUrls, setSlotUrls] = useState<Array<{ rec: SavedVideoRecord; url: string }>>([]);
+  const [slotUrls, setSlotUrls] = useState<Array<{ rec: SavedVideoRecord; url: string; mosaicLayout?: MosaicVideoLayout | null }>>([]);
   const [localObjectUrl, setLocalObjectUrl] = useState<string | null>(null);
   const desktopMode = isDesktopApp();
   const [desktopReplays, setDesktopReplays] = useState<DesktopReplayFileRecord[]>([]);
@@ -280,6 +280,7 @@ export function ReplaysView({
           blob: new Blob(),
         } as SavedVideoRecord,
         url: d.replayUrl,
+        mosaicLayout: d.mosaicLayout ?? null,
       }));
       setSlotUrls(mapped);
       setPlaying(false);
@@ -287,7 +288,7 @@ export function ReplaysView({
       setDuration(0);
       return;
     }
-    const created = savedVideos.map((rec) => ({ rec, url: URL.createObjectURL(rec.blob) }));
+    const created = savedVideos.map((rec) => ({ rec, url: URL.createObjectURL(rec.blob), mosaicLayout: null }));
     setSlotUrls(created);
     setPlaying(false);
     setCurTime(0);
@@ -779,9 +780,13 @@ export function ReplaysView({
             />
           ) : isMultiSaved && slotUrls.length > 0 ? (
             <div className="w-full grid grid-cols-1 sm:grid-cols-2 gap-2">
-              {slotUrls.map(({ rec, url }) => {
+              {slotUrls.map(({ rec, url, mosaicLayout }) => {
                 const slotNum = rec.slot ?? 1;
                 const isPrimaryTile = Boolean(rec.isPrimary) || rec === primarySaved;
+                const tileHasMosaic = Boolean(mosaicLayout && mosaicLayout.quadrants.length > 1);
+                const tileTransform = tileHasMosaic
+                  ? computeQuadrantZoomTransform(mosaicLayout ?? null, mosaicZoom)
+                  : null;
                 return (
                   <div
                     key={rec.opId}
@@ -797,6 +802,35 @@ export function ReplaysView({
                         )}
                       </span>
                       <div className="flex items-center gap-1 shrink-0">
+                        {tileHasMosaic && mosaicLayout && (
+                          <div className="flex items-center gap-0.5 mr-1">
+                            <button
+                              type="button"
+                              onClick={() => setMosaicZoom('ALL')}
+                              className={`rounded px-1.5 py-0.5 text-[9px] font-semibold transition ${
+                                mosaicZoom === 'ALL'
+                                  ? 'bg-emerald-500 text-slate-950'
+                                  : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                              }`}
+                            >
+                              Todas
+                            </button>
+                            {mosaicLayout.quadrants.map((q) => (
+                              <button
+                                key={q.slot}
+                                type="button"
+                                onClick={() => setMosaicZoom(q.slot)}
+                                className={`rounded px-1.5 py-0.5 text-[9px] font-semibold transition ${
+                                  mosaicZoom === q.slot
+                                    ? 'bg-sky-500 text-slate-950'
+                                    : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                                }`}
+                              >
+                                T{q.slot}
+                              </button>
+                            ))}
+                          </div>
+                        )}
                         <button
                           type="button"
                           onClick={() => requestVideoFullscreen(slotVideoRefs.current.get(slotNum) ?? null)}
@@ -826,42 +860,54 @@ export function ReplaysView({
                         </button>
                       </div>
                     </div>
-                    <video
-                      ref={(el) => {
-                        if (el) slotVideoRefs.current.set(slotNum, el);
-                        else slotVideoRefs.current.delete(slotNum);
-                      }}
-                      src={url}
-                      muted={!isPrimaryTile}
-                      playsInline
-                      onClick={togglePlay}
-                      onTimeUpdate={(e) => {
-                        if (!isPrimaryTile) return;
-                        const t = e.currentTarget.currentTime;
-                        setCurTime(t);
-                        syncSecondaryToMaster(t);
-                      }}
-                      onLoadedMetadata={(e) => {
-                        const v = e.currentTarget;
-                        v.playbackRate = speed;
-                        if (isPrimaryTile && Number.isFinite(v.duration)) {
-                          setDuration(v.duration);
+                    <div className="w-full aspect-video overflow-hidden bg-black relative">
+                      <video
+                        ref={(el) => {
+                          if (el) slotVideoRefs.current.set(slotNum, el);
+                          else slotVideoRefs.current.delete(slotNum);
+                        }}
+                        src={url}
+                        muted={!isPrimaryTile}
+                        playsInline
+                        onClick={togglePlay}
+                        onTimeUpdate={(e) => {
+                          if (!isPrimaryTile) return;
+                          const t = e.currentTarget.currentTime;
+                          setCurTime(t);
+                          syncSecondaryToMaster(t);
+                        }}
+                        onLoadedMetadata={(e) => {
+                          const v = e.currentTarget;
+                          v.playbackRate = speed;
+                          if (isPrimaryTile && Number.isFinite(v.duration)) {
+                            setDuration(v.duration);
+                          }
+                        }}
+                        onDurationChange={(e) => {
+                          const v = e.currentTarget;
+                          if (isPrimaryTile && Number.isFinite(v.duration)) {
+                            setDuration(v.duration);
+                          }
+                        }}
+                        onEnded={() => {
+                          if (isPrimaryTile) {
+                            getAllActiveVideos().forEach((v) => v.pause());
+                            setPlaying(false);
+                          }
+                        }}
+                        style={
+                          tileTransform && mosaicZoom !== 'ALL'
+                            ? {
+                                transform: tileTransform.cssTransform,
+                                transformOrigin: '0 0',
+                              }
+                            : undefined
                         }
-                      }}
-                      onDurationChange={(e) => {
-                        const v = e.currentTarget;
-                        if (isPrimaryTile && Number.isFinite(v.duration)) {
-                          setDuration(v.duration);
-                        }
-                      }}
-                      onEnded={() => {
-                        if (isPrimaryTile) {
-                          getAllActiveVideos().forEach((v) => v.pause());
-                          setPlaying(false);
-                        }
-                      }}
-                      className="w-full aspect-video object-contain bg-black cursor-pointer"
-                    />
+                        className={`w-full h-full bg-black cursor-pointer transition-transform duration-150 ${
+                          tileTransform && mosaicZoom !== 'ALL' ? 'object-fill' : 'object-contain'
+                        }`}
+                      />
+                    </div>
                   </div>
                 );
               })}

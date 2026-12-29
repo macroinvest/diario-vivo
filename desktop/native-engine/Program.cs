@@ -14,8 +14,10 @@ public static class Program
     {
         try
         {
-            // Per-Monitor DPI Awareness V2 + Below-Normal priority so Profit Pro and mouse input always win scheduling
+            // Per-Monitor DPI Awareness V2 + Below-Normal priority + upper-core CPU affinity
+            // so Profit Pro UI and mouse input always keep lower P-cores 100% free
             Win32Native.SetProcessDpiAwarenessContext(Win32Native.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            Win32Native.ApplyBackgroundCpuAffinity();
             try
             {
                 using var proc = Process.GetCurrentProcess();

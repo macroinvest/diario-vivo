@@ -395,38 +395,38 @@ export function RoiEditorModal({
 
   const activeMeta = ROI_KIND_META[selectedKind];
   const quickSuggestions = QUICK_LABELS[selectedKind] ?? [];
-  const labelFontSize = zoom >= 3 ? '12px' : zoom >= 2 ? '11px' : '10px';
+  const labelFontSize = zoom >= 3 ? '15px' : zoom >= 2 ? '14px' : '13px';
   const boletaCount = BOLETA_ROI_KINDS.filter((k) => rois.some((r) => r.kind === k)).length;
   const hasUltimo = rois.some((r) => r.kind === 'ultimo');
-  const hasRelatorioOps = rois.some((r) => r.kind === 'relatorio_ops');
+  const visibleOptionalKinds = OPTIONAL_OCR_ROI_KINDS.filter((k) => k !== 'relatorio_ops');
 
   return (
     <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-[2px] flex items-center justify-center p-2 sm:p-3">
-      <div className="w-[97vw] max-w-[1680px] h-[94vh] rounded-2xl border border-slate-700 bg-[#0F141C] text-slate-100 shadow-2xl overflow-hidden flex flex-col">
+      <div className="w-[97vw] max-w-[1680px] h-[94vh] rounded-2xl border border-slate-700 bg-[#0F141C] text-slate-100 shadow-2xl overflow-hidden flex flex-col font-sans">
         {/* Header */}
-        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-slate-800 shrink-0">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-slate-800 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <Crosshair className="w-4 h-4 text-emerald-400 shrink-0" />
             <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <h3 className="text-sm font-bold truncate">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h3 className="text-base font-bold truncate">
                   Olho do Sensor (ROI) — Tela {slotConfig.slot}: {name || slotConfig.name}
                 </h3>
                 {workspaceName && (
                   <span
-                    className="inline-flex items-center rounded-md border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-sky-200 shrink-0"
+                    className="inline-flex items-center rounded-md border border-sky-500/40 bg-sky-500/15 px-2.5 py-0.5 text-xs font-bold uppercase tracking-wide text-sky-200 shrink-0"
                     title="As máscaras salvas pertencem a este workspace"
                   >
                     Workspace: {workspaceName}
                   </span>
                 )}
                 {snapshot && (
-                  <span className="text-[10px] font-mono font-normal text-slate-400">
+                  <span className="text-xs font-semibold tabular-nums text-slate-300">
                     {snapshot.width}×{snapshot.height} nativo
                   </span>
                 )}
               </div>
-              <p className="text-[11px] text-slate-400">
+              <p className="text-xs text-slate-300 mt-0.5">
                 Use a <strong>roda do mouse</strong> ou os botões de zoom para ampliar a boleta até <strong>600%</strong>. Segure <strong>Espaço</strong> (ou ative <strong>Mover</strong>) para arrastar a imagem.
               </p>
             </div>
@@ -437,9 +437,9 @@ export function RoiEditorModal({
               <button
                 type="button"
                 onClick={refreshSnapshot}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-2.5 py-1.5 text-[11px] font-semibold text-slate-200 hover:bg-slate-800"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-3 py-1.5 text-xs font-semibold text-slate-100 hover:bg-slate-800"
               >
-                <RefreshCw className="w-3 h-3" />
+                <RefreshCw className="w-3.5 h-3.5" />
                 Capturar novo frame
               </button>
             )}
@@ -458,10 +458,10 @@ export function RoiEditorModal({
           {/* Left: Zoomable Full-Resolution Canvas */}
           <div className="lg:col-span-9 min-h-0 flex flex-col bg-[#070A0F]">
             {/* Top Toolbar: Sensor Types + Zoom/Pan Controls */}
-            <div className="flex flex-col gap-1.5 px-3 py-2 border-b border-slate-800/80 bg-[#0B0F16] shrink-0">
+            <div className="flex flex-col gap-2 px-3.5 py-2.5 border-b border-slate-800/80 bg-[#0B0F16] shrink-0">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-1">
-                  <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-400 mr-1">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-xs font-bold uppercase tracking-wide text-emerald-400 mr-1">
                     OCR 0-Token:
                   </span>
                   {BOLETA_ROI_KINDS.map((k) => {
@@ -478,22 +478,22 @@ export function RoiEditorModal({
                           setMoveGroupTool(false);
                         }}
                         title={m.description}
-                        className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition ${
+                        className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-semibold transition ${
                           active && !panTool && !moveGroupTool
                             ? 'text-white border-white/70 shadow-sm'
                             : exists
                               ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200 hover:border-emerald-400'
-                              : 'border-slate-700/80 text-slate-300 hover:border-slate-500'
+                              : 'border-slate-700/80 text-slate-200 hover:border-slate-500'
                         }`}
                         style={active && !panTool && !moveGroupTool ? { backgroundColor: m.badgeBg } : undefined}
                       >
-                        {exists ? <CheckCircle2 className="w-3 h-3" /> : <Plus className="w-3 h-3" />}
+                        {exists ? <CheckCircle2 className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
                         {m.shortLabel}
                       </button>
                     );
                   })}
                   <span className="text-slate-700 mx-0.5 hidden sm:inline">·</span>
-                  {OPTIONAL_OCR_ROI_KINDS.map((k) => {
+                  {visibleOptionalKinds.map((k) => {
                     const m = ROI_KIND_META[k];
                     const active = selectedKind === k;
                     const exists = rois.some((r) => r.kind === k);
@@ -507,16 +507,16 @@ export function RoiEditorModal({
                           setMoveGroupTool(false);
                         }}
                         title={m.description}
-                        className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition ${
+                        className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-semibold transition ${
                           active && !panTool && !moveGroupTool
                             ? 'text-white border-white/70 shadow-sm'
                             : exists
                               ? 'border-pink-500/50 bg-pink-500/15 text-pink-200 hover:border-pink-400'
-                              : 'border-dashed border-pink-500/45 text-pink-200/80 hover:border-pink-400 hover:text-pink-100'
+                              : 'border-dashed border-pink-500/45 text-pink-200/90 hover:border-pink-400 hover:text-pink-100'
                         }`}
                         style={active && !panTool && !moveGroupTool ? { backgroundColor: m.badgeBg } : undefined}
                       >
-                        {exists ? <CheckCircle2 className="w-3 h-3" /> : <Plus className="w-3 h-3" />}
+                        {exists ? <CheckCircle2 className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
                         {m.shortLabel}
                       </button>
                     );
@@ -530,19 +530,19 @@ export function RoiEditorModal({
                       setMoveGroupTool(false);
                     }}
                     title={ROI_KIND_META.privacidade.description}
-                    className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition ${
+                    className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-semibold transition ${
                       selectedKind === 'privacidade' && !panTool && !moveGroupTool
                         ? 'text-white border-white/60 shadow-sm'
-                        : 'border-slate-700/70 text-slate-300 hover:text-white hover:border-slate-500'
+                        : 'border-slate-700/70 text-slate-200 hover:text-white hover:border-slate-500'
                     }`}
                     style={selectedKind === 'privacidade' && !panTool && !moveGroupTool ? { backgroundColor: ROI_KIND_META.privacidade.badgeBg } : undefined}
                   >
-                    <EyeOff className="w-3 h-3" />
+                    <EyeOff className="w-3.5 h-3.5" />
                     {ROI_KIND_META.privacidade.shortLabel}
                   </button>
                 </div>
 
-              <div className="flex flex-wrap items-center gap-1">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => {
@@ -553,13 +553,13 @@ export function RoiEditorModal({
                     });
                   }}
                   title="Mover / arrastar a imagem ampliada (ou segure Espaço)"
-                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition ${
+                  className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-semibold transition ${
                     activePan
                       ? 'border-amber-400 bg-amber-500/20 text-amber-200'
-                      : 'border-slate-700/80 text-slate-300 hover:border-slate-500'
+                      : 'border-slate-700/80 text-slate-200 hover:border-slate-500'
                   }`}
                 >
-                  <Hand className="w-3 h-3" />
+                  <Hand className="w-3.5 h-3.5" />
                   Mover
                 </button>
                 <button
@@ -573,52 +573,52 @@ export function RoiEditorModal({
                     });
                   }}
                   title="Arrastar todas as caixas da boleta (QTD, MED, BID, RA, RD) juntas"
-                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition disabled:opacity-40 ${
+                  className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-semibold transition disabled:opacity-40 ${
                     activeGroupDrag
                       ? 'border-sky-400 bg-sky-500/20 text-sky-200'
-                      : 'border-slate-700/80 text-slate-300 hover:border-sky-400/60 hover:text-white'
+                      : 'border-slate-700/80 text-slate-200 hover:border-sky-400/60 hover:text-white'
                   }`}
                 >
-                  <Move className="w-3 h-3 text-sky-400" />
+                  <Move className="w-3.5 h-3.5 text-sky-400" />
                   {activeGroupDrag ? 'Parar bloco' : 'Arrastar bloco'}
                 </button>
                 {boletaCount > 0 && (
-                  <div className="flex items-center rounded border border-slate-700 bg-slate-900 overflow-hidden mr-1">
+                  <div className="flex items-center rounded-md border border-slate-700 bg-slate-900 overflow-hidden mr-1">
                     <button
                       type="button"
                       aria-label="Mover bloco para esquerda"
                       title="Ajuste fino: esquerda"
                       onClick={() => nudgeBoletaBlock(-0.002, 0)}
-                      className="p-1 text-slate-300 hover:bg-slate-800"
+                      className="p-1.5 text-slate-200 hover:bg-slate-800"
                     >
-                      <ArrowLeft className="w-3 h-3" />
+                      <ArrowLeft className="w-3.5 h-3.5" />
                     </button>
                     <button
                       type="button"
                       aria-label="Mover bloco para cima"
                       title="Ajuste fino: cima"
                       onClick={() => nudgeBoletaBlock(0, -0.002)}
-                      className="p-1 text-slate-300 hover:bg-slate-800"
+                      className="p-1.5 text-slate-200 hover:bg-slate-800"
                     >
-                      <ArrowUp className="w-3 h-3" />
+                      <ArrowUp className="w-3.5 h-3.5" />
                     </button>
                     <button
                       type="button"
                       aria-label="Mover bloco para baixo"
                       title="Ajuste fino: baixo"
                       onClick={() => nudgeBoletaBlock(0, 0.002)}
-                      className="p-1 text-slate-300 hover:bg-slate-800"
+                      className="p-1.5 text-slate-200 hover:bg-slate-800"
                     >
-                      <ArrowDown className="w-3 h-3" />
+                      <ArrowDown className="w-3.5 h-3.5" />
                     </button>
                     <button
                       type="button"
                       aria-label="Mover bloco para direita"
                       title="Ajuste fino: direita"
                       onClick={() => nudgeBoletaBlock(0.002, 0)}
-                      className="p-1 text-slate-300 hover:bg-slate-800"
+                      className="p-1.5 text-slate-200 hover:bg-slate-800"
                     >
-                      <ArrowRight className="w-3 h-3" />
+                      <ArrowRight className="w-3.5 h-3.5" />
                     </button>
                   </div>
                 )}
@@ -627,20 +627,20 @@ export function RoiEditorModal({
                   onClick={() => applyZoom(zoom / 1.35)}
                   disabled={zoom <= 1}
                   title="Diminuir zoom"
-                  className="rounded border border-slate-700 p-1 text-slate-300 hover:bg-slate-800 disabled:opacity-40"
+                  className="rounded-md border border-slate-700 p-1.5 text-slate-200 hover:bg-slate-800 disabled:opacity-40"
                 >
-                  <ZoomOut className="w-3.5 h-3.5" />
+                  <ZoomOut className="w-4 h-4" />
                 </button>
-                <div className="flex items-center rounded border border-slate-700 bg-slate-900 overflow-hidden">
+                <div className="flex items-center rounded-md border border-slate-700 bg-slate-900 overflow-hidden">
                   {ZOOM_STEPS.map((z) => (
                     <button
                       key={z}
                       type="button"
                       onClick={() => applyZoom(z)}
-                      className={`px-1.5 py-1 text-[10px] font-mono font-semibold transition ${
+                      className={`px-2.5 py-1.5 text-xs sm:text-[13px] font-sans font-bold tabular-nums transition ${
                         Math.abs(zoom - z) < 0.08
                           ? 'bg-emerald-500 text-slate-950'
-                          : 'text-slate-300 hover:bg-slate-800'
+                          : 'text-slate-100 hover:bg-slate-800'
                       }`}
                     >
                       {z === 1 ? '100%' : `${Math.round(z * 100)}%`}
@@ -652,17 +652,17 @@ export function RoiEditorModal({
                   onClick={() => applyZoom(zoom * 1.35)}
                   disabled={zoom >= 6}
                   title="Aumentar zoom"
-                  className="rounded border border-slate-700 p-1 text-slate-300 hover:bg-slate-800 disabled:opacity-40"
+                  className="rounded-md border border-slate-700 p-1.5 text-slate-200 hover:bg-slate-800 disabled:opacity-40"
                 >
-                  <ZoomIn className="w-3.5 h-3.5" />
+                  <ZoomIn className="w-4 h-4" />
                 </button>
                 <button
                   type="button"
                   onClick={() => applyZoom(1)}
                   title="Ajustar tela inteira"
-                  className="rounded border border-slate-700 p-1 text-slate-300 hover:bg-slate-800 ml-0.5"
+                  className="rounded-md border border-slate-700 p-1.5 text-slate-200 hover:bg-slate-800 ml-0.5"
                 >
-                  <Maximize2 className="w-3.5 h-3.5" />
+                  <Maximize2 className="w-4 h-4" />
                 </button>
               </div>
               </div>
@@ -740,7 +740,7 @@ export function RoiEditorModal({
                       }}
                     >
                       <span
-                        className="absolute -top-5 left-0 rounded-t px-1.5 py-0.5 font-bold text-white whitespace-nowrap shadow"
+                        className="absolute -top-6 left-0 rounded-t px-2 py-0.5 font-sans font-bold tracking-tight text-white whitespace-nowrap shadow-md"
                         style={{ backgroundColor: m.badgeBg, fontSize: labelFontSize }}
                       >
                         {m.shortLabel}: {r.label}
@@ -766,7 +766,7 @@ export function RoiEditorModal({
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-t border-slate-800/80 text-[11px] text-slate-400 shrink-0">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 border-t border-slate-800/80 text-xs text-slate-300 shrink-0">
               <span>
                 {activePan ? (
                   <>
@@ -782,7 +782,7 @@ export function RoiEditorModal({
                   </>
                 )}
               </span>
-              <span className="font-mono">
+              <span className="font-sans font-semibold tabular-nums text-slate-200">
                 {shiftNotice ? <span className="text-emerald-400 mr-2">{shiftNotice}</span> : null}
                 Zoom {Math.round(zoom * 100)}% · {rois.length}/12 máscaras
               </span>
@@ -848,13 +848,12 @@ export function RoiEditorModal({
                 </div>
               </div>
 
-              <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-2.5 text-[11px] text-emerald-100/90 leading-relaxed space-y-1.5">
+              <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-3 text-xs text-emerald-100/90 leading-relaxed space-y-2">
                 <div className="font-bold text-emerald-300 flex items-center justify-between gap-2">
                   <span>OCR Local · 0 tokens</span>
-                  <span className="font-mono text-[10px]">
+                  <span className="font-sans text-xs font-bold tabular-nums text-emerald-200">
                     {boletaCount}/5 boleta
                     {rtdConnected ? ' · RTD' : hasUltimo ? ' · +LAST' : ''}
-                    {hasRelatorioOps ? ' · +REL' : ''}
                   </span>
                 </div>
                 <p className="text-slate-300">
@@ -868,12 +867,9 @@ export function RoiEditorModal({
                     <>
                       Opcional: marque <strong className="text-pink-300">LAST</strong> no último preço.
                     </>
-                  )}{' '}
-                  Para <strong>MEP/MEN 100% oficiais</strong> (Camada 2), marque{' '}
-                  <strong className="text-cyan-300">REL</strong> pegando o cabeçalho + linhas visíveis da aba{' '}
-                  <em>Operações</em> do Relatório de Performance.
+                  )}
                 </p>
-                <div className="grid grid-cols-7 gap-1 pt-0.5">
+                <div className="grid grid-cols-6 gap-1.5 pt-0.5">
                   {BOLETA_ROI_KINDS.map((k) => {
                     const ok = rois.some((r) => r.kind === k);
                     return (
@@ -885,10 +881,10 @@ export function RoiEditorModal({
                           setPanTool(false);
                           setMoveGroupTool(false);
                         }}
-                        className={`rounded border px-1 py-0.5 text-[10px] font-mono font-bold transition ${
+                        className={`rounded border px-1.5 py-1 text-xs font-sans font-bold tabular-nums transition ${
                           ok
                             ? 'border-emerald-500/50 bg-emerald-500/20 text-emerald-200'
-                            : 'border-slate-700 bg-slate-900/60 text-slate-400 hover:border-slate-500'
+                            : 'border-slate-700 bg-slate-900/60 text-slate-300 hover:border-slate-500'
                         }`}
                       >
                         {ROI_KIND_META[k].shortLabel}
@@ -907,45 +903,29 @@ export function RoiEditorModal({
                         ? 'Dispensado enquanto o RTD Local está conectado (opcional como plano B)'
                         : ROI_KIND_META.ultimo.description
                     }
-                    className={`rounded border px-1 py-0.5 text-[10px] font-mono font-bold transition ${
+                    className={`rounded border px-1.5 py-1 text-xs font-sans font-bold tabular-nums transition ${
                       rtdConnected
                         ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
                         : hasUltimo
                           ? 'border-pink-500/60 bg-pink-500/20 text-pink-200'
-                          : 'border-dashed border-pink-500/45 bg-slate-900/60 text-pink-300/80 hover:border-pink-400'
+                          : 'border-dashed border-pink-500/45 bg-slate-900/60 text-pink-300/90 hover:border-pink-400'
                     }`}
                   >
                     {rtdConnected ? 'RTD' : 'LAST'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSelectedKind('relatorio_ops');
-                      setPanTool(false);
-                      setMoveGroupTool(false);
-                    }}
-                    title={ROI_KIND_META.relatorio_ops.description}
-                    className={`rounded border px-1 py-0.5 text-[10px] font-mono font-bold transition ${
-                      hasRelatorioOps
-                        ? 'border-cyan-400/70 bg-cyan-500/25 text-cyan-100'
-                        : 'border-dashed border-cyan-500/50 bg-slate-900/60 text-cyan-300/85 hover:border-cyan-400'
-                    }`}
-                  >
-                    REL
                   </button>
                 </div>
               </div>
 
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                  <span className="text-xs font-semibold uppercase tracking-wide text-slate-300 tabular-nums">
                     Máscaras salvas ({rois.length})
                   </span>
                   {rois.length > 0 && (
                     <button
                       type="button"
                       onClick={() => setRois([])}
-                      className="text-[11px] font-semibold text-rose-400 hover:underline"
+                      className="text-xs font-semibold text-rose-400 hover:underline"
                     >
                       Limpar
                     </button>
@@ -953,7 +933,7 @@ export function RoiEditorModal({
                 </div>
 
                 {rois.length === 0 ? (
-                  <div className="rounded-lg border border-dashed border-slate-700 p-3 text-center text-[11px] text-slate-500 leading-relaxed">
+                  <div className="rounded-lg border border-dashed border-slate-700 p-3 text-center text-xs text-slate-400 leading-relaxed">
                     Dê zoom na região desejada e arraste para criar sua primeira máscara.
                   </div>
                 ) : (
@@ -963,36 +943,36 @@ export function RoiEditorModal({
                       return (
                         <div
                           key={r.id}
-                          className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-2 text-[11px]"
+                          className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/70 px-3 py-2 text-xs"
                         >
                           <div className="min-w-0">
                             <div className="flex items-center gap-1.5">
                               <span
-                                className="inline-block w-2 h-2 rounded-full shrink-0"
+                                className="inline-block w-2.5 h-2.5 rounded-full shrink-0"
                                 style={{ backgroundColor: m.stroke }}
                               />
                               <span className="font-semibold truncate text-slate-100">{r.label}</span>
                             </div>
-                            <div className="font-mono text-[10px] text-slate-500 mt-0.5">
+                            <div className="font-sans text-xs font-medium tabular-nums text-slate-400 mt-0.5">
                               {m.shortLabel} · {Math.round(r.w * 100)}% × {Math.round(r.h * 100)}%
                             </div>
                           </div>
-                          <div className="flex items-center gap-0.5 shrink-0">
+                          <div className="flex items-center gap-1 shrink-0">
                             <button
                               type="button"
                               onClick={() => zoomToNormalizedRect(r)}
                               title="Dar zoom nesta máscara"
-                              className="p-1 text-slate-400 hover:text-sky-400"
+                              className="p-1 text-slate-300 hover:text-sky-400"
                             >
-                              <Search className="w-3.5 h-3.5" />
+                              <Search className="w-4 h-4" />
                             </button>
                             <button
                               type="button"
                               onClick={() => setRois((prev) => prev.filter((item) => item.id !== r.id))}
                               title="Remover máscara"
-                              className="p-1 text-slate-500 hover:text-rose-400"
+                              className="p-1 text-slate-400 hover:text-rose-400"
                             >
-                              <Trash2 className="w-3.5 h-3.5" />
+                              <Trash2 className="w-4 h-4" />
                             </button>
                           </div>
                         </div>

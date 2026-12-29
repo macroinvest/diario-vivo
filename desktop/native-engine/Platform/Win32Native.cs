@@ -138,11 +138,44 @@ public static unsafe class Win32Native
     [DllImport("gdi32.dll")]
     public static extern bool StretchBlt(nint hdcDest, int xDest, int yDest, int wDest, int hDest, nint hdcSrc, int xSrc, int ySrc, int wSrc, int hSrc, int rop);
 
+    [DllImport("kernel32.dll")]
+    public static extern nint GetCurrentProcess();
+
+    [DllImport("kernel32.dll")]
+    public static extern bool SetProcessAffinityMask(nint hProcess, nuint dwProcessAffinityMask);
+
     [DllImport("winmm.dll")]
     public static extern uint timeBeginPeriod(uint uPeriod);
 
     [DllImport("winmm.dll")]
     public static extern uint timeEndPeriod(uint uPeriod);
+
+    /// <summary>
+    /// Pins the connector process to the upper half of logical CPU cores on 4+ thread CPUs,
+    /// leaving Core 0..N/2-1 (primary P-cores) completely free for Profit Pro UI and mouse HID/DWM.
+    /// </summary>
+    public static void ApplyBackgroundCpuAffinity()
+    {
+        try
+        {
+            int count = Math.Min(Environment.ProcessorCount, 64);
+            if (count < 4) return;
+            int startCore = count / 2;
+            ulong mask = 0;
+            for (int c = startCore; c < count; c++)
+            {
+                mask |= 1UL << c;
+            }
+            if (mask != 0)
+            {
+                SetProcessAffinityMask(GetCurrentProcess(), (nuint)mask);
+            }
+        }
+        catch
+        {
+            // Non-fatal if OS/policy restricts affinity mask
+        }
+    }
 
     private static List<MonitorDto>? _enumResult;
 

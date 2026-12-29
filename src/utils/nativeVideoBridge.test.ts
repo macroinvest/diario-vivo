@@ -113,4 +113,36 @@ test('parseNativeVideoStatus and shouldUseNativeExternalRecorder detect healthy 
   });
   assert.ok(multiHd);
   assert.equal(formatNativeVideoBadge(multiHd), 'Vídeo Nativo 4t · 1080p@24 + HD@10 (GPU Win)');
+
+  const dedicatedNvidia = parseNativeVideoStatus({
+    ok: true,
+    running: true,
+    engineKind: 'dotnet-aot',
+    connectorVersion: '2.0.5',
+    encoder: 'nvenc',
+    encoderName: 'NVIDIA GeForce RTX 3050 Laptop GPU (GPU Dedicada · NVENC)',
+    captureBackend: 'dxgi',
+    boletaBackend: 'dxgi_crop',
+    windowsBuild: 22631,
+    width: 1920,
+    height: 1080,
+    fps: 24,
+    monitorCount: 4,
+    ringBufferedSec: 8,
+    ringRamKb: 92_000,
+    activePins: 1,
+    gpuName: 'NVIDIA GeForce RTX 3050 Laptop GPU',
+    dedicatedGpu: true,
+    activeEncoderCount: 2,
+    gpuColorConvert: true,
+  });
+  assert.ok(dedicatedNvidia);
+  assert.equal(dedicatedNvidia.dedicatedGpu, true);
+  assert.equal(dedicatedNvidia.gpuName, 'NVIDIA GeForce RTX 3050 Laptop GPU');
+  assert.equal(dedicatedNvidia.activeEncoderCount, 2);
+  assert.equal(dedicatedNvidia.gpuColorConvert, true);
+  assert.equal(
+    formatNativeVideoBadge(dedicatedNvidia),
+    'Vídeo Nativo 4t · 1080p@24 + HD@10 (GPU Dedicada · NVENC)'
+  );
 });

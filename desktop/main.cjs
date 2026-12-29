@@ -32,6 +32,8 @@ const VIDEO_EXT_RE = /\.(webm|mp4|mkv|mov)$/i;
 const SAFE_WS_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 
 // Prevent Windows DWM occlusion / backgrounding from freezing desktopCapturer <video> frames & OCR timers
+// Keep Electron UI on the low-power integrated GPU so 100% of Dedicated GPU (NVENC/AMF) stays free for diario-vivo-connector.exe
+app.commandLine.appendSwitch('force_low_power_gpu');
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('disable-background-timer-throttling');
 app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
@@ -543,6 +545,11 @@ async function startNativeConnector(isManualRestart = false) {
       windowsHide: true,
       stdio: ['ignore', 'ignore', 'pipe'],
       cwd: path.dirname(binPath),
+      env: {
+        ...process.env,
+        // Windows Switchable Graphics / Optimus high-performance dGPU hint for hardware NVENC/AMF encoding
+        SHIM_MCCOMPAT: '0x800000001',
+      },
     });
     connectorProc = child;
     let stderrTail = '';

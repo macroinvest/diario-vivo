@@ -5,7 +5,6 @@ import {
   ArrowUpRight,
   Ban,
   CheckCircle2,
-  ClipboardPaste,
   Clock,
   Crosshair,
   Download,
@@ -22,7 +21,6 @@ import {
   Radio,
   RefreshCw,
   Send,
-  SlidersHorizontal,
   Square,
   Video,
   Volume2,
@@ -614,7 +612,6 @@ export function AoVivoView({
   const [micStreamVersion, setMicStreamVersion] = useState<number>(0);
   const [localSttState, setLocalSttState] = useState<LocalSpeechProgress | null>(null);
   const [localDictating, setLocalDictating] = useState(false);
-  const [advancedToolsOpen, setAdvancedToolsOpen] = useState(false);
   const [docHidden, setDocHidden] = useState<boolean>(() =>
     typeof document !== 'undefined' ? document.hidden : false
   );
@@ -628,7 +625,7 @@ export function AoVivoView({
   const [recordings, setRecordings] = useState<LocalRecording[]>([]);
   const [saveFolderName, setSaveFolderName] = useState<string | null>(null);
   const [previewRec, setPreviewRec] = useState<{ rec: LocalRecording; url: string } | null>(null);
-  const [showRoiOverlay, setShowRoiOverlay] = useState(true);
+  const showRoiOverlay = true;
   const [editingSlot, setEditingSlot] = useState<1 | 2 | 3 | 4 | null>(null);
   const [guidedSlot, setGuidedSlot] = useState<1 | 2 | 3 | 4 | null>(null);
   const [aoVivoStage, setAoVivoStage] = useState<'prep' | 'cockpit'>('prep');
@@ -636,9 +633,6 @@ export function AoVivoView({
   const sensorSlots = normalizeSensorSlots(workspace.sensor_slots);
   const roiCounts = countActiveSensorRois(sensorSlots);
   const boletaCalib = getBoletaCalibrationSummary(sensorSlots);
-  const pendingEnabledSlots = sensorSlots.filter(
-    (sl) => !screens.some((sc) => sc.slot === sl.slot)
-  );
 
   // 0-token local browser OCR (only live sensor mode)
   const [ocrAsset, setOcrAsset] = useState<string>(() => workspace.ativos?.[0]?.ticker || 'WDO');
@@ -652,7 +646,9 @@ export function AoVivoView({
   // Pre-session Check-in state
   const [chkEmo, setChkEmo] = useState<EmotionalState>('BOM');
   const [chkDormiu, setChkDormiu] = useState(true);
-  const [chkProblema, setChkProblema] = useState(false);
+  const [chkNaoDormiu, setChkNaoDormiu] = useState(false);
+  const [chkNoticiaBoa, setChkNoticiaBoa] = useState(false);
+  const [chkNoticiaRuim, setChkNoticiaRuim] = useState(false);
   const [chkNota, setChkNota] = useState('');
   const [savingChk, setSavingChk] = useState(false);
 
@@ -748,7 +744,6 @@ export function AoVivoView({
   const [desktopReplaysDir, setDesktopReplaysDir] = useState<string>('');
   const [windowDisplayId, setWindowDisplayId] = useState<string | null>(null);
   const [restartingConnector, setRestartingConnector] = useState(false);
-  const [revealedExtraSlots, setRevealedExtraSlots] = useState<number[]>([]);
   const [autoMinimizeOnStart, setAutoMinimizeOnStart] = useState<boolean>(() => {
     try {
       const saved = window.localStorage.getItem('dv_desktop_auto_minimize');
@@ -3084,23 +3079,16 @@ export function AoVivoView({
     }
   }, [lightRecordMode]);
 
-  // Auto-keep microphone live on Desktop when previously enabled by the user
+  // Keep microphone open automatically on startup (Desktop and Web)
   useEffect(() => {
-    if (!desktopMode) return;
-    let shouldAuto = true;
-    try {
-      shouldAuto = window.localStorage.getItem('dv_mic_auto_enabled') !== '0';
-    } catch {
-      shouldAuto = true;
-    }
-    if (!shouldAuto || micStreamRef.current) return;
+    if (micStreamRef.current) return;
     const t = window.setTimeout(() => {
-      if (!micStreamRef.current) {
+      if (!micStreamRef.current && !micMutedRef.current) {
         void ensureMicStream();
       }
-    }, 900);
+    }, 600);
     return () => window.clearTimeout(t);
-  }, [desktopMode, ensureMicStream]);
+  }, [ensureMicStream]);
 
   const handleSaveSlotConfig = useCallback(
     async (updated: SensorSlotConfig) => {
@@ -5439,10 +5427,11 @@ export function AoVivoView({
       return;
     }
 
-    // Brief 2.5s grace delay lets initial Res. Dia OCR read finish before suspending tracks
+    // Brief 800ms grace delay lets initial Res. Dia read finish, then suspends Chromium capture tracks
+    // so Electron causes 0% GPU/DWM overhead while the Dedicated GPU native engine handles all recording.
     const timer = window.setTimeout(() => {
       applyTrackState(false);
-    }, 2500);
+    }, 800);
 
     return () => {
       window.clearTimeout(timer);
@@ -5906,9 +5895,17 @@ export function AoVivoView({
       setSessionActive(false);
       setAoVivoStage('prep');
       setSessionStartMs(null);
-      stopMicStream();
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // ignore
+        }
+        recognitionRef.current = null;
+      }
+      setMicListening(false);
       pumpIdleWhisperQueue();
-      pushFeed('sistema', `Sessão encerrada (${formatDuration(elapsedSec)}). Telas mantidas conectadas.`);
+      pushFeed('sistema', `Sessão encerrada (${formatDuration(elapsedSec)}). Telas e microfone mantidos ativos.`);
     }
   };
 
@@ -6118,8 +6115,10 @@ export function AoVivoView({
         workspaceId: workspace.id,
         date: todayKey,
         emocional: chkEmo,
-        dormiuBem: chkDormiu,
-        problemaRecente: chkProblema,
+        dormiuBem: chkDormiu && !chkNaoDormiu,
+        problemaRecente: chkNoticiaRuim,
+        noticiaBoaRecente: chkNoticiaBoa,
+        noticiaRuimRecente: chkNoticiaRuim,
         nota: chkNota.trim(),
       });
       setChkNota('');
@@ -6135,7 +6134,7 @@ export function AoVivoView({
   return (
     <div className="space-y-4">
       {/* Sticky Top KPI & Stage Control Bar */}
-      <div className="sticky top-[97px] xl:top-14 z-20 -mx-1 px-1 py-2 bg-slate-50/95 dark:bg-[#0B0F14]/95 backdrop-blur-sm border-b border-slate-200/80 dark:border-slate-800/80">
+      <div className="sticky top-[97px] lg:top-14 z-20 -mx-1 px-1 py-2 bg-slate-50/95 dark:bg-[#0B0F14]/95 backdrop-blur-sm border-b border-slate-200/80 dark:border-slate-800/80">
         <div className="grid grid-cols-2 lg:grid-cols-12 gap-2.5 items-stretch">
           <div className="lg:col-span-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11161E] px-3.5 py-2.5 flex flex-col justify-between">
             <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Sessão</div>
@@ -6292,13 +6291,19 @@ export function AoVivoView({
                 )}
               </div>
 
-              <div className="flex flex-wrap items-center gap-1.5">
-
+              <div className="flex flex-wrap items-center gap-2">
+                <label
+                  htmlFor="dv-workspace-monitor-select"
+                  className="text-xs font-semibold text-slate-500 dark:text-slate-400"
+                >
+                  Workspace
+                </label>
                 <select
+                  id="dv-workspace-monitor-select"
                   aria-label="Workspace ativo"
                   value={workspace.id}
                   onChange={(e) => onSwitchWorkspace(e.target.value)}
-                  className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-slate-900 dark:text-slate-100 max-w-[180px]"
+                  className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-semibold leading-normal text-slate-900 dark:text-slate-100 max-w-[200px]"
                 >
                   {workspaces.map((w) => (
                     <option key={w.id} value={w.id}>
@@ -6306,189 +6311,8 @@ export function AoVivoView({
                     </option>
                   ))}
                 </select>
-                {screens.length === 0 && (
-                  <button
-                    type="button"
-                    disabled={guidedSlot !== null}
-                    onClick={() => void addScreen(1, false)}
-                    title="Conecta apenas a Tela 1 (Boleta) em 1 clique — mais rápido quando você não precisa gravar todos os monitores"
-                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/45 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 px-2.5 py-1 text-[11px] font-semibold hover:bg-emerald-500/20 disabled:opacity-50"
-                  >
-                    <Monitor className="w-3 h-3" />
-                    Só Tela 1 (1 clique)
-                  </button>
-                )}
-                {pendingEnabledSlots.length > 0 && (
-                  <button
-                    type="button"
-                    disabled={guidedSlot !== null}
-                    onClick={() => void connectPendingPresetSlots()}
-                    className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 px-2.5 py-1 text-[11px] font-semibold hover:bg-sky-500/20 disabled:opacity-50"
-                  >
-                    <Plus className="w-3 h-3" />
-                    {screens.length === 0
-                      ? `Conectar ${pendingEnabledSlots.length} telas`
-                      : `Conectar pendentes (${pendingEnabledSlots.length})`}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setAdvancedToolsOpen((v) => !v)}
-                  aria-expanded={advancedToolsOpen}
-                  title="Ferramentas técnicas de OCR, máscaras, gravação manual e conciliação"
-                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
-                    advancedToolsOpen
-                      ? 'border-sky-500/50 bg-sky-500/10 text-sky-700 dark:text-sky-300'
-                      : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-                  }`}
-                >
-                  <SlidersHorizontal className="w-3 h-3" />
-                  Avançado
-                </button>
               </div>
             </div>
-
-            {advancedToolsOpen && (
-              <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 px-2.5 py-2">
-                {screens.length > 0 && boletaCalib.hasQtd && (
-                  <button
-                    type="button"
-                    onClick={captureQtdBaseline}
-                    title="Capturar referência da linha Qtd quando estiver ZERADO (-)"
-                    className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold transition ${
-                      hasBaseline
-                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                        : 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
-                    }`}
-                  >
-                    <CheckCircle2 className="w-3 h-3" />
-                    {hasBaseline ? 'Base OK' : 'Base Zerado'}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setShowRoiOverlay((v) => !v)}
-                  title="Mostrar ou ocultar caixas ROI e tarjas de privacidade"
-                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
-                    showRoiOverlay
-                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                      : 'border-slate-300 dark:border-slate-700 text-slate-500'
-                  }`}
-                >
-                  <Crosshair className="w-3 h-3" />
-                  {showRoiOverlay ? 'Ver máscaras' : 'Máscaras ocultas'}
-                </button>
-                {screens.length > 0 && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => void toggleManualRecording()}
-                      className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
-                        recordingNow
-                          ? 'border-rose-500/50 bg-rose-500/15 text-rose-600 dark:text-rose-400'
-                          : 'border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
-                      }`}
-                    >
-                      <Video className="w-3 h-3" />
-                      {recordingNow ? 'Parar e salvar' : 'Gravar telas'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setAiEnabled((v) => !v)}
-                      className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
-                        aiEnabled
-                          ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                          : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                      }`}
-                    >
-                      {aiEnabled ? 'OCR Ativo' : 'OCR Pausado'}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={aiReading}
-                      onClick={triggerSingleRead}
-                      title="Testar OCR agora"
-                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-[11px] font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
-                    >
-                      <RefreshCw className={`w-3 h-3 ${aiReading ? 'animate-spin' : ''}`} />
-                      Testar OCR
-                    </button>
-                    {!sessionActive && (
-                      <button
-                        type="button"
-                        onClick={stopAllScreens}
-                        title="Desconectar todas as telas compartilhadas"
-                        className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 text-rose-600 dark:text-rose-400 px-2.5 py-1 text-[11px] font-semibold hover:bg-rose-500/20"
-                      >
-                        <X className="w-3 h-3" />
-                        Desconectar telas
-                      </button>
-                    )}
-                  </>
-                )}
-                {onOpenProfitPaste && (
-                  <button
-                    type="button"
-                    onClick={onOpenProfitPaste}
-                    title="Cole (Ctrl+V) a Lista de Operações do Relatório de Performance do Profit Pro para conciliar MEP/MEN"
-                    className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-[11px] font-semibold text-sky-700 dark:text-sky-300 hover:bg-sky-500/20"
-                  >
-                    <ClipboardPaste className="w-3 h-3" />
-                    Colar do Profit (MEP/MEN)
-                  </button>
-                )}
-                {desktopMode && !bridgeReachable && (
-                  <button
-                    type="button"
-                    disabled={restartingConnector}
-                    onClick={() => {
-                      const dApi = getDesktopApi();
-                      if (dApi?.restartConnector) {
-                        setRestartingConnector(true);
-                        void dApi
-                          .restartConnector()
-                          .then((st) => {
-                            if (st?.error) notify(st.error, 'warn');
-                            else notify('Conector nativo reiniciado!', 'ok');
-                          })
-                          .finally(() => setRestartingConnector(false));
-                      }
-                    }}
-                    title="Clique para reiniciar o Conector Windows Nativo"
-                    className="inline-flex items-center gap-1 rounded-lg border border-amber-500/50 bg-amber-500/10 px-2.5 py-1 text-[11px] font-semibold text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
-                  >
-                    <Radio className="w-3 h-3" />
-                    {restartingConnector ? 'Reiniciando...' : 'Reiniciar Conector'}
-                  </button>
-                )}
-                {!desktopMode && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => setRtdEnabled((v) => !v)}
-                      title="Conectar ao Conector Local Windows"
-                      className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
-                        rtdEnabled && bridgeReachable
-                          ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                          : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-                      }`}
-                    >
-                      <Radio className="w-3 h-3" />
-                      {rtdEnabled && bridgeReachable ? 'Conector OK' : 'Conector Local'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setRtdGuideOpen(true)}
-                      title="Baixar Conector Windows 1-clique"
-                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-                    >
-                      <Download className="w-3 h-3" />
-                      Conector Windows
-                    </button>
-                  </>
-                )}
-              </div>
-            )}
 
             {/* Detected Profit Pro CSV Export Auto-Reconcile Banner (from local Windows Connector) */}
             {detectedExportFile && onCommitExecutions && (
@@ -6764,69 +6588,31 @@ export function AoVivoView({
               </div>
             )}
 
-            {/* Active Monitor Slots Grid (hides empty Tela 3 / Tela 4 behind "+ Adicionar tela") */}
-            {(() => {
-              const visibleSlots = sensorSlots.filter(
-                (slotCfg) =>
-                  slotCfg.slot === 1 ||
-                  screens.some((sc) => sc.slot === slotCfg.slot) ||
-                  Boolean(slotCfg.desktopDisplayId || slotCfg.desktopBounds || slotCfg.desktopDisplayName) ||
-                  slotCfg.rois.length > 0 ||
-                  revealedExtraSlots.includes(slotCfg.slot)
-              );
-              const hiddenSlots = sensorSlots.filter(
-                (slotCfg) => !visibleSlots.some((v) => v.slot === slotCfg.slot)
-              );
-              return (
-                <>
-                  <div className={`grid grid-cols-1 ${visibleSlots.length >= 2 ? 'sm:grid-cols-2' : ''} gap-2.5`}>
-                    {visibleSlots.map((slotCfg) => {
-                      const liveScreen = screens.find((sc) => sc.slot === slotCfg.slot) ?? null;
-                      return (
-                        <ScreenSlotCard
-                          key={slotCfg.slot}
-                          slotConfig={slotCfg}
-                          screen={liveScreen}
-                          showRoiOverlay={showRoiOverlay}
-                          isGuidedTarget={guidedSlot === slotCfg.slot}
-                          canSwap={screens.length >= 2}
-                          pausePreview={false}
-                          isDesktopMode={desktopMode}
-                          desktopDisplays={desktopDisplays}
-                          onVideoRef={registerVideoRef}
-                          onConnect={(slot) => void addScreen(slot, false)}
-                          onDisconnect={removeScreen}
-                          onSwap={swapScreenSlot}
-                          onEditRoi={(slot) => setEditingSlot(slot)}
-                          onBindDesktopDisplay={(slot, displayId) => void handleBindDesktopDisplay(slot, displayId)}
-                        />
-                      );
-                    })}
-                  </div>
-                  {hiddenSlots.length > 0 && (
-                    <div className="flex items-center justify-end">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const next = hiddenSlots[0];
-                          if (!next) return;
-                          setRevealedExtraSlots((prev) =>
-                            prev.includes(next.slot) ? prev : [...prev, next.slot]
-                          );
-                          if (!desktopMode) {
-                            void addScreen(next.slot, false);
-                          }
-                        }}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-dashed border-slate-300 dark:border-slate-700 px-3 py-1.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:border-emerald-500/60 hover:text-emerald-600 dark:hover:text-emerald-400 transition"
-                      >
-                        <Monitor className="w-3.5 h-3.5" />
-                        + Adicionar tela (Tela {hiddenSlots[0].slot} · {hiddenSlots[0].name})
-                      </button>
-                    </div>
-                  )}
-                </>
-              );
-            })()}
+            {/* Always render all 4 Monitor Slots in a unified 2x2 grid (identical on Web Preview and Installed App) */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {sensorSlots.map((slotCfg) => {
+                const liveScreen = screens.find((sc) => sc.slot === slotCfg.slot) ?? null;
+                return (
+                  <ScreenSlotCard
+                    key={slotCfg.slot}
+                    slotConfig={slotCfg}
+                    screen={liveScreen}
+                    showRoiOverlay={showRoiOverlay}
+                    isGuidedTarget={guidedSlot === slotCfg.slot}
+                    canSwap={screens.length >= 2}
+                    pausePreview={false}
+                    isDesktopMode={desktopMode}
+                    desktopDisplays={desktopDisplays}
+                    onVideoRef={registerVideoRef}
+                    onConnect={(slot) => void addScreen(slot, false)}
+                    onDisconnect={removeScreen}
+                    onSwap={swapScreenSlot}
+                    onEditRoi={(slot) => setEditingSlot(slot)}
+                    onBindDesktopDisplay={(slot, displayId) => void handleBindDesktopDisplay(slot, displayId)}
+                  />
+                );
+              })}
+            </div>
             <p className="text-[11px] text-slate-500 leading-relaxed">
               {desktopMode ? (
                 <>
@@ -6896,21 +6682,57 @@ export function AoVivoView({
                   </button>
                 ))}
               </div>
-              <div className="flex flex-wrap gap-x-4 gap-y-1">
-                <label className="flex items-center gap-1.5 cursor-pointer">
-                  <input type="checkbox" checked={chkDormiu} onChange={(e) => setChkDormiu(e.target.checked)} className="accent-emerald-500" />
+              <div className="grid grid-cols-2 gap-x-3 gap-y-1.5">
+                <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={chkDormiu}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setChkDormiu(next);
+                      if (next) setChkNaoDormiu(false);
+                    }}
+                    className="accent-emerald-500"
+                  />
                   Dormi bem
                 </label>
-                <label className="flex items-center gap-1.5 cursor-pointer">
-                  <input type="checkbox" checked={chkProblema} onChange={(e) => setChkProblema(e.target.checked)} className="accent-rose-500" />
-                  Distração recente
+                <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={chkNaoDormiu}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setChkNaoDormiu(next);
+                      if (next) setChkDormiu(false);
+                    }}
+                    className="accent-amber-500"
+                  />
+                  Não dormi bem
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={chkNoticiaBoa}
+                    onChange={(e) => setChkNoticiaBoa(e.target.checked)}
+                    className="accent-emerald-500"
+                  />
+                  Notícia boa recente
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={chkNoticiaRuim}
+                    onChange={(e) => setChkNoticiaRuim(e.target.checked)}
+                    className="accent-rose-500"
+                  />
+                  Notícia ruim recente
                 </label>
               </div>
               <textarea
                 value={chkNota}
                 onChange={(e) => setChkNota(e.target.value)}
                 rows={2}
-                placeholder="Lembrete de disciplina para o dia..."
+                placeholder="Como você se sente e qual a expectativa para o pregão de hoje?"
                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-2.5 py-1.5 text-xs"
               />
               <button
@@ -7009,7 +6831,7 @@ export function AoVivoView({
                 id="dv-mic-select"
                 value={selectedMicId}
                 onChange={(e) => void handleSelectMicDevice(e.target.value)}
-                className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F14] px-2 py-1 text-[11px] text-slate-800 dark:text-slate-200"
+                className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F14] px-2.5 py-1.5 text-xs leading-normal text-slate-800 dark:text-slate-200"
               >
                 <option value="">Padrão do Windows</option>
                 {micDevices.map((d) => (
@@ -7108,35 +6930,21 @@ export function AoVivoView({
                   <button
                     type="button"
                     onClick={() => void getDesktopApi()?.openReplaysFolder(workspace.id)}
-                    className="flex-1 inline-flex items-center justify-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-2 py-1 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300"
+                    className="flex-1 inline-flex items-center justify-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-2 py-1.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300"
                   >
-                    <FolderOpen className="w-3 h-3" />
+                    <FolderOpen className="w-3.5 h-3.5" />
                     Abrir pasta de Replays
                   </button>
                 ) : supportsDirectoryPicker() ? (
                   <button
                     type="button"
                     onClick={() => void handleChooseSaveFolder()}
-                    className="flex-1 inline-flex items-center justify-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 px-2 py-1 text-[10px] font-semibold text-slate-700 dark:text-slate-200"
+                    className="flex-1 inline-flex items-center justify-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 px-2 py-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200"
                   >
-                    <FolderOpen className="w-3 h-3 text-sky-500" />
+                    <FolderOpen className="w-3.5 h-3.5 text-sky-500" />
                     {saveFolderName ? 'Trocar pasta PC' : 'Salvar também no PC'}
                   </button>
                 ) : null}
-                {screens.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => void toggleManualRecording()}
-                    className={`flex-1 inline-flex items-center justify-center gap-1 rounded-md border py-1 px-2 text-[10px] font-bold transition ${
-                      recordingNow
-                        ? 'border-rose-500/50 bg-rose-500/15 text-rose-600 dark:text-rose-400 hover:bg-rose-500/25'
-                        : 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/20'
-                    }`}
-                  >
-                    <Video className="w-3 h-3" />
-                    {recordingNow ? 'Parar e salvar' : 'Gravar agora'}
-                  </button>
-                )}
               </div>
 
               {recordings.length > 0 && (
@@ -7286,8 +7094,12 @@ export function AoVivoView({
                 {nativeVideoStatus?.running && (
                   <span
                     data-testid="native-video-badge"
-                    title={`Buffer circular em RAM: ${nativeVideoStatus.ringBufferedSec}s (${Math.round(nativeVideoStatus.ringRamKb / 1024)} MB) · Boleta: ${nativeVideoStatus.boletaBackend}`}
-                    className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-700 dark:text-sky-300 shrink-0"
+                    title={`${nativeVideoStatus.gpuName ? `GPU: ${nativeVideoStatus.gpuName}${nativeVideoStatus.dedicatedGpu ? ' (Dedicada)' : ''} · ` : ''}${nativeVideoStatus.activeEncoderCount > 0 ? `${nativeVideoStatus.activeEncoderCount} encoder(s) hardware · ` : ''}Pré-roll RAM: ${nativeVideoStatus.ringBufferedSec}s (${Math.round(nativeVideoStatus.ringRamKb / 1024)} MB) · Boleta: ${nativeVideoStatus.boletaBackend}`}
+                    className={`text-[10px] font-bold px-1.5 py-0.5 rounded shrink-0 ${
+                      nativeVideoStatus.dedicatedGpu
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                    }`}
                   >
                     {formatNativeVideoBadge(nativeVideoStatus)}
                   </span>
