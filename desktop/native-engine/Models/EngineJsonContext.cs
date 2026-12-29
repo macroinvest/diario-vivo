@@ -62,6 +62,7 @@ public sealed class BundleConfigRequest
     public int activeHz { get; set; } = 90;
     public bool reset { get; set; }
     public Dictionary<string, RoiRectDto>? rois { get; set; }
+    public int[]? monitorOrder { get; set; }
 }
 
 public sealed class BundleConfigResponse
@@ -265,6 +266,7 @@ public static class EngineConstants
 [JsonSerializable(typeof(MosaicLayoutDto))]
 [JsonSerializable(typeof(ReplayMetaSidecar))]
 [JsonSerializable(typeof(BundlePopEmptyResponse))]
+[JsonSerializable(typeof(int[]))]
 [JsonSerializable(typeof(Dictionary<string, List<RtdTickDto>>), TypeInfoPropertyName = "RtdTicksMap")]
 [JsonSerializable(typeof(Dictionary<string, RtdQuoteDto>), TypeInfoPropertyName = "RtdEntrySnapshotMap")]
 public partial class EngineJsonContext : JsonSerializerContext

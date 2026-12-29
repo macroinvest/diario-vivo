@@ -10,7 +10,7 @@ import {
   filterPlausibleHighFreqPriceItems,
 } from './highFreqCapture.ts';
 import { isPlausiblePrice, resolveMatchedAssetForPrice } from './profitOcr.ts';
-import { getValorPonto, resolveBaseTicker, roundHalfUp } from './tradingMath.ts';
+import { getTickSize, getValorPonto, resolveBaseTicker, roundHalfUp } from './tradingMath.ts';
 import type { RtdBundleTick, RtdEntrySnapshot } from './rtdBridge.ts';
 
 export interface DecodedNumericPoint {
@@ -48,6 +48,23 @@ export interface DecodedTradeBundleInput {
   extraTranscript?: TranscriptLine[];
 }
 
+export interface DecodedTradeLeg {
+  type: 'ENTRY' | 'ADD' | 'PARTIAL';
+  tsMs: number;
+  qtyDelta: number;
+  qtyAfter: number;
+  price: number | null;
+  source: 'BOLETA_MEDIO' | 'RTD_ULT' | 'RTD_BID_ASK' | 'OCR_ULT';
+}
+
+export interface BundleCrossCheckSummary {
+  rtdSymbol: string | null;
+  qtdCorrected: number;
+  raOutliersDropped: number;
+  entryPriceSource: 'BOLETA_MEDIO' | 'RTD_ULT' | 'RTD_BID_ASK' | 'OCR_ULT' | 'UNKNOWN';
+  entryLegs: DecodedTradeLeg[];
+}
+
 export interface ReconstructedTradeResult {
   draft: NewOperationDraft | null;
   rdBefore: number | null;
@@ -59,6 +76,7 @@ export interface ReconstructedTradeResult {
     ultimo: number;
     rtdTicks?: number;
   };
+  crossCheck: BundleCrossCheckSummary;
 }
 
 /**
@@ -620,7 +638,7 @@ export function reconstructTradeFromBundle(input: DecodedTradeBundleInput): Reco
   const sortedRa = [...input.resAbertoSamples]
     .filter((s) => Number.isFinite(s.value))
     .sort((a, b) => a.tsMs - b.tsMs);
-  const raClean = filterPlausibleHighFreqMoneyItems({
+  const raBaseClean = filterPlausibleHighFreqMoneyItems({
     samples: sortedRa,
     maxContratos: maxQtd,
     ativoBase,
@@ -628,9 +646,184 @@ export function reconstructTradeFromBundle(input: DecodedTradeBundleInput): Reco
     refMoney: deltaRd,
   });
 
+  const vp = getValorPonto(workspace, ativoBase);
+  const tickSize = getTickSize(workspace, ativoBase) ?? 0.5;
+  const sideSign = side === 'COMPRA' ? 1 : -1;
+  const rtdSnap = matchedRtd ? input.rtdEntrySnapshot?.[matchedRtd.symbol] ?? null : null;
+  const rtdBidAskMid =
+    rtdSnap &&
+    typeof rtdSnap.ocp === 'number' &&
+    typeof rtdSnap.ovd === 'number' &&
+    Number.isFinite(rtdSnap.ocp) &&
+    Number.isFinite(rtdSnap.ovd) &&
+    rtdSnap.ocp > 0 &&
+    rtdSnap.ovd > 0 &&
+    rtdSnap.ovd >= rtdSnap.ocp
+      ? roundHalfUp((rtdSnap.ocp + rtdSnap.ovd) / 2, 4)
+      : null;
+
+  const findNearest = <T extends { tsMs: number }>(arr: T[], ts: number, maxDt: number): T | null => {
+    let best: T | null = null;
+    let bestDt = maxDt + 1;
+    for (let k = 0; k < arr.length; k++) {
+      const dt = Math.abs(arr[k].tsMs - ts);
+      if (dt < bestDt) {
+        bestDt = dt;
+        best = arr[k];
+      }
+    }
+    return best;
+  };
+  const findLastAtOrBefore = <T extends { tsMs: number }>(arr: T[], ts: number): T | null => {
+    let out: T | null = null;
+    for (let k = 0; k < arr.length; k++) {
+      if (arr[k].tsMs <= ts + 150) out = arr[k];
+      else break;
+    }
+    return out;
+  };
+
+  // Cross-validate Res. Aberto against RTD ULT / Ultimo + Medio + Qtd (before any partial shifts Break-Even Médio)
+  let raOutliersDropped = Math.max(0, sortedRa.length - raBaseClean.length);
+  let firstPartialTs = Infinity;
+  for (let i = 1; i < qtdClean.length; i++) {
+    if (qtdClean[i].qty < qtdClean[i - 1].qty) {
+      firstPartialTs = qtdClean[i].tsMs;
+      break;
+    }
+  }
+  const raClean =
+    vp != null && vp > 0 && ultimoClean.length > 0 && medioClean.length > 0
+      ? raBaseClean.filter((ra) => {
+          if (ra.tsMs >= firstPartialTs) return true;
+          const u = findNearest(ultimoClean, ra.tsMs, 900);
+          const m = findLastAtOrBefore(medioClean, ra.tsMs) ?? medioClean[0];
+          const q = findLastAtOrBefore(qtdClean, ra.tsMs)?.qty ?? maxQtd;
+          if (!u || !m || q <= 0) return true;
+          const expectedGross = sideSign * (u.value - m.value) * q * vp;
+          const tol = Math.max(Math.abs(expectedGross) * 0.45, q * vp * tickSize * 6, 60);
+          if (Math.abs(ra.value - expectedGross) > tol) {
+            raOutliersDropped += 1;
+            return false;
+          }
+          return true;
+        })
+      : raBaseClean;
+
+  // Cross-validate OCR Qtd against implied contracts = |Res. Aberto| / (|Ultimo - Medio| * vp)
+  // Also catches fake partial drops (e.g. 2 -> 1 -> 2 when Médio did not shift and RA matches 2 ctrs!)
+  let qtdCorrected = 0;
+  const qtdValidated: DecodedQtdPoint[] = qtdClean.map((q) => ({ ...q }));
+  if (vp != null && vp > 0 && ultimoClean.length > 0 && medioClean.length > 0 && raClean.length > 0) {
+    for (let i = 0; i < qtdValidated.length; i++) {
+      const q = qtdValidated[i];
+      const ra = findNearest(raClean, q.tsMs, 750);
+      const u = findNearest(ultimoClean, q.tsMs, 750);
+      const m = findLastAtOrBefore(medioClean, q.tsMs) ?? medioClean[0];
+      if (!ra || !u || !m) continue;
+      if (q.tsMs >= firstPartialTs && i > 0 && q.qty < qtdValidated[i - 1].qty) {
+        const prevM = findLastAtOrBefore(medioClean, qtdValidated[i - 1].tsMs)?.value ?? m.value;
+        if (Math.abs(m.value - prevM) > tickSize * 0.5) break;
+      } else if (q.tsMs >= firstPartialTs) {
+        break;
+      }
+      const signedPts = sideSign * (u.value - m.value);
+      if (Math.abs(signedPts) < Math.max(tickSize * 2, 1)) continue;
+      const impliedGross = signedPts * vp;
+      if (Math.abs(impliedGross) < 1) continue;
+      const impliedQty = Math.round(ra.value / impliedGross);
+      if (impliedQty < 1 || impliedQty > 500 || impliedQty === q.qty) continue;
+      const residual = Math.abs(ra.value - impliedQty * impliedGross);
+      const curErr = Math.abs(ra.value - q.qty * impliedGross);
+      const okFit = residual <= Math.max(impliedQty * vp * tickSize * 2, impliedQty * 12);
+      if (okFit && curErr >= Math.max(vp * tickSize * 4, Math.abs(ra.value) * 0.35)) {
+        qtdValidated[i] = { ...q, qty: impliedQty };
+        qtdCorrected += 1;
+      }
+    }
+  }
+
+  // Anchor entry price across ALL masks + RTD (Médio -> timely RTD ULT -> RTD OCP/OVD mid -> any RTD/OCR ULT)
+  let entryPriceSource: BundleCrossCheckSummary['entryPriceSource'] = 'UNKNOWN';
+  let anchoredEntryPrice: number | null = null;
+  const firstUltimoTimely = ultimoClean.length > 0 && ultimoClean[0].tsMs <= startedMs + 1000;
+  if (medioClean.length > 0) {
+    anchoredEntryPrice = medioClean[0].value;
+    entryPriceSource = 'BOLETA_MEDIO';
+  } else if (matchedRtd && firstUltimoTimely) {
+    anchoredEntryPrice = ultimoClean[0].value;
+    entryPriceSource = 'RTD_ULT';
+  } else if (rtdBidAskMid != null) {
+    anchoredEntryPrice = rtdBidAskMid;
+    entryPriceSource = 'RTD_BID_ASK';
+  } else if (ultimoClean.length > 0) {
+    anchoredEntryPrice = ultimoClean[0].value;
+    entryPriceSource = matchedRtd ? 'RTD_ULT' : 'OCR_ULT';
+  }
+
+  // Reconstruct explicit entry, scale-in (ADD), and PARTIAL legs by crossing Qtd + Médio + RTD ULT
+  const entryLegs: DecodedTradeLeg[] = [];
+  const initQty = qtdValidated[0]?.qty ?? 1;
+  entryLegs.push({
+    type: 'ENTRY',
+    tsMs: qtdValidated[0]?.tsMs ?? startedMs,
+    qtyDelta: initQty,
+    qtyAfter: initQty,
+    price: anchoredEntryPrice,
+    source:
+      entryPriceSource === 'UNKNOWN' ? (matchedRtd ? 'RTD_ULT' : 'OCR_ULT') : entryPriceSource,
+  });
+
+  let legPrevQty = initQty;
+  let legPrevMedio = medioClean[0]?.value ?? anchoredEntryPrice;
+  for (let i = 1; i < qtdValidated.length; i++) {
+    const cur = qtdValidated[i];
+    if (cur.qty === legPrevQty) continue;
+    const delta = cur.qty - legPrevQty;
+    const nearestU = findNearest(ultimoClean, cur.tsMs, 900)?.value ?? null;
+    const nextMedioObj = medioClean.find((m) => m.tsMs >= cur.tsMs - 50 && m.tsMs <= cur.tsMs + 500) ?? null;
+    if (delta > 0) {
+      let addPrice: number | null = null;
+      let legSrc: DecodedTradeLeg['source'] = matchedRtd ? 'RTD_ULT' : 'OCR_ULT';
+      if (legPrevMedio != null && nextMedioObj != null && Math.abs(nextMedioObj.value - legPrevMedio) > 1e-4) {
+        const rawAdd = (nextMedioObj.value * cur.qty - legPrevMedio * legPrevQty) / delta;
+        const grid = tickSize / delta;
+        const snapped = grid > 0 ? Math.round(rawAdd / grid) * grid : roundHalfUp(rawAdd, 4);
+        const tol = Math.max(tickSize * 6, 4);
+        if (snapped > 0 && (nearestU == null || Math.abs(snapped - nearestU) <= tol)) {
+          addPrice = Number(snapped.toFixed(4));
+          legSrc = 'BOLETA_MEDIO';
+        }
+      }
+      if (addPrice == null) {
+        addPrice = nearestU ?? nextMedioObj?.value ?? legPrevMedio;
+        legSrc = nearestU != null ? (matchedRtd ? 'RTD_ULT' : 'OCR_ULT') : 'BOLETA_MEDIO';
+      }
+      entryLegs.push({
+        type: 'ADD',
+        tsMs: cur.tsMs,
+        qtyDelta: delta,
+        qtyAfter: cur.qty,
+        price: addPrice != null ? roundHalfUp(addPrice, 2) : null,
+        source: legSrc,
+      });
+    } else {
+      entryLegs.push({
+        type: 'PARTIAL',
+        tsMs: cur.tsMs,
+        qtyDelta: delta,
+        qtyAfter: cur.qty,
+        price: nearestU != null ? roundHalfUp(nearestU, 2) : null,
+        source: matchedRtd ? 'RTD_ULT' : 'OCR_ULT',
+      });
+    }
+    legPrevQty = cur.qty;
+    if (nextMedioObj) legPrevMedio = nextMedioObj.value;
+  }
+
   // Build ordered timeline of distinct event timestamps within [startedMs .. safeClosedMs]
   const tsSet = new Set<number>([startedMs]);
-  for (const s of qtdClean) tsSet.add(Math.max(startedMs, Math.min(safeClosedMs - 1, s.tsMs)));
+  for (const s of qtdValidated) tsSet.add(Math.max(startedMs, Math.min(safeClosedMs - 1, s.tsMs)));
   for (const s of medioClean) tsSet.add(Math.max(startedMs, Math.min(safeClosedMs - 1, s.tsMs)));
   for (const s of ultimoClean) tsSet.add(Math.max(startedMs, Math.min(safeClosedMs - 1, s.tsMs)));
   for (const s of raClean) tsSet.add(Math.max(startedMs, Math.min(safeClosedMs - 1, s.tsMs)));
@@ -642,28 +835,41 @@ export function reconstructTradeFromBundle(input: DecodedTradeBundleInput): Reco
   let uIdx = 0;
   let rIdx = 0;
 
-  let curQtd: number | null = qtdClean[0]?.qty ?? 1;
-  let curMedio: number | null = medioClean[0]?.value ?? null;
-  let curUltimo: number | null = ultimoClean[0]?.value ?? null;
+  let curQtd: number | null = qtdValidated[0]?.qty ?? 1;
+  let curMedio: number | null = medioClean[0]?.value ?? anchoredEntryPrice;
+  let curUltimo: number | null = ultimoClean[0]?.value ?? anchoredEntryPrice;
   let curRa: number | null = raClean[0]?.value ?? null;
 
-  const vp = getValorPonto(workspace, ativoBase);
+  const hasExplicitSide = qtdValidated.some((s) => s.side === side);
   let state = emptyTrackedTrade();
 
   for (let i = 0; i < timeline.length; i++) {
     const ts = timeline[i];
+    const nextTs = i + 1 < timeline.length ? timeline[i + 1] : safeClosedMs;
 
-    while (qIdx < qtdClean.length && qtdClean[qIdx].tsMs <= ts) {
-      curQtd = qtdClean[qIdx].qty;
+    while (qIdx < qtdValidated.length && qtdValidated[qIdx].tsMs <= ts) {
+      curQtd = qtdValidated[qIdx].qty;
       qIdx += 1;
     }
     while (mIdx < medioClean.length && medioClean[mIdx].tsMs <= ts) {
       curMedio = medioClean[mIdx].value;
       mIdx += 1;
     }
+    let winMinP: number | null = null;
+    let winMaxP: number | null = null;
     while (uIdx < ultimoClean.length && ultimoClean[uIdx].tsMs <= ts) {
       curUltimo = ultimoClean[uIdx].value;
+      if (winMinP == null || curUltimo < winMinP) winMinP = curUltimo;
+      if (winMaxP == null || curUltimo > winMaxP) winMaxP = curUltimo;
       uIdx += 1;
+    }
+    // Peek RTD ULT ticks occurring before next timeline step so sub-second wicks always feed MEP/MEN
+    if (matchedRtd) {
+      for (let pk = uIdx; pk < ultimoClean.length && ultimoClean[pk].tsMs < nextTs; pk++) {
+        const pv = ultimoClean[pk].value;
+        if (winMinP == null || pv < winMinP) winMinP = pv;
+        if (winMaxP == null || pv > winMaxP) winMaxP = pv;
+      }
     }
     while (rIdx < raClean.length && raClean[rIdx].tsMs <= ts) {
       curRa = raClean[rIdx].value;
@@ -694,16 +900,21 @@ export function reconstructTradeFromBundle(input: DecodedTradeBundleInput): Reco
       ativo: resolvedAtivo,
       ativo_base: ativoBase,
       lado: side,
+      lado_explicito: hasExplicitSide,
       contratos: curQtd,
       preco_medio: curMedio,
       preco_atual: curUltimo ?? curMedio,
       preco_atual_direto: curUltimo != null,
+      preco_min_janela: winMinP,
+      preco_max_janela: winMaxP,
       pontos_abertos:
         curUltimo != null && curMedio != null
           ? roundHalfUp(side === 'COMPRA' ? curUltimo - curMedio : curMedio - curUltimo, 2)
           : null,
       resultado_aberto: curRa,
-      observacao_ia: 'Captura Lossless 90 Hz (offline)',
+      observacao_ia: matchedRtd
+        ? `Máscaras + RTD (${matchedRtd.symbol})`
+        : 'Captura Lossless 90 Hz (offline)',
       confianca: 'ALTA',
       source: 'OCR_LOCAL',
       open_fee_sample: openFeeSample,
@@ -756,11 +967,26 @@ export function reconstructTradeFromBundle(input: DecodedTradeBundleInput): Reco
   });
 
   let draft = finalStep.closedDraft;
-  if (draft && extraTranscript && extraTranscript.length > 0) {
-    draft = {
-      ...draft,
-      live_transcript: [...(draft.live_transcript ?? []), ...extraTranscript].slice(-120),
-    };
+  if (draft) {
+    // Append compact audit summary of scale-in / partial legs (crossed between Médio + RTD ULT)
+    if (entryLegs.length > 1) {
+      const legSummary = entryLegs
+        .map((l) => {
+          const px = l.price != null ? `@ ${l.price}` : '@ —';
+          if (l.type === 'ENTRY') return `E:${l.qtyDelta}${px}`;
+          if (l.type === 'ADD') return `+${l.qtyDelta}${px}`;
+          return `P:${l.qtyDelta}${px}`;
+        })
+        .join(' → ');
+      const mergedNota = `${draft.nota ? `${draft.nota} | ` : ''}Pernas: ${legSummary}`.slice(0, 4000);
+      draft = { ...draft, nota: mergedNota };
+    }
+    if (extraTranscript && extraTranscript.length > 0) {
+      draft = {
+        ...draft,
+        live_transcript: [...(draft.live_transcript ?? []), ...extraTranscript].slice(-120),
+      };
+    }
   }
 
   return {
@@ -768,11 +994,18 @@ export function reconstructTradeFromBundle(input: DecodedTradeBundleInput): Reco
     rdBefore,
     rdAfter,
     usedSamples: {
-      qtd: qtdClean.length,
+      qtd: qtdValidated.length,
       medio: medioClean.length,
       resAberto: raClean.length,
       ultimo: ultimoClean.length,
       rtdTicks: matchedRtd ? matchedRtd.samples.length : 0,
+    },
+    crossCheck: {
+      rtdSymbol: matchedRtd?.symbol ?? null,
+      qtdCorrected,
+      raOutliersDropped,
+      entryPriceSource,
+      entryLegs,
     },
   };
 }

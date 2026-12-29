@@ -527,6 +527,7 @@ export function ReplaysView({
     blob?: Blob | null;
   }) => {
     const initialTime = Number.isFinite(opts.sourceEl?.currentTime) ? opts.sourceEl!.currentTime : curTime;
+    const safeInitTime = Math.max(0, initialTime || 0);
     const desktopApi = getDesktopApi();
     const isDirectDesktopUrl =
       opts.url.startsWith('diario-replay://') ||
@@ -540,7 +541,7 @@ export function ReplaysView({
           title: opts.title,
           resolution: opts.resolution,
           fps: opts.fps,
-          initialTime: Math.max(0, initialTime || 0),
+          initialTime: safeInitTime,
           mosaicLayout: opts.mosaicLayout ?? null,
         });
         if (res?.ok) {
@@ -549,21 +550,35 @@ export function ReplaysView({
           return;
         }
       } catch {
-        // Fall through to popup / theater fallback below
+        // Fall through to browser pop-out / theater fallback below
       }
     }
 
-    const blobUrl = opts.url || (opts.blob ? URL.createObjectURL(opts.blob) : '');
-    if (!blobUrl) return;
-    const safeTitle = opts.title.replace(/[<>]/g, '');
-    const safeMeta = `${opts.resolution || ''}${opts.fps ? ` · ${opts.fps} fps` : ''}`.replace(/[<>]/g, '');
-    const html = `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>${safeTitle}</title><style>html,body{margin:0;height:100%;background:#020617;color:#e2e8f0;font-family:ui-sans-serif,system-ui,sans-serif;display:flex;flex-direction:column}header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 14px;background:#0f172a;border-bottom:1px solid #1e293b;font-size:12px}.meta{color:#94a3b8;font-family:ui-monospace,monospace;font-size:11px}video{flex:1;width:100%;height:calc(100vh - 38px);object-fit:contain;background:#000}</style></head><body><header><strong>${safeTitle}</strong><span class="meta">${safeMeta}</span></header><video id="v" src="${blobUrl}" controls autoplay playsinline></video><script>const v=document.getElementById('v');v.addEventListener('loadedmetadata',()=>{if(${Math.max(0, initialTime || 0)}>0.1)v.currentTime=${Math.max(0, initialTime || 0)};},{once:true});</script></body></html>`;
+    const mediaUrl = opts.blob && opts.blob.size > 0 && !opts.url.startsWith('blob:')
+      ? URL.createObjectURL(opts.blob)
+      : opts.url || (opts.blob ? URL.createObjectURL(opts.blob) : '');
+    if (!mediaUrl) return;
+    const createdTempMediaUrl = mediaUrl !== opts.url;
+
+    const escapeHtml = (s: string) =>
+      String(s || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+
+    const safeTitle = escapeHtml(opts.title);
+    const safeMeta = escapeHtml(`${opts.resolution || ''}${opts.fps ? `${opts.resolution ? ' · ' : ''}${opts.fps} fps` : ''}`);
+    const safeMediaUrl = escapeHtml(mediaUrl);
+    const html = `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>${safeTitle}</title><style>*{box-sizing:border-box}html,body{margin:0;height:100%;background:#020617;color:#e2e8f0;font-family:ui-sans-serif,system-ui,sans-serif;display:flex;flex-direction:column;overflow:hidden}header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 14px;background:#0f172a;border-bottom:1px solid #1e293b;font-size:12px}.meta{color:#94a3b8;font-family:ui-monospace,monospace;font-size:11px;background:#1e293b;padding:2px 6px;border-radius:4px}video{flex:1;width:100%;height:calc(100vh - 40px);object-fit:contain;background:#000}</style></head><body><header><strong>${safeTitle}</strong>${safeMeta ? `<span class="meta">${safeMeta}</span>` : ''}</header><video id="v" src="${safeMediaUrl}" controls autoplay playsinline></video><script>var v=document.getElementById('v');v.addEventListener('loadedmetadata',function(){if(${safeInitTime}>0.1&&isFinite(v.duration))v.currentTime=Math.min(v.duration,${safeInitTime});},{once:true});</script></body></html>`;
     const htmlBlob = new Blob([html], { type: 'text/html;charset=utf-8' });
     const viewerUrl = URL.createObjectURL(htmlBlob);
-    const win = window.open(viewerUrl, '_blank', 'noopener,width=1280,height=760');
+    // Note: Do NOT pass 'noopener' here — per HTML spec, window.open returns null whenever 'noopener' is set,
+    // which would falsely trigger the popup-blocked fallback and immediately revoke viewerUrl!
+    const win = window.open(viewerUrl, '_blank', 'width=1280,height=760,resizable=yes');
     if (!win) {
       URL.revokeObjectURL(viewerUrl);
-      if (!opts.url && blobUrl.startsWith('blob:')) URL.revokeObjectURL(blobUrl);
+      if (createdTempMediaUrl) URL.revokeObjectURL(mediaUrl);
       openVideoTheater({
         url: opts.url,
         title: opts.title,
@@ -574,12 +589,18 @@ export function ReplaysView({
       });
       return;
     }
+    try {
+      win.opener = null;
+      win.focus();
+    } catch {
+      // Ignore cross-origin opener protections
+    }
     getAllActiveVideos().forEach((v) => v.pause());
     setPlaying(false);
     window.setTimeout(() => {
       URL.revokeObjectURL(viewerUrl);
-      if (!opts.url && blobUrl.startsWith('blob:')) URL.revokeObjectURL(blobUrl);
-    }, 60_000);
+      if (createdTempMediaUrl) URL.revokeObjectURL(mediaUrl);
+    }, 120_000);
   };
 
   const toggleTheaterNativeFullscreen = () => {

@@ -60,7 +60,7 @@ import type {
 } from './types/diario.ts';
 import { makeSafeId, reconcileExecutions } from './utils/tradingMath.ts';
 import { canUpgradeAuditSource, type ProfitAuditSource } from './utils/profitAudit.ts';
-import { getDesktopApi, parseDesktopAuthHandoffParams, type DesktopUpdateState } from './utils/desktopBridge.ts';
+import { getDesktopApi, isDesktopApp, parseDesktopAuthHandoffParams, type DesktopUpdateState } from './utils/desktopBridge.ts';
 
 const NAV_TABS: Array<{ id: TabId; label: string; icon: typeof Radio; shortcut: string }> = [
   { id: 'live', label: 'Ao Vivo', icon: Radio, shortcut: 'Alt+1' },
@@ -79,6 +79,8 @@ function DiarioVivoShell() {
     return saved === 'light' ? 'light' : 'dark';
   });
 
+  const desktopMode = isDesktopApp();
+  const visibleTabs = desktopMode ? NAV_TABS : NAV_TABS.filter((t) => t.id !== 'live');
   const [tab, setTab] = useState<TabId>('analytics');
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [activeWsId, setActiveWsId] = useState<string>('');
@@ -134,18 +136,24 @@ function DiarioVivoShell() {
   }, [theme]);
 
   useEffect(() => {
+    if (!desktopMode && tab === 'live') {
+      setTab('analytics');
+    }
+  }, [desktopMode, tab]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.altKey && e.key >= '1' && e.key <= '7') {
         const idx = Number(e.key) - 1;
-        if (NAV_TABS[idx]) {
+        if (visibleTabs[idx]) {
           e.preventDefault();
-          setTab(NAV_TABS[idx].id);
+          setTab(visibleTabs[idx].id);
         }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [visibleTabs]);
 
   const toggleTheme = async () => {
     const next: ThemeMode = theme === 'dark' ? 'light' : 'dark';
@@ -694,14 +702,14 @@ function DiarioVivoShell() {
 
           {/* Zone 2: Horizontal Primary Navigation (desktop) */}
           <nav className="hidden lg:flex items-center gap-0.5 xl:gap-1 overflow-x-auto">
-            {NAV_TABS.map((item) => {
+            {visibleTabs.map((item, idx) => {
               const Icon = item.icon;
               const active = tab === item.id;
               return (
                 <button
                   key={item.id}
                   type="button"
-                  title={`${item.label} (${item.shortcut})`}
+                  title={`${item.label} (Alt+${idx + 1})`}
                   onClick={() => setTab(item.id)}
                   className={`inline-flex items-center gap-1.5 px-2.5 xl:px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition ${
                     active
@@ -759,7 +767,7 @@ function DiarioVivoShell() {
         {/* Mobile / tablet horizontal nav strip */}
         <div className="lg:hidden border-t border-slate-200 dark:border-slate-800/80 overflow-x-auto">
           <div className="flex items-center gap-1 px-3 py-1.5 min-w-max">
-            {NAV_TABS.map((item) => {
+            {visibleTabs.map((item) => {
               const Icon = item.icon;
               const active = tab === item.id;
               return (
@@ -890,39 +898,41 @@ function DiarioVivoShell() {
           </div>
         ) : (
           <>
-            <div
-              aria-hidden={tab !== 'live'}
-              className={
-                tab === 'live'
-                  ? ''
-                  : 'invisible pointer-events-none fixed left-[-10000px] top-0 w-[1280px] h-[900px] overflow-hidden'
-              }
-            >
-              <AoVivoView
-                isActiveTab={tab === 'live'}
-                workspace={activeWorkspace}
-                workspaces={workspaces}
-                operations={operations}
-                checkins={checkins}
-                onSwitchWorkspace={(id) => void handleSwitchWorkspace(id)}
-                onCreateOperation={handleCreateOperation}
-                onUpdateOperation={handleUpdateOperation}
-                onBackgroundAnalyzeOperation={(op) => handleAnalyzeWithAi(op, { includeKeyframes: true, silent: true })}
-                onUpdateWorkspace={handleUpdateWorkspace}
-                onOpenReplay={(id) => {
-                  setSelectedReplayId(id);
-                  setTab('replays');
-                }}
-                onCreateCheckin={handleCreateCheckin}
-                onGoAjustes={() => setTab('ajustes')}
-                onOpenProfitPaste={() => {
-                  setImportInitialTab('csv');
-                  setImportOpen(true);
-                }}
-                onCommitExecutions={handleCommitExecutions}
-                notify={notify}
-              />
-            </div>
+            {desktopMode && (
+              <div
+                aria-hidden={tab !== 'live'}
+                className={
+                  tab === 'live'
+                    ? ''
+                    : 'invisible pointer-events-none fixed left-[-10000px] top-0 w-[1280px] h-[900px] overflow-hidden'
+                }
+              >
+                <AoVivoView
+                  isActiveTab={tab === 'live'}
+                  workspace={activeWorkspace}
+                  workspaces={workspaces}
+                  operations={operations}
+                  checkins={checkins}
+                  onSwitchWorkspace={(id) => void handleSwitchWorkspace(id)}
+                  onCreateOperation={handleCreateOperation}
+                  onUpdateOperation={handleUpdateOperation}
+                  onBackgroundAnalyzeOperation={(op) => handleAnalyzeWithAi(op, { includeKeyframes: true, silent: true })}
+                  onUpdateWorkspace={handleUpdateWorkspace}
+                  onOpenReplay={(id) => {
+                    setSelectedReplayId(id);
+                    setTab('replays');
+                  }}
+                  onCreateCheckin={handleCreateCheckin}
+                  onGoAjustes={() => setTab('ajustes')}
+                  onOpenProfitPaste={() => {
+                    setImportInitialTab('csv');
+                    setImportOpen(true);
+                  }}
+                  onCommitExecutions={handleCommitExecutions}
+                  notify={notify}
+                />
+              </div>
+            )}
             {tab === 'analytics' && (
               <AnalyticsView
                 workspace={activeWorkspace}

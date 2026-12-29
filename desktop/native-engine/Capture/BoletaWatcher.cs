@@ -34,6 +34,7 @@ public sealed class SealedTradeBundle
         ["medio"] = new(),
         ["res_aberto"] = new(),
         ["ultimo"] = new(),
+        ["bid_ask"] = new(),
     };
     public Dictionary<string, RtdQuoteDto> RtdEntrySnapshot { get; init; } = new();
     public Dictionary<string, List<RtdTickDto>> RtdTicksBySym { get; set; } = new();
@@ -62,8 +63,8 @@ public sealed unsafe class BoletaWatcher : IDisposable
     private readonly List<CapturedMaskFrame> _idleRdRing = new();
 
     private bool _enabled;
-    private int _idleHz = 15;
-    private int _activeHz = 30;
+    private int _idleHz = 30;
+    private int _activeHz = 90;
     private Dictionary<string, RoiRectDto> _rois = new(StringComparer.OrdinalIgnoreCase);
     private string _boletaBackend = "dxgi_zero_gdi";
 
@@ -109,9 +110,9 @@ public sealed unsafe class BoletaWatcher : IDisposable
         lock (_lock)
         {
             _enabled = req.enabled;
-            // Lightweight zero-lag cadence: 15 Hz flat (~66ms), 30 Hz in-position (~33ms — matches Profit UI refresh)
-            _idleHz = Math.Clamp(req.idleHz <= 0 ? 15 : req.idleHz, 10, 15);
-            _activeHz = Math.Clamp(req.activeHz <= 0 ? 30 : req.activeHz, 20, 30);
+            // Zero-GDI DXGI cadence: 30 Hz flat (~33ms), 90 Hz in-position (~11ms) — unchanged pixels return in ~0.01ms
+            _idleHz = Math.Clamp(req.idleHz <= 0 ? 30 : req.idleHz, 10, 60);
+            _activeHz = Math.Clamp(req.activeHz <= 0 ? 90 : req.activeHz, 20, 120);
             _rois = req.rois != null
                 ? new Dictionary<string, RoiRectDto>(req.rois, StringComparer.OrdinalIgnoreCase)
                 : new Dictionary<string, RoiRectDto>(StringComparer.OrdinalIgnoreCase);
@@ -222,6 +223,7 @@ public sealed unsafe class BoletaWatcher : IDisposable
         SealedTradeBundle? active = null;
         int openStreak = 0;
         int flatStreak = 0;
+        int flipStreak = 0;
         int loopCount = 0;
         long hzWindowStart = sw.ElapsedMilliseconds;
         long lastIdleRdMs = 0;
@@ -242,7 +244,8 @@ public sealed unsafe class BoletaWatcher : IDisposable
                 enabled = _enabled;
                 idleHz = _idleHz;
                 activeHz = _activeHz;
-                rois = new Dictionary<string, RoiRectDto>(_rois, StringComparer.OrdinalIgnoreCase);
+                // _rois is replaced atomically on Configure(), so reading the reference avoids per-tick heap allocs
+                rois = _rois;
             }
 
             if (!enabled || !rois.TryGetValue("qtd", out var qtdRoi) || qtdRoi.width <= 0 || qtdRoi.height <= 0)
@@ -274,7 +277,7 @@ public sealed unsafe class BoletaWatcher : IDisposable
             long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             bool includeUltimoFallback = !_rtd.IsRtdConnected;
 
-            bool wantIdleRd = active == null && (nowMs - lastIdleRdMs >= 650) &&
+            bool wantIdleRd = active == null && (nowMs - lastIdleRdMs >= 800) &&
                               rois.TryGetValue("res_dia", out var idleRdRoi) && idleRdRoi.width > 0 && idleRdRoi.height > 0;
 
             // Compute compact capture bounding box (Qtd only when flat; active union box while in position)
@@ -494,7 +497,9 @@ public sealed unsafe class BoletaWatcher : IDisposable
 
                     if (side == null && !isWhiteOccluded)
                     {
+                        flipStreak = 0;
                         flatStreak++;
+                        // 3 consecutive flat ticks (~33ms at 90 Hz) debounces single-frame flicker while separating rapid scalps
                         if (flatStreak >= 3)
                         {
                             CapturePostCloseResDia(active, rois, fallbackSurface, ref dxgiSingleBuf);
@@ -514,9 +519,50 @@ public sealed unsafe class BoletaWatcher : IDisposable
                             }
                         }
                     }
+                    else if (side != null && side != active.Side && !isWhiteOccluded)
+                    {
+                        // Direct reversal / flip without flat gap: seal old bundle cleanly and immediately open new one
+                        flatStreak = 0;
+                        flipStreak++;
+                        if (flipStreak >= 3)
+                        {
+                            CapturePostCloseResDia(active, rois, fallbackSurface, ref dxgiSingleBuf);
+                            SealActiveBundle(active);
+                            long closedAt = active.ClosedMs;
+
+                            int newId = Interlocked.Increment(ref _nextBundleId);
+                            var entrySnap = _rtd.BeginTradeTickCollection();
+                            active = new SealedTradeBundle
+                            {
+                                BundleId = newId,
+                                Side = side,
+                                StartedMs = nowMs,
+                                RtdEntrySnapshot = entrySnap,
+                            };
+                            lock (_lock)
+                            {
+                                if (active.RdBefore.Count == 0 && _idleRdRing.Count > 0)
+                                {
+                                    foreach (var f in _idleRdRing) active.RdBefore.Add(f);
+                                }
+                            }
+                            flipStreak = 0;
+                            lastDxgiUnionSeq = 0;
+                            lock (_lock)
+                            {
+                                _inPosition = true;
+                                _activeSide = side;
+                                _activeStartedMs = nowMs;
+                                _lastClosedMs = closedAt;
+                                _phase = "IN_POSITION";
+                                _activeBundleId = newId;
+                            }
+                        }
+                    }
                     else
                     {
                         flatStreak = 0;
+                        flipStreak = 0;
                     }
                 }
             }
@@ -532,14 +578,14 @@ public sealed unsafe class BoletaWatcher : IDisposable
             }
 
             int targetHz = active != null ? activeHz : idleHz;
-            int targetMs = Math.Max(28, 1000 / Math.Max(10, targetHz));
+            int targetMs = Math.Max(10, 1000 / Math.Max(10, targetHz));
             int spent = (int)(sw.ElapsedMilliseconds - tickStart);
-            int waitMs = Math.Max(6, targetMs - spent);
+            int waitMs = Math.Max(1, targetMs - spent);
             if (_cts.Token.WaitHandle.WaitOne(waitMs)) break;
         }
     }
 
-    private static readonly string[] ActiveKindsWithUltimo = { "qtd", "medio", "res_aberto", "ultimo" };
+    private static readonly string[] ActiveKindsWithUltimo = { "qtd", "medio", "res_aberto", "ultimo", "bid_ask" };
     private static readonly string[] ActiveKindsNoUltimo = { "qtd", "medio", "res_aberto" };
 
     private static bool TryComputeUnionBounds(
@@ -697,11 +743,11 @@ public sealed unsafe class BoletaWatcher : IDisposable
         ref byte[] singleBuf)
     {
         if (!rois.TryGetValue("res_dia", out var rdRoi) || rdRoi.width <= 0 || rdRoi.height <= 0) return;
-        // Take 3 brisk post-close settling samples (~105ms apart, ~210ms total) so Profit Pro updates Res. do Dia
-        // while keeping turnaround ultra-fast for consecutive scalps 1-3s apart!
-        for (int i = 0; i < 3; i++)
+        // Take 2 brisk post-close settling samples (~85ms apart) to capture Profit Pro's updated Res. do Dia
+        // while keeping turnaround short for consecutive same-direction scalps <1-2s apart.
+        for (int i = 0; i < 2; i++)
         {
-            if (i > 0 && _cts.Token.WaitHandle.WaitOne(105)) break;
+            if (i > 0 && _cts.Token.WaitHandle.WaitOne(85)) break;
             long ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             var frame = CaptureSingleMaskZeroGdiOrFallback(rdRoi, ts, ref singleBuf, surface);
             if (frame != null)

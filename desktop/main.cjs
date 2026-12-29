@@ -768,12 +768,208 @@ function buildOfflineHtml(targetUrl, errText) {
 </html>`)}`;
 }
 
+const replayViewerHtmlMap = new Map();
+const replayPopoutWindows = new Set();
+
+function escapeReplayHtml(value) {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function isAllowedReplayUrl(urlStr) {
+  if (typeof urlStr !== 'string') return false;
+  const trimmed = urlStr.trim();
+  if (!trimmed) return false;
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol === `${REPLAY_SCHEME}:`) return true;
+    if (u.protocol === 'https:') return true;
+    if (u.protocol === 'http:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost')) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function buildReplayPopoutHtml({ url, title, resolution, fps, initialTime, mosaicLayout }) {
+  const safeUrl = escapeReplayHtml(url);
+  const safeTitle = escapeReplayHtml(title || 'Replay — Diário Vivo');
+  const metaParts = [];
+  if (resolution) metaParts.push(String(resolution).trim());
+  if (Number.isFinite(Number(fps)) && Number(fps) > 0) metaParts.push(`${Number(fps)} fps`);
+  const safeMeta = escapeReplayHtml(metaParts.join(' · '));
+  const initSec = Number.isFinite(Number(initialTime)) ? Math.max(0, Number(initialTime)) : 0;
+
+  const validLayout =
+    mosaicLayout &&
+    Number(mosaicLayout.width) > 0 &&
+    Number(mosaicLayout.height) > 0 &&
+    Array.isArray(mosaicLayout.quadrants) &&
+    mosaicLayout.quadrants.length > 1
+      ? {
+          width: Number(mosaicLayout.width),
+          height: Number(mosaicLayout.height),
+          quadrants: mosaicLayout.quadrants
+            .filter((q) => q && Number(q.w) > 0 && Number(q.h) > 0)
+            .map((q) => ({
+              slot: Number(q.slot || 0),
+              label: String(q.label || `T${q.slot || ''}`).slice(0, 32),
+              x: Number(q.x || 0),
+              y: Number(q.y || 0),
+              w: Number(q.w || 1),
+              h: Number(q.h || 1),
+            })),
+        }
+      : null;
+
+  const layoutJson = JSON.stringify(validLayout).replace(/</g, '\\u003c');
+  const zoomButtonsHtml = validLayout
+    ? `<div class="group" id="zoomGroup">
+         <button type="button" class="btn active" data-zoom="ALL">Todas</button>
+         ${validLayout.quadrants
+           .map(
+             (q) =>
+               `<button type="button" class="btn" data-zoom="${escapeReplayHtml(q.slot)}">${escapeReplayHtml(q.label || `T${q.slot}`)}</button>`
+           )
+           .join('')}
+       </div>`
+    : '';
+
+  return `<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <title>${safeTitle}</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; background: #020617; color: #e2e8f0; font-family: system-ui, -apple-system, Segoe UI, sans-serif; overflow: hidden; display: flex; flex-direction: column; }
+    header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; padding: 8px 14px; background: #0f172a; border-bottom: 1px solid #1e293b; font-size: 12px; }
+    .title-wrap { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 46vw; }
+    .meta { color: #94a3b8; font-family: ui-monospace, monospace; font-size: 11px; background: #1e293b; padding: 2px 6px; border-radius: 4px; }
+    .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .group { display: flex; align-items: center; gap: 2px; background: #020617; border: 1px solid #334155; border-radius: 6px; padding: 2px; }
+    .btn { background: transparent; color: #cbd5e1; border: 0; border-radius: 4px; padding: 4px 8px; font-size: 11px; font-weight: 600; cursor: pointer; }
+    .btn:hover { background: #1e293b; color: #fff; }
+    .btn.active { background: #10b981; color: #020617; }
+    .btn.fs { border: 1px solid #334155; padding: 4px 10px; }
+    .stage { flex: 1; position: relative; background: #000; overflow: hidden; display: flex; align-items: center; justify-content: center; }
+    video { width: 100%; height: 100%; object-fit: contain; background: #000; transform-origin: 0 0; transition: transform 150ms ease; }
+    video.zoomed { object-fit: fill; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="title-wrap">
+      <span class="title" title="${safeTitle}">${safeTitle}</span>
+      ${safeMeta ? `<span class="meta">${safeMeta}</span>` : ''}
+    </div>
+    <div class="controls">
+      ${zoomButtonsHtml}
+      <div class="group" id="speedGroup">
+        <button type="button" class="btn" data-speed="0.5">0.5x</button>
+        <button type="button" class="btn active" data-speed="1">1x</button>
+        <button type="button" class="btn" data-speed="1.5">1.5x</button>
+        <button type="button" class="btn" data-speed="2">2x</button>
+      </div>
+      <button type="button" class="btn fs" id="fsBtn">Tela cheia</button>
+    </div>
+  </header>
+  <div class="stage" id="stage">
+    <video id="v" src="${safeUrl}" controls autoplay playsinline></video>
+  </div>
+  <script>
+    (function () {
+      var layout = ${layoutJson};
+      var v = document.getElementById('v');
+      var stage = document.getElementById('stage');
+      var fsBtn = document.getElementById('fsBtn');
+      var initSec = ${initSec};
+
+      v.addEventListener('loadedmetadata', function () {
+        if (initSec > 0.1 && isFinite(v.duration)) {
+          v.currentTime = Math.min(v.duration, initSec);
+        }
+      }, { once: true });
+
+      var speedGroup = document.getElementById('speedGroup');
+      if (speedGroup) {
+        speedGroup.addEventListener('click', function (ev) {
+          var btn = ev.target.closest('button[data-speed]');
+          if (!btn) return;
+          var s = parseFloat(btn.getAttribute('data-speed') || '1');
+          v.playbackRate = s;
+          speedGroup.querySelectorAll('button').forEach(function (b) { b.classList.toggle('active', b === btn); });
+        });
+      }
+
+      var zoomGroup = document.getElementById('zoomGroup');
+      if (zoomGroup && layout) {
+        zoomGroup.addEventListener('click', function (ev) {
+          var btn = ev.target.closest('button[data-zoom]');
+          if (!btn) return;
+          var z = btn.getAttribute('data-zoom') || 'ALL';
+          zoomGroup.querySelectorAll('button').forEach(function (b) { b.classList.toggle('active', b === btn); });
+          if (z === 'ALL') {
+            v.classList.remove('zoomed');
+            v.style.transform = '';
+            return;
+          }
+          var q = layout.quadrants.find(function (item) { return String(item.slot) === z; });
+          if (!q) return;
+          var scaleX = layout.width / q.w;
+          var scaleY = layout.height / q.h;
+          var txPct = (-q.x / layout.width) * 100;
+          var tyPct = (-q.y / layout.height) * 100;
+          v.classList.add('zoomed');
+          v.style.transform = 'scale(' + scaleX + ', ' + scaleY + ') translate(' + txPct + '%, ' + tyPct + '%)';
+        });
+      }
+
+      if (fsBtn) {
+        fsBtn.addEventListener('click', function () {
+          if (document.fullscreenElement) {
+            document.exitFullscreen && document.exitFullscreen().catch(function () {});
+          } else {
+            stage.requestFullscreen && stage.requestFullscreen().catch(function () {});
+          }
+        });
+      }
+
+      window.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Escape' && document.fullscreenElement) {
+          document.exitFullscreen && document.exitFullscreen().catch(function () {});
+        }
+      });
+    })();
+  </script>
+</body>
+</html>`;
+}
+
 function setupReplayProtocol() {
   protocol.handle(REPLAY_SCHEME, async (request) => {
     try {
       const url = new URL(request.url);
-      // diario-replay://local/<workspaceId>/<fileName>
+      // diario-replay://local/<workspaceId>/<fileName> or diario-replay://local/__replay_viewer__/<token>
       const parts = url.pathname.split('/').filter(Boolean).map((p) => decodeURIComponent(p));
+      if (parts[0] === '__replay_viewer__' && parts[1]) {
+        const html = replayViewerHtmlMap.get(parts[1]);
+        if (!html) {
+          return new Response('Player expirado', { status: 404 });
+        }
+        return new Response(html, {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+          },
+        });
+      }
       if (parts.length < 2) {
         return new Response('Arquivo não especificado', { status: 400 });
       }
@@ -1104,6 +1300,63 @@ function registerIpcHandlers() {
     const dir = workspaceId ? getWorkspaceReplaysDir(workspaceId) : getReplaysRootDir();
     await shell.openPath(dir);
     return true;
+  });
+
+  ipcMain.handle('desktop:open-replay-window', async (event, input) => {
+    assertTrustedIpc(event);
+    try {
+      const rawUrl = typeof input?.url === 'string' ? input.url.trim() : '';
+      if (!isAllowedReplayUrl(rawUrl)) {
+        return { ok: false, error: 'URL de replay não autorizada.' };
+      }
+
+      const token = crypto.randomBytes(16).toString('hex');
+      const html = buildReplayPopoutHtml({
+        url: rawUrl,
+        title: typeof input?.title === 'string' ? input.title.slice(0, 180) : 'Replay — Diário Vivo',
+        resolution: typeof input?.resolution === 'string' ? input.resolution.slice(0, 32) : undefined,
+        fps: input?.fps,
+        initialTime: input?.initialTime,
+        mosaicLayout: input?.mosaicLayout ?? null,
+      });
+      replayViewerHtmlMap.set(token, html);
+
+      // Keep at most 12 open pop-out replay HTML entries in RAM
+      if (replayViewerHtmlMap.size > 12) {
+        const oldestKey = replayViewerHtmlMap.keys().next().value;
+        if (oldestKey && oldestKey !== token) replayViewerHtmlMap.delete(oldestKey);
+      }
+
+      const popout = new BrowserWindow({
+        width: 1280,
+        height: 760,
+        minWidth: 640,
+        minHeight: 400,
+        title: typeof input?.title === 'string' && input.title.trim() ? input.title.trim().slice(0, 140) : 'Replay — Diário Vivo',
+        backgroundColor: '#020617',
+        autoHideMenuBar: true,
+        webPreferences: {
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+          backgroundThrottling: false,
+        },
+      });
+      popout.setMenu(null);
+      replayPopoutWindows.add(popout);
+
+      popout.on('closed', () => {
+        replayPopoutWindows.delete(popout);
+        replayViewerHtmlMap.delete(token);
+      });
+
+      const viewerUrl = `${REPLAY_SCHEME}://local/__replay_viewer__/${token}`;
+      await popout.loadURL(viewerUrl);
+      popout.focus();
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Falha ao abrir janela de replay.' };
+    }
   });
 
   ipcMain.handle('desktop:get-update-status', (event) => {
@@ -1451,15 +1704,15 @@ function createMainWindow() {
   mainWindow.on('resize', scheduleSaveWindowState);
   mainWindow.on('close', scheduleSaveWindowState);
 
-  // Auto-grant screen/microphone/notifications permissions only for trusted Diário Vivo origins
-  const allowedPermissions = new Set(['media', 'display-capture', 'audioCapture', 'notifications', 'clipboard-read']);
+  // Auto-grant screen/microphone/notifications/fullscreen permissions only for trusted Diário Vivo origins
+  const allowedPermissions = new Set(['media', 'display-capture', 'audioCapture', 'notifications', 'clipboard-read', 'fullscreen']);
   session.defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) => {
     const url = requestingOrigin || webContents?.getURL?.() || '';
-    return isTrustedSenderUrl(url) && allowedPermissions.has(permission);
+    return (isTrustedSenderUrl(url) || url.startsWith(`${REPLAY_SCHEME}://local`)) && allowedPermissions.has(permission);
   });
   session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
     const url = webContents?.getURL?.() || '';
-    callback(isTrustedSenderUrl(url) && allowedPermissions.has(permission));
+    callback((isTrustedSenderUrl(url) || url.startsWith(`${REPLAY_SCHEME}://local`)) && allowedPermissions.has(permission));
   });
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -1474,6 +1727,25 @@ function createMainWindow() {
             contextIsolation: true,
             nodeIntegration: false,
             sandbox: true,
+          },
+        },
+      };
+    }
+    if (typeof url === 'string' && url.startsWith('blob:')) {
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          width: 1280,
+          height: 760,
+          minWidth: 640,
+          minHeight: 400,
+          backgroundColor: '#020617',
+          autoHideMenuBar: true,
+          webPreferences: {
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true,
+            backgroundThrottling: false,
           },
         },
       };

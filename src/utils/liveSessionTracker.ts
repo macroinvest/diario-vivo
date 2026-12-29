@@ -674,7 +674,7 @@ function buildClosedDraft(
   // Before any partial exit, Res. Aberto excursions and price-bound excursions measure the exact same
   // position — merge both so a fast wick seen by Res. Aberto is never discarded by a lagging LAST read.
   // After a partial exit, keep price-bound excursions authoritative since Res. Aberto shrinks on partials.
-  const excAgreeTol = Math.max(6, Math.abs(resPontosFinal ?? 0) * 1.5 + 8);
+  const excAgreeTol = Math.max(4, Math.abs(resPontosFinal ?? 0) * 0.5 + 4);
   const finalMep =
     priceExcursions.mep != null && priceExcursions.men != null
       ? !state.hadPartial && profitExcursions?.mep != null
@@ -1349,16 +1349,23 @@ export function applyScreenSnapshot(
     const hasPriceExc = priceExc.mep != null && priceExc.men != null;
     const baseMep = nextExcursions?.mep ?? updateMep(prev.mep, derivedPts);
     const baseMen = nextExcursions?.men ?? updateMen(prev.men, derivedPts);
-    const nextMep = hasPriceExc
-      ? !hadPartial && nextExcursions?.mep != null
-        ? mergeMep(priceExc.mep, nextExcursions.mep)
-        : priceExc.mep
-      : mergeMep(baseMep, priceExc.mep);
-    const nextMen = hasPriceExc
-      ? !hadPartial && nextExcursions?.men != null
-        ? mergeMen(priceExc.men, nextExcursions.men)
-        : priceExc.men
-      : mergeMen(baseMen, priceExc.men);
+    const liveExcTol = Math.max(4, Math.abs(pts ?? 0) * 0.5 + 4);
+    const nextMep =
+      priceExc.mep != null && priceExc.men != null
+        ? !hadPartial && nextExcursions?.mep != null
+          ? Math.abs(priceExc.mep - nextExcursions.mep) <= liveExcTol
+            ? mergeMep(priceExc.mep, nextExcursions.mep)
+            : nextExcursions.mep
+          : priceExc.mep
+        : mergeMep(baseMep, priceExc.mep);
+    const nextMen =
+      priceExc.mep != null && priceExc.men != null
+        ? !hadPartial && nextExcursions?.men != null
+          ? Math.abs(priceExc.men - nextExcursions.men) <= liveExcTol
+            ? mergeMen(priceExc.men, nextExcursions.men)
+            : nextExcursions.men
+          : priceExc.men
+        : mergeMen(baseMen, priceExc.men);
 
     return {
       nextState: {

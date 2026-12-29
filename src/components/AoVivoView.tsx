@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDownRight,
   ArrowLeftRight,
   ArrowUpRight,
@@ -142,13 +143,10 @@ import {
 import {
   buildWindowsConnectorBat,
   buildWindowsRtdBridgeScript,
-  computeTurboTargetHz,
   DEFAULT_BUNDLE_CONFIG_URL,
   DEFAULT_BUNDLE_POP_URL,
   DEFAULT_BUNDLE_PROBE_URL,
   DEFAULT_BUNDLE_STATUS_URL,
-  DEFAULT_HF_CONFIG_URL,
-  DEFAULT_HF_FRAMES_URL,
   DEFAULT_HF_MONITORS_URL,
   DEFAULT_PROFIT_AUDIT_URL,
   DEFAULT_PROFIT_EXPORTS_URL,
@@ -719,6 +717,14 @@ export function AoVivoView({
   const [bridgeReachable, setBridgeReachable] = useState(false);
   const [rtdActiveSymbol, setRtdActiveSymbol] = useState<string | null>(null);
   const [rtdLastPrice, setRtdLastPrice] = useState<number | null>(null);
+  const [rtdLiveInfo, setRtdLiveInfo] = useState<{
+    ocp: number | null;
+    ovd: number | null;
+    hora: string | null;
+    isReplay: boolean;
+    quoteCount: number;
+    source: string;
+  } | null>(null);
   const [rtdGuideOpen, setRtdGuideOpen] = useState(false);
   const [rtdWatchDir, setRtdWatchDir] = useState<string | null>(null);
   const [hfTurboEnabled, setHfTurboEnabled] = useState<boolean>(() => {
@@ -744,6 +750,8 @@ export function AoVivoView({
   const [desktopReplaysDir, setDesktopReplaysDir] = useState<string>('');
   const [windowDisplayId, setWindowDisplayId] = useState<string | null>(null);
   const [restartingConnector, setRestartingConnector] = useState(false);
+  const [autoRestartingConnector, setAutoRestartingConnector] = useState(false);
+  const autoRestartAttemptedRef = useRef(false);
   const [autoMinimizeOnStart, setAutoMinimizeOnStart] = useState<boolean>(() => {
     try {
       const saved = window.localStorage.getItem('dv_desktop_auto_minimize');
@@ -755,9 +763,9 @@ export function AoVivoView({
   const [lightRecordMode, setLightRecordMode] = useState<boolean>(() => {
     try {
       const saved = window.localStorage.getItem('dv_light_record_mode');
-      return saved === null ? true : saved === '1';
+      return saved === '1';
     } catch {
-      return true;
+      return false;
     }
   });
   const lightRecordModeRef = useRef(lightRecordMode);
@@ -937,6 +945,7 @@ export function AoVivoView({
       setBridgeReachable(false);
       setRtdActiveSymbol(null);
       setRtdLastPrice(null);
+      setRtdLiveInfo(null);
       rtdLatestPayloadRef.current = null;
       rtdLastOkMsRef.current = 0;
       return;
@@ -994,8 +1003,36 @@ export function AoVivoView({
           setRtdActiveSymbol((prev) => (prev === nextSym ? prev : nextSym));
           const nextUlt = sel?.quote.ult ?? null;
           setRtdLastPrice((prev) => (prev === nextUlt ? prev : nextUlt));
+          const quoteCount = Object.values(parsed.quotes ?? {}).filter((q) => q && q.ult != null && q.ult > 0).length;
+          const nextOcp = sel?.quote.ocp ?? null;
+          const nextOvd = sel?.quote.ovd ?? null;
+          const nextHora = sel?.quote.hora ?? null;
+          const nextIsReplay = Boolean(sel?.quote.isReplay || nextSym?.endsWith('_G_0'));
+          const nextSource = parsed.source || '';
+          setRtdLiveInfo((prev) => {
+            if (
+              prev &&
+              prev.ocp === nextOcp &&
+              prev.ovd === nextOvd &&
+              prev.hora === nextHora &&
+              prev.isReplay === nextIsReplay &&
+              prev.quoteCount === quoteCount &&
+              prev.source === nextSource
+            ) {
+              return prev;
+            }
+            return {
+              ocp: nextOcp,
+              ovd: nextOvd,
+              hora: nextHora,
+              isReplay: nextIsReplay,
+              quoteCount,
+              source: nextSource,
+            };
+          });
         } else {
           setRtdStatus((prev) => (prev === 'offline' ? prev : 'offline'));
+          setRtdLiveInfo(null);
         }
       } catch {
         window.clearTimeout(abortId);
@@ -1008,6 +1045,7 @@ export function AoVivoView({
           if (Date.now() - rtdLastOkMsRef.current > 3500) {
             setRtdActiveSymbol((prev) => (prev === null ? prev : null));
             setRtdLastPrice((prev) => (prev === null ? prev : null));
+            setRtdLiveInfo((prev) => (prev === null ? prev : null));
           }
         }
       }
@@ -2622,17 +2660,17 @@ export function AoVivoView({
             (r) => r.kind === 'qtd' || r.kind === 'medio' || r.kind === 'res_aberto'
           )
         );
-      // Lightweight HD capture: 1080p @ 10 FPS primary (crisp ROI/OCR), 720p @ 4 FPS aux monitors
+      // Lightweight HD capture: 1080p @ 8 FPS primary (crisp ROI/OCR), 720p @ 3 FPS aux monitors
       const displayMediaOptions = {
         video: isPrimaryCandidate
           ? {
-              frameRate: { ideal: 10, max: 12 },
+              frameRate: { ideal: 8, max: 10 },
               width: { ideal: 1920 },
               height: { ideal: 1080 },
               displaySurface: 'monitor',
             }
           : {
-              frameRate: { ideal: 4, max: 6 },
+              frameRate: { ideal: 3, max: 4 },
               width: { ideal: 1280 },
               height: { ideal: 720 },
               displaySurface: 'monitor',
@@ -4309,35 +4347,14 @@ export function AoVivoView({
     void readLocalOcrOnce();
   }, [readLocalOcrOnce]);
 
-  // Balanced live sensor loop (browser fallback): DISABLED automatically when Desktop Capture-Only Lossless Mode is active!
+  // Native-only mode: browser OCR live polling loop is disabled permanently so Chromium never lags Profit Pro or the mouse.
+  // If the native 30/90 Hz connector drops during a session, prompt the trader to restart it instead of falling back.
   useEffect(() => {
-    if (!sessionActive || !aiEnabled || screens.length === 0 || bundleModeActive) return;
-    // Keep strictly 1 lightweight worker instead of spawning 2 parallel WASM workers so Profit Pro stays smooth
-    void getOrCreateOcrWorker().ensureReady().catch(() => undefined);
-    let cancelled = false;
-    let timerId: number | null = null;
-    const tick = async () => {
-      if (cancelled || bundleModeActiveRef.current) return;
-      if (sessionActiveRef.current && aiEnabledRef.current) {
-        const t0 = performance.now();
-        await readLocalOcrOnce();
-        lastOcrCycleMsRef.current = performance.now() - t0;
-      }
-      if (!cancelled && !bundleModeActiveRef.current) {
-        // Adaptive backpressure guarantees >=70% idle main thread so Windows mouse & Profit Pro never lag
-        const dur = lastOcrCycleMsRef.current;
-        const nextDelay = trackedRef.current.inPosition
-          ? Math.max(950, Math.round(dur * 3))
-          : Math.max(700, Math.round(dur * 2));
-        timerId = window.setTimeout(() => void tick(), nextDelay);
-      }
-    };
-    timerId = window.setTimeout(() => void tick(), 150);
-    return () => {
-      cancelled = true;
-      if (timerId != null) window.clearTimeout(timerId);
-    };
-  }, [sessionActive, aiEnabled, screens.length, bundleModeActive, getOrCreateOcrWorker, readLocalOcrOnce]);
+    if (!sessionActive || !aiEnabled || bundleModeActive) return;
+    if (desktopMode && !bundleEngineError) {
+      setBundleEngineError('Conector nativo parado — clique em Reiniciar Conector.');
+    }
+  }, [sessionActive, aiEnabled, bundleModeActive, desktopMode, bundleEngineError]);
 
   // Persist Turbo 160 Hz toggle & monitor mapping preferences
   useEffect(() => {
@@ -4990,9 +5007,14 @@ export function AoVivoView({
               const ptsTxt = ptsVal != null ? `${ptsVal > 0 ? '+' : ''}${ptsVal} pts` : '';
               const mepTxt = created.ficha?.mep != null ? ` · MEP ${created.ficha.mep}` : '';
               const menTxt = created.ficha?.men != null ? ` / MEN ${created.ficha.men}` : '';
+              const rtdTag = reconstructed.crossCheck.rtdSymbol ? ` · RTD` : '';
+              const fixTag =
+                reconstructed.crossCheck.qtdCorrected + reconstructed.crossCheck.raOutliersDropped > 0
+                  ? ` · ${reconstructed.crossCheck.qtdCorrected + reconstructed.crossCheck.raOutliersDropped} ajuste(s)`
+                  : '';
               pushFeed(
                 'sistema',
-                `Operação #${bundleId} reconstruída com precisão: ${created.corretora?.lado || side} ${created.corretora?.qtd ?? 1} ${created.corretora?.ativo_base || activeAsset} ${ptsTxt}${mepTxt}${menTxt}`
+                `Operação #${bundleId} reconstruída com precisão: ${created.corretora?.lado || side} ${created.corretora?.qtd ?? 1} ${created.corretora?.ativo_base || activeAsset} ${ptsTxt}${mepTxt}${menTxt}${rtdTag}${fixTag}`
               );
 
               const savedRec = bundleRecordingsMapRef.current.get(bundleId);
@@ -5213,7 +5235,7 @@ export function AoVivoView({
         }
 
         const roisPayload: Record<string, { left: number; top: number; width: number; height: number }> = {};
-        for (const kind of ['qtd', 'medio', 'res_aberto', 'res_dia', 'ultimo'] as const) {
+        for (const kind of ['qtd', 'medio', 'res_aberto', 'res_dia', 'ultimo', 'bid_ask'] as const) {
           const target = findBoletaRoi(sensorSlotsRef.current, kind);
           if (!target) continue;
           const vid = getVideoForBoletaSlot(target.slot.slot);
@@ -5231,6 +5253,20 @@ export function AoVivoView({
           return;
         }
 
+        // Preserve workspace slot order (Telas 1–4) so the 2x2 aux mosaic matches user layout
+        const monitorOrder: number[] = [];
+        for (const slotNum of [1, 2, 3, 4] as const) {
+          const vid = getVideoForBoletaSlot(slotNum);
+          const vw = vid?.videoWidth ?? 1920;
+          const vh = vid?.videoHeight ?? 1080;
+          const mon =
+            verifiedSlotMonitors.get(slotNum) ??
+            pickMonitorForSlot(monData.monitors, slotNum, vw, vh);
+          if (mon && !monitorOrder.includes(mon.index)) {
+            monitorOrder.push(mon.index);
+          }
+        }
+
         const cfgResp = await fetch(DEFAULT_BUNDLE_CONFIG_URL, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -5239,6 +5275,7 @@ export function AoVivoView({
             idleHz: TURBO_IDLE_HZ,
             activeHz: TURBO_IN_POSITION_HZ,
             rois: roisPayload,
+            ...(monitorOrder.length > 0 ? { monitorOrder } : {}),
             reset: false,
           }),
         });
@@ -5481,15 +5518,15 @@ export function AoVivoView({
 
   // Zero-Lag Desktop GPU Relief: when the native .NET AOT engine is handling BOTH Boleta capture
   // and 4-screen mosaic recording during a live session, suspend Chromium's redundant desktopCapturer
-  // <video> tracks so the integrated GPU and Windows DWM have zero Electron decode overhead.
-  useEffect(() => {
-    const shouldSuspendElectronVideo =
-      desktopMode &&
-      sessionActive &&
-      bundleModeActive &&
-      Boolean(nativeVideoStatus?.running) &&
-      editingSlot === null;
+  // <video> tracks & preview cards so the GPU and Windows DWM have zero Electron decode overhead.
+  const shouldSuspendElectronVideo =
+    desktopMode &&
+    sessionActive &&
+    bundleModeActive &&
+    Boolean(nativeVideoStatus?.running) &&
+    editingSlot === null;
 
+  useEffect(() => {
     const applyTrackState = (enabled: boolean) => {
       for (const sc of screens) {
         sc.stream.getVideoTracks().forEach((t) => {
@@ -5513,161 +5550,76 @@ export function AoVivoView({
       return;
     }
 
-    // Brief 800ms grace delay lets initial Res. Dia read finish, then suspends Chromium capture tracks
-    // so Electron causes 0% GPU/DWM overhead while the Dedicated GPU native engine handles all recording.
+    // Short 200ms grace (0ms when Res. Dia is already cached) kills double capture right at session start.
+    const delayMs = liveResDia != null ? 0 : 200;
     const timer = window.setTimeout(() => {
       applyTrackState(false);
-    }, 800);
+    }, delayMs);
 
     return () => {
       window.clearTimeout(timer);
       applyTrackState(true);
     };
-  }, [desktopMode, sessionActive, bundleModeActive, nativeVideoStatus?.running, editingSlot, screens]);
+  }, [shouldSuspendElectronVideo, liveResDia, screens]);
 
-  // Windows Native Turbo GDI Capture (legacy fallback when Desktop Lossless Bundle Mode is NOT active)
+  // Reset reported Hz whenever native bundle mode stops
   useEffect(() => {
-    if (
-      bundleModeActive ||
-      !rtdEnabled ||
-      !bridgeReachable ||
-      !hfTurboEnabled ||
-      !sessionActive ||
-      !aiEnabled ||
-      screens.length === 0
-    ) {
-      if (!bundleModeActive) {
-        setHfActualHz(0);
-        hfRoisPayloadRef.current = {};
-        if (bridgeReachable && (!hfTurboEnabled || !sessionActive || !aiEnabled)) {
-          void fetch(DEFAULT_HF_CONFIG_URL, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ enabled: false, hz: TURBO_IDLE_HZ, rois: {} }),
-          }).catch(() => {});
-        }
-      }
+    if (bundleModeActive) return;
+    setHfActualHz(0);
+    hfRoisPayloadRef.current = {};
+  }, [bundleModeActive]);
+
+  // Silent 1-attempt auto-recovery before alarming the user with the red connector-down banner
+  useEffect(() => {
+    if (!desktopMode || !sessionActive || !aiEnabled || bundleModeActive) {
+      autoRestartAttemptedRef.current = false;
+      setAutoRestartingConnector(false);
       return;
     }
+    if (!boletaCalib.hasQtd || restartingConnector || autoRestartAttemptedRef.current) return;
+    if (bridgeReachable && !bundleEngineError) return;
+    const restartFn = getDesktopApi()?.restartConnector;
+    if (!restartFn) return;
 
     let cancelled = false;
-    let pollTimer: number | null = null;
-    let lastHzUiMs = 0;
-
-    const configureAndStart = async () => {
-      try {
-        const monResp = await fetch(DEFAULT_HF_MONITORS_URL, { method: 'GET', cache: 'no-store' });
-        if (!monResp.ok || cancelled) return;
-        const monData = (await monResp.json()) as WindowsHfMonitorsPayload;
-        if (!monData.ok || !Array.isArray(monData.monitors) || monData.monitors.length === 0) return;
-        setHfWindowsMonitors(monData.monitors);
-
-        const roisPayload: Record<string, { left: number; top: number; width: number; height: number }> = {};
-        for (const kind of ['ultimo', 'res_aberto'] as const) {
-          const target = findBoletaRoi(sensorSlotsRef.current, kind);
-          if (!target) continue;
-          const vid = getVideoForBoletaSlot(target.slot.slot);
-          const vw = vid?.videoWidth ?? 1920;
-          const vh = vid?.videoHeight ?? 1080;
-          const prefIdx = hfMonitorMap[target.slot.slot];
-          const mon = pickMatchingWindowsMonitor(monData.monitors, vw, vh, prefIdx);
-          if (mon) {
-            roisPayload[kind] = mapSlotRoiToWindowsRect(target.roi, mon);
-          }
-        }
-        if (Object.keys(roisPayload).length === 0 || cancelled) return;
-        hfRoisPayloadRef.current = roisPayload;
-
-        await fetch(DEFAULT_HF_CONFIG_URL, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            enabled: true,
-            hz: computeTurboTargetHz(trackedRef.current.inPosition),
-            rois: roisPayload,
-          }),
-        });
-
-        const pullFrames = async () => {
+    const timer = window.setTimeout(() => {
+      if (cancelled || bundleModeActiveRef.current || autoRestartAttemptedRef.current) return;
+      autoRestartAttemptedRef.current = true;
+      setAutoRestartingConnector(true);
+      void restartFn()
+        .then((st) => {
           if (cancelled) return;
-          try {
-            const resp = await fetch(`${DEFAULT_HF_FRAMES_URL}?sinceSeq=${hfLastWindowSeqRef.current}`, {
-              method: 'GET',
-              cache: 'no-store',
-            });
-            if (resp.ok && !cancelled) {
-              const data = (await resp.json()) as WindowsHfFramesPayload;
-              if (data.ok) {
-                const nowMs = Date.now();
-                if (nowMs - lastHzUiMs >= 900) {
-                  lastHzUiMs = nowMs;
-                  setHfActualHz(Math.round(data.actualHz || 0));
-                }
-                if (Array.isArray(data.frames) && data.frames.length > 0) {
-                  for (const frame of data.frames) {
-                    if (frame.seq > hfLastWindowSeqRef.current) {
-                      hfLastWindowSeqRef.current = frame.seq;
-                    }
-                    const buf = decodeBase64RgbaBuffer(frame.rgbaB64, frame.width, frame.height);
-                    if (buf) {
-                      ingestHighFreqBuffer(frame.kind, buf, frame.hash, frame.tsMs, 'WINDOWS_GDI');
-                    }
-                  }
-                } else if (data.latestSeq > hfLastWindowSeqRef.current) {
-                  hfLastWindowSeqRef.current = data.latestSeq;
-                }
-              }
-            }
-          } catch {
-            // Ignore transient connector poll errors
-          } finally {
-            if (!cancelled) {
-              const delay = trackedRef.current.inPosition ? 80 : 220;
-              pollTimer = window.setTimeout(() => void pullFrames(), delay);
-            }
+          if (st?.error) {
+            setBundleEngineError(st.error);
+          } else {
+            setBundleEngineError(null);
           }
-        };
-        void pullFrames();
-      } catch {
-        // Older connector script without /hf-monitors: browser 60 FPS collector stays active seamlessly!
-      }
-    };
-
-    void configureAndStart();
+          setBundleRetryNonce((n) => n + 1);
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          const msg = err instanceof Error ? err.message : 'Falha ao reiniciar conector';
+          setBundleEngineError(msg);
+        })
+        .finally(() => {
+          if (!cancelled) setAutoRestartingConnector(false);
+        });
+    }, 1200);
 
     return () => {
       cancelled = true;
-      if (pollTimer != null) window.clearTimeout(pollTimer);
+      window.clearTimeout(timer);
     };
   }, [
-    bundleModeActive,
-    rtdEnabled,
-    bridgeReachable,
-    hfTurboEnabled,
+    desktopMode,
     sessionActive,
     aiEnabled,
-    screens.length,
-    sensorSlots,
-    hfMonitorMap,
-    getVideoForBoletaSlot,
-    ingestHighFreqBuffer,
+    bundleModeActive,
+    boletaCalib.hasQtd,
+    bridgeReachable,
+    bundleEngineError,
+    restartingConnector,
   ]);
-
-  // Dynamically switch Windows Turbo GDI rate (legacy fallback): 30 Hz when flat -> 90 Hz immediately upon entering a trade
-  useEffect(() => {
-    if (bundleModeActive || !rtdEnabled || !bridgeReachable || !hfTurboEnabled || !sessionActive || !aiEnabled) return;
-    const rois = hfRoisPayloadRef.current;
-    if (!rois || Object.keys(rois).length === 0) return;
-    void fetch(DEFAULT_HF_CONFIG_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        enabled: true,
-        hz: computeTurboTargetHz(tracked.inPosition),
-        rois,
-      }),
-    }).catch(() => {});
-  }, [bundleModeActive, tracked.inPosition, rtdEnabled, bridgeReachable, hfTurboEnabled, sessionActive, aiEnabled]);
 
   const handleDownloadBlob = (blob: Blob, fileName: string) => {
     const url = URL.createObjectURL(blob);
@@ -6351,6 +6303,64 @@ export function AoVivoView({
         </div>
       </div>
 
+      {/* High-visibility alert banner when the native 30/90 Hz connector stops during a live session */}
+      {sessionActive && aiEnabled && !bundleModeActive && !autoRestartingConnector && (
+        <div
+          role="alert"
+          data-testid="connector-down-banner"
+          className="rounded-xl border-2 border-rose-500 bg-gradient-to-r from-rose-500/20 via-amber-500/15 to-rose-500/20 dark:from-rose-950/90 dark:via-amber-950/75 dark:to-rose-950/90 p-4 shadow-lg shadow-rose-500/15 flex flex-wrap items-center justify-between gap-4"
+        >
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="rounded-lg bg-rose-600 text-white p-2 shrink-0 animate-pulse">
+              <AlertTriangle className="w-5 h-5" />
+            </div>
+            <div className="min-w-0 space-y-0.5">
+              <p className="text-sm font-extrabold tracking-tight text-rose-800 dark:text-rose-200">
+                Conector Nativo 30/90 Hz parado — leitura e gravação pausadas
+              </p>
+              <p className="text-xs font-medium text-rose-700/90 dark:text-amber-200/90">
+                {bundleEngineError ||
+                  'O motor nativo não respondeu na porta 8765. O OCR do navegador está desativado para não pesar o Profit — reinicie o conector para retomar.'}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={restartingConnector}
+            onClick={() => {
+              const dApi = getDesktopApi();
+              if (desktopMode && dApi?.restartConnector) {
+                setRestartingConnector(true);
+                void dApi
+                  .restartConnector()
+                  .then((st) => {
+                    if (st?.error) {
+                      setBundleEngineError(st.error);
+                      notify(st.error, 'warn');
+                    } else {
+                      setBundleEngineError(null);
+                      notify('Conector nativo 30/90 Hz reiniciado!', 'ok');
+                    }
+                    setBundleRetryNonce((n) => n + 1);
+                  })
+                  .catch((err) => {
+                    const msg = err instanceof Error ? err.message : 'Falha ao reiniciar conector';
+                    setBundleEngineError(msg);
+                    notify(msg, 'warn');
+                  })
+                  .finally(() => setRestartingConnector(false));
+              } else {
+                setBundleRetryNonce((n) => n + 1);
+              }
+            }}
+            className="inline-flex items-center gap-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white px-4 py-2.5 text-xs font-extrabold uppercase tracking-wide shadow-md disabled:opacity-60 shrink-0 transition"
+          >
+            <RefreshCw className={`w-4 h-4 ${restartingConnector ? 'animate-spin' : ''}`} />
+            {restartingConnector ? 'Reiniciando...' : 'Reiniciar Conector 30/90 Hz'}
+          </button>
+        </div>
+      )}
+
       {/* TELA 1 — PREPARAÇÃO (kept inside viewport bounds in Cockpit mode so Chromium/Electron never freezes live video frames) */}
       <div
         aria-hidden={aoVivoStage === 'cockpit'}
@@ -6686,7 +6696,7 @@ export function AoVivoView({
                     showRoiOverlay={showRoiOverlay}
                     isGuidedTarget={guidedSlot === slotCfg.slot}
                     canSwap={screens.length >= 2}
-                    pausePreview={false}
+                    pausePreview={shouldSuspendElectronVideo}
                     isDesktopMode={desktopMode}
                     desktopDisplays={desktopDisplays}
                     onVideoRef={registerVideoRef}
@@ -7129,7 +7139,9 @@ export function AoVivoView({
                     >
                       {bundleModeActive
                         ? `Nativo ${hfActualHz > 0 ? `${hfActualHz} Hz` : '30/90 Hz'}`
-                        : 'OCR Navegador'}
+                        : autoRestartingConnector
+                          ? 'Reconectando...'
+                          : 'Conector parado'}
                     </span>
                     {!bundleModeActive && (
                       <>
@@ -7147,7 +7159,8 @@ export function AoVivoView({
                                     setBundleEngineError(st.error);
                                     notify(st.error, 'warn');
                                   } else {
-                                    notify('Conector 90 Hz ativado!', 'ok');
+                                    setBundleEngineError(null);
+                                    notify('Conector nativo 30/90 Hz reiniciado!', 'ok');
                                   }
                                   setBundleRetryNonce((n) => n + 1);
                                 })
@@ -7161,14 +7174,14 @@ export function AoVivoView({
                               setBundleRetryNonce((n) => n + 1);
                             }
                           }}
-                          className="text-[10px] font-semibold px-1.5 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50 shrink-0 transition"
+                          className="text-[10px] font-semibold px-1.5 py-0.5 rounded border border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-200 hover:bg-amber-500/25 disabled:opacity-50 shrink-0 transition"
                         >
-                          {restartingConnector ? 'Ativando...' : 'Ativar Conector 90 Hz'}
+                          {restartingConnector ? 'Reiniciando...' : 'Reiniciar Conector'}
                         </button>
                         {bundleEngineError && (
                           <span
                             title={bundleEngineError}
-                            className="text-[10px] text-amber-600 dark:text-amber-400 truncate max-w-[180px]"
+                            className="text-[10px] text-amber-600 dark:text-amber-400 truncate max-w-[220px]"
                           >
                             {bundleEngineError}
                           </span>
@@ -7189,6 +7202,44 @@ export function AoVivoView({
                   >
                     {formatNativeVideoBadge(nativeVideoStatus)}
                   </span>
+                )}
+                {rtdEnabled && (
+                  <button
+                    type="button"
+                    data-testid="rtd-status-chip"
+                    onClick={() => setRtdGuideOpen(true)}
+                    title={
+                      rtdLastPrice != null && rtdActiveSymbol
+                        ? `RTD recebendo ticks (${rtdLiveInfo?.isReplay ? 'Replay _G_0' : 'Ao Vivo _F_0'}) · Ativo: ${rtdActiveSymbol} · Últ: ${rtdLastPrice}${rtdLiveInfo?.ocp != null ? ` · OCP: ${rtdLiveInfo.ocp}` : ''}${rtdLiveInfo?.ovd != null ? ` · OVD: ${rtdLiveInfo.ovd}` : ''}${rtdLiveInfo?.hora ? ` · Hora: ${rtdLiveInfo.hora}` : ''}${rtdLiveInfo?.quoteCount ? ` · ${rtdLiveInfo.quoteCount} símbolo(s) ativo(s)` : ''}`
+                        : bridgeReachable
+                          ? `Conector local ativo, mas nenhum tick do Profit chegou ainda. Inicie uma sessão, ligue Exportar em Tempo Real (RTD) no Profit Pro e dê Play no Replay se aplicável.`
+                          : `Conector Windows offline (porta 8765). Abra o app instalado Diário Vivo Desktop.`
+                    }
+                    className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-mono font-semibold transition shrink-0 ${
+                      rtdLastPrice != null && rtdActiveSymbol
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/25'
+                        : bridgeReachable
+                          ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25'
+                          : 'bg-slate-200/70 dark:bg-slate-800 text-slate-500 dark:text-slate-400 hover:bg-slate-300/70 dark:hover:bg-slate-700'
+                    }`}
+                  >
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        rtdLastPrice != null && rtdActiveSymbol
+                          ? 'bg-emerald-500 animate-pulse'
+                          : bridgeReachable
+                            ? 'bg-amber-500'
+                            : 'bg-slate-400'
+                      }`}
+                    />
+                    {rtdLastPrice != null && rtdActiveSymbol
+                      ? `RTD ${rtdLiveInfo?.isReplay ? 'REP ' : ''}${rtdActiveSymbol.replace(/_[FG]_0$/i, '')} ${rtdLastPrice.toLocaleString('pt-BR', { maximumFractionDigits: 2 })}`
+                      : bridgeReachable
+                        ? rtdLiveInfo?.quoteCount
+                          ? `RTD ${rtdLiveInfo.quoteCount} ativo(s)`
+                          : 'RTD aguardando'
+                        : 'RTD offline'}
+                  </button>
                 )}
                 {recordingNow && (
                   <span className="text-[10px] font-bold uppercase tracking-wider text-rose-500 animate-pulse shrink-0">
@@ -7235,7 +7286,7 @@ export function AoVivoView({
                 )}
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
-                {screens.length > 1 && (
+                {screens.length > 1 && !nativeVideoStatus?.running && (
                   <button
                     type="button"
                     onClick={() => setLightRecordMode((v) => !v)}

@@ -1908,6 +1908,82 @@ describe('liveSessionTracker', () => {
     assert.equal(closedTrades[2].corretora?.lado, 'COMPRA');
     assert.equal(closedTrades[2].corretora?.qtd, 2);
   });
+
+  it('splits rapid 2s same-direction VENDA -> flat -> VENDA scalps cleanly (1V 12.50 pts + 2V 5.75 pts)', () => {
+    const t0 = Date.parse('2026-12-29T10:15:00.000Z');
+    const wsAuto: Partial<Workspace> = {
+      id: 'ws_b3',
+      modo_custo: 'auto',
+      ativos: [{ ticker: 'WDO', nome: 'Mini Dólar', tick: 0.5, valor_ponto: 10, custo_contrato: 2.5 }],
+    };
+
+    let state = emptyTrackedTrade();
+    // Trade 1: 1V @ 5060.00 -> +12.50 pts (+R$125 gross, fee ~4.55 -> +120.45 net)
+    state = applyScreenSnapshot(
+      state,
+      makeSnap({ em_posicao: true, source: 'OCR_LOCAL', lado: 'VENDA', lado_explicito: true, contratos: 1, preco_medio: 5060, preco_atual: 5047.5, resultado_aberto: 122.73, open_fee_sample: 50 / 11, res_dia_antes: 0 }),
+      { nowMs: t0, nowIso: '2026-12-29T10:15:00', workspace: wsAuto, mode: 'TREINO', activeOpKey: 'SCALP' }
+    ).nextState;
+
+    const close1 = applyScreenSnapshot(
+      state,
+      makeSnap({ em_posicao: false, source: 'OCR_LOCAL', res_dia_depois: 120.45 }),
+      { nowMs: t0 + 8_000, nowIso: '2026-12-29T10:15:08', workspace: wsAuto, mode: 'TREINO', activeOpKey: 'SCALP', closeDebounceNeeded: 1 }
+    );
+    assert.ok(close1.closedDraft);
+    assert.equal(close1.closedDraft.corretora?.qtd, 1);
+    assert.equal(close1.closedDraft.corretora?.res_pontos, 12.5);
+    assert.equal(close1.closedDraft.ficha?.mep, 12.5);
+
+    // 2s later: Trade 2: 2V @ 5045.00 -> +5.75 pts (+R$115 gross)
+    state = applyScreenSnapshot(
+      close1.nextState,
+      makeSnap({ em_posicao: true, source: 'OCR_LOCAL', lado: 'VENDA', lado_explicito: true, contratos: 2, preco_medio: 5045, preco_atual: 5039.25, resultado_aberto: 110.45, open_fee_sample: 50 / 11, res_dia_antes: 120.45 }),
+      { nowMs: t0 + 10_000, nowIso: '2026-12-29T10:15:10', workspace: wsAuto, mode: 'TREINO', activeOpKey: 'SCALP' }
+    ).nextState;
+
+    const close2 = applyScreenSnapshot(
+      state,
+      makeSnap({ em_posicao: false, source: 'OCR_LOCAL', res_dia_depois: 226.36 }),
+      { nowMs: t0 + 17_000, nowIso: '2026-12-29T10:15:17', workspace: wsAuto, mode: 'TREINO', activeOpKey: 'SCALP', closeDebounceNeeded: 1 }
+    );
+    assert.ok(close2.closedDraft);
+    assert.equal(close2.closedDraft.corretora?.qtd, 2);
+    assert.equal(close2.closedDraft.corretora?.res_pontos, 5.75);
+    assert.equal(close2.closedDraft.ficha?.mep, 5.75);
+  });
+
+  it('rejects spurious 23-pt price-bound outlier when Res. Aberto shows 8 pts on non-partial trade', () => {
+    const t0 = Date.parse('2026-12-29T10:20:00.000Z');
+    const wsAuto: Partial<Workspace> = {
+      id: 'ws_b3',
+      modo_custo: 'auto',
+      ativos: [{ ticker: 'WDO', nome: 'Mini Dólar', tick: 0.5, valor_ponto: 10, custo_contrato: 2.5 }],
+    };
+
+    let state = applyScreenSnapshot(
+      emptyTrackedTrade(),
+      makeSnap({ em_posicao: true, source: 'OCR_LOCAL', lado: 'VENDA', lado_explicito: true, contratos: 3, preco_medio: 5060, preco_atual: 5052, resultado_aberto: 233.18, open_fee_sample: 50 / 11, res_dia_antes: 0 }),
+      { nowMs: t0, nowIso: '2026-12-29T10:20:00', workspace: wsAuto, mode: 'TREINO', activeOpKey: 'SCALP' }
+    ).nextState;
+
+    // Simulate a rogue direct price print 23 pts away while Res. Aberto remains ~8 pts (+R$240 gross)
+    state = applyScreenSnapshot(
+      state,
+      makeSnap({ em_posicao: true, source: 'OCR_LOCAL', lado: 'VENDA', lado_explicito: true, contratos: 3, preco_medio: 5060, preco_atual: 5037, preco_atual_direto: true, resultado_aberto: 233.18, open_fee_sample: 50 / 11 }),
+      { nowMs: t0 + 1000, nowIso: '2026-12-29T10:20:01', workspace: wsAuto, mode: 'TREINO', activeOpKey: 'SCALP' }
+    ).nextState;
+
+    assert.equal(state.mep, 8);
+
+    const closed = applyScreenSnapshot(
+      state,
+      makeSnap({ em_posicao: false, source: 'OCR_LOCAL', res_dia_depois: 226.36 }),
+      { nowMs: t0 + 2000, nowIso: '2026-12-29T10:20:02', workspace: wsAuto, mode: 'TREINO', activeOpKey: 'SCALP', closeDebounceNeeded: 1 }
+    );
+    assert.ok(closed.closedDraft);
+    assert.equal(closed.closedDraft.ficha?.mep, 8);
+  });
 });
 
 

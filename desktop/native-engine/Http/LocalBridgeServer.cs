@@ -124,6 +124,10 @@ public sealed class LocalBridgeServer : IDisposable
                                 qtdRoi.left + qtdRoi.width / 2,
                                 qtdRoi.top + qtdRoi.height / 2);
                         }
+                        if (cfg.monitorOrder != null && cfg.monitorOrder.Length > 0)
+                        {
+                            _video.SetMonitorOrder(cfg.monitorOrder);
+                        }
                         _video.SetArmed(cfg.enabled);
                         WriteJson(res, _boleta.Configure(cfg), EngineJsonContext.Default.BundleConfigResponse);
                         return;

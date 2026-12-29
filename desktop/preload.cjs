@@ -16,6 +16,7 @@ contextBridge.exposeInMainWorld('diarioDesktop', {
   listReplayFiles: (workspaceId) => ipcRenderer.invoke('desktop:list-replays', workspaceId),
   deleteReplayFiles: (workspaceId, opId) => ipcRenderer.invoke('desktop:delete-replay', workspaceId, opId),
   openReplaysFolder: (workspaceId) => ipcRenderer.invoke('desktop:open-replays-folder', workspaceId),
+  openReplayWindow: (input) => ipcRenderer.invoke('desktop:open-replay-window', input),
 
   getUpdateStatus: () => ipcRenderer.invoke('desktop:get-update-status'),
   checkForUpdates: () => ipcRenderer.invoke('desktop:check-updates'),

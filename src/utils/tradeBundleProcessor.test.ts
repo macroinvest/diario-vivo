@@ -376,4 +376,146 @@ describe('tradeBundleProcessor (Lossless Capture-Only -> Offline High-Precision 
     assert.equal(res.draft.ficha?.men, -3.7);
     assert.ok((res.draft.live_transcript ?? []).some((t) => t.text.includes('Exaustão de lotão')));
   });
+
+  it('cross-validates OCR qtd and res_aberto outliers against RTD ULT + medio before computing MEP/MEN', () => {
+    const t0 = 1_760_000_050_000;
+    const res = reconstructTradeFromBundle({
+      bundleId: 88,
+      side: 'VENDA',
+      startedMs: t0,
+      closedMs: t0 + 8_000,
+      ativo: 'WDOFUT',
+      ativoBase: 'WDO',
+      rdBeforeValues: [0, 0, 0],
+      rdAfterValues: [150.91, 150.91, 150.91], // +R$160 gross (2V * +8.00 pts) - R$9.09 fee
+      qtdSamples: [
+        { tsMs: t0 + 50, qty: 2, side: 'VENDA' },
+        { tsMs: t0 + 3000, qty: 1, side: 'VENDA' }, // OCR glitch: dropped to 1 while RA = +160 at +8.00 pts (true qty = 2!)
+        { tsMs: t0 + 7900, qty: 2, side: 'VENDA' },
+      ],
+      medioSamples: [
+        { tsMs: t0 + 50, value: 5060.0 },
+        { tsMs: t0 + 3000, value: 5060.0 },
+      ],
+      resAbertoSamples: [
+        { tsMs: t0 + 1000, value: 40.0 },   // +2 pts * 2 * 10 = +40 (valid)
+        { tsMs: t0 + 3000, value: 160.0 },  // +8 pts * 2 * 10 = +160 (valid)
+        { tsMs: t0 + 5000, value: 2400.0 }, // bogus dropped-comma OCR spike!
+      ],
+      ultimoSamples: [],
+      rtdTicksBySym: {
+        WDOFUT_G_0: [
+          { tsMs: t0 + 50, ult: 5060.0 },
+          { tsMs: t0 + 1000, ult: 5058.0 },
+          { tsMs: t0 + 2200, ult: 5062.0 }, // sub-second adverse wick: MEN -2.00
+          { tsMs: t0 + 3000, ult: 5052.0 },
+          { tsMs: t0 + 5000, ult: 5054.0 },
+          { tsMs: t0 + 7900, ult: 5052.0 },
+        ],
+      },
+      rtdEntrySnapshot: {
+        WDOFUT_G_0: { symbol: 'WDOFUT_G_0', ult: 5060.0, ocp: 5059.5, ovd: 5060.0, ptax: null, aju: null, fec: null, agrSaldo: null, isReplay: true },
+      },
+      preferReplay: true,
+      workspace: WDO_WORKSPACE,
+      mode: 'TREINO',
+      activeOpKey: 'CROSS_CHECK',
+      activeOperacional: null,
+    });
+
+    assert.ok(res.draft);
+    assert.equal(res.crossCheck.rtdSymbol, 'WDOFUT_G_0');
+    assert.ok(res.crossCheck.raOutliersDropped >= 1);
+    assert.equal(res.crossCheck.qtdCorrected, 1);
+    assert.equal(res.draft.corretora?.qtd, 2);
+    assert.equal(res.draft.ficha?.mep, 8);
+    assert.equal(res.draft.ficha?.men, -2);
+  });
+
+  it('reconstructs exact ENTRY + ADD + PARTIAL legs crossing Boleta Médio identity with RTD ULT', () => {
+    const t0 = 1_760_000_090_000;
+    const res = reconstructTradeFromBundle({
+      bundleId: 89,
+      side: 'COMPRA',
+      startedMs: t0,
+      closedMs: t0 + 12_000,
+      ativo: 'WDOFUT',
+      ativoBase: 'WDO',
+      rdBeforeValues: [0, 0, 0],
+      rdAfterValues: [180, 180, 180],
+      qtdSamples: [
+        { tsMs: t0 + 50, qty: 2, side: 'COMPRA' },   // Entry 2C @ 5050.00
+        { tsMs: t0 + 3000, qty: 4, side: 'COMPRA' }, // Add 2C @ 5054.00 -> Médio = 5052.00
+        { tsMs: t0 + 7000, qty: 2, side: 'COMPRA' }, // Partial 2C @ 5056.00
+      ],
+      medioSamples: [
+        { tsMs: t0 + 50, value: 5050.0 },
+        { tsMs: t0 + 3140, value: 5052.0 },
+      ],
+      resAbertoSamples: [
+        { tsMs: t0 + 1500, value: 40.0 },
+        { tsMs: t0 + 5000, value: 160.0 },
+      ],
+      ultimoSamples: [],
+      rtdTicksBySym: {
+        WDOFUT_F_0: [
+          { tsMs: t0 + 50, ult: 5050.0 },
+          { tsMs: t0 + 3000, ult: 5054.0 },
+          { tsMs: t0 + 7000, ult: 5056.0 },
+          { tsMs: t0 + 11500, ult: 5056.5 },
+        ],
+      },
+      preferReplay: false,
+      workspace: WDO_WORKSPACE,
+      mode: 'REGISTRO',
+      activeOpKey: 'ESCALA',
+      activeOperacional: null,
+    });
+
+    assert.ok(res.draft);
+    assert.equal(res.crossCheck.entryLegs.length, 3);
+    assert.equal(res.crossCheck.entryLegs[0].type, 'ENTRY');
+    assert.equal(res.crossCheck.entryLegs[0].price, 5050);
+    assert.equal(res.crossCheck.entryLegs[1].type, 'ADD');
+    assert.equal(res.crossCheck.entryLegs[1].qtyDelta, 2);
+    assert.equal(res.crossCheck.entryLegs[1].price, 5054);
+    assert.equal(res.crossCheck.entryLegs[1].source, 'BOLETA_MEDIO');
+    assert.equal(res.crossCheck.entryLegs[2].type, 'PARTIAL');
+    assert.equal(res.crossCheck.entryLegs[2].qtyDelta, -2);
+    assert.equal(res.crossCheck.entryLegs[2].price, 5056);
+    assert.ok((res.draft.nota ?? '').includes('Pernas:'));
+  });
+
+  it('falls back to RTD OCP/OVD bid-ask midpoint when Boleta Médio and ULT are absent at entry', () => {
+    const t0 = 1_760_000_120_000;
+    const res = reconstructTradeFromBundle({
+      bundleId: 90,
+      side: 'COMPRA',
+      startedMs: t0,
+      closedMs: t0 + 5_000,
+      ativo: 'WDOFUT',
+      ativoBase: 'WDO',
+      rdBeforeValues: [0],
+      rdAfterValues: [50],
+      qtdSamples: [{ tsMs: t0 + 50, qty: 1, side: 'COMPRA' }],
+      medioSamples: [],
+      resAbertoSamples: [{ tsMs: t0 + 2000, value: 50 }],
+      ultimoSamples: [],
+      rtdTicksBySym: {
+        WDOFUT_F_0: [{ tsMs: t0 + 2000, ult: 5055.0 }],
+      },
+      rtdEntrySnapshot: {
+        WDOFUT_F_0: { symbol: 'WDOFUT_F_0', ult: null, ocp: 5049.5, ovd: 5050.5, ptax: null, aju: null, fec: null, agrSaldo: null, isReplay: false },
+      },
+      preferReplay: false,
+      workspace: WDO_WORKSPACE,
+      mode: 'REGISTRO',
+      activeOpKey: 'TESTE',
+      activeOperacional: null,
+    });
+
+    assert.ok(res.draft);
+    assert.equal(res.crossCheck.entryPriceSource, 'RTD_BID_ASK');
+    assert.equal(res.crossCheck.entryLegs[0].price, 5050);
+  });
 });

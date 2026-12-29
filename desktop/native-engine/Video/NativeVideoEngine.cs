@@ -993,6 +993,7 @@ public sealed unsafe class NativeVideoEngine : IDisposable
     private volatile bool _captureArmed;
     private volatile bool _rebuildTracksRequested;
     private int? _preferredPrimaryMonitorIndex;
+    private int[]? _preferredMonitorOrder;
     private string _encoderKind = "mf_sw";
     private string _encoderName = "Windows Media Foundation H.264";
     private string _captureBackend = "dxgi";
@@ -1111,6 +1112,32 @@ public sealed unsafe class NativeVideoEngine : IDisposable
             }
             if (matchedIdx < 0 || _preferredPrimaryMonitorIndex == matchedIdx) return;
             _preferredPrimaryMonitorIndex = matchedIdx;
+
+            if (_activeTrades.Count == 0)
+            {
+                RebuildStreamsLocked();
+            }
+            else
+            {
+                _rebuildTracksRequested = true;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Orders auxiliary monitors (Telas 2–4) in the HD 2x2 mosaic to match the workspace slot order.
+    /// Primary monitor (Boleta Qtd) always remains Stream #1 regardless of order.
+    /// </summary>
+    public void SetMonitorOrder(int[]? order)
+    {
+        if (order == null || order.Length == 0) return;
+        lock (_stateLock)
+        {
+            if (_preferredMonitorOrder != null && _preferredMonitorOrder.AsSpan().SequenceEqual(order))
+            {
+                return;
+            }
+            _preferredMonitorOrder = (int[])order.Clone();
 
             if (_activeTrades.Count == 0)
             {
@@ -1464,10 +1491,23 @@ public sealed unsafe class NativeVideoEngine : IDisposable
         var ordered = new List<MonitorDto>();
         var primaryMon = _monitors.FirstOrDefault(m => m.index == primaryIdx) ?? _monitors[0];
         ordered.Add(primaryMon);
+        if (_preferredMonitorOrder != null)
+        {
+            foreach (int wantedIdx in _preferredMonitorOrder)
+            {
+                if (ordered.Count >= 4) break;
+                if (wantedIdx == primaryMon.index) continue;
+                var matched = _monitors.FirstOrDefault(m => m.index == wantedIdx);
+                if (matched != null && ordered.All(o => o.index != matched.index))
+                {
+                    ordered.Add(matched);
+                }
+            }
+        }
         foreach (var m in _monitors)
         {
-            if (m.index == primaryMon.index) continue;
             if (ordered.Count >= 4) break;
+            if (ordered.Any(o => o.index == m.index)) continue;
             ordered.Add(m);
         }
 
