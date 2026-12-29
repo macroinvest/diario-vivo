@@ -83,7 +83,9 @@ export function getCustoContrato(ws: Partial<Workspace> | null | undefined, ativ
     return Math.max(0, Number(found.custo_contrato) || 0);
   }
   if (base === 'WDO') return 2.5;
+  if (base === 'DOL') return 4.55;
   if (base === 'WIN') return 0.5;
+  if (base === 'IND') return 1.0;
   return 0;
 }
 
@@ -597,7 +599,13 @@ export function reconcileExecutions(
         .toUpperCase()
         .replace(/^\[R\]\s*/i, '')
         .slice(0, 3);
-      if (exBase && opBase && exBase !== opBase) continue;
+      const isSameFamily =
+        exBase === opBase ||
+        (exBase === 'DOL' && opBase === 'WDO') ||
+        (exBase === 'WDO' && opBase === 'DOL') ||
+        (exBase === 'IND' && opBase === 'WIN') ||
+        (exBase === 'WIN' && opBase === 'IND');
+      if (exBase && opBase && !isSameFamily) continue;
 
       const opSide = op.corretora?.lado || op.side_visual;
       if (ex.lado && opSide && opSide !== 'POSICIONADO' && ex.lado !== opSide) continue;
@@ -616,7 +624,7 @@ export function reconcileExecutions(
       const grossTol =
         ex.res_bruto != null ? Math.max(5, Math.abs(ex.res_bruto) * 0.05) : 5;
       const grossMatch = grossDiff != null && grossDiff <= grossTol;
-      const ptsMatch = ptsDiff != null && ptsDiff <= 0.55;
+      const ptsMatch = exBase === opBase && ptsDiff != null && ptsDiff <= 0.55;
       if (!grossMatch && !ptsMatch) continue;
 
       const opDur = getDurationSec(op.started_at, op.ended_at);
@@ -625,11 +633,13 @@ export function reconcileExecutions(
 
       // Prefer operations that haven't already been reconciled from Profit CSV, and prefer closer financial/duration match
       const alreadyProfitBonus = op.ficha?.mep_men_origem === 'CORRETORA_PROFIT' ? 50 : 0;
+      const familyPenalty = exBase && opBase && exBase !== opBase ? 15 : 0;
       const score =
         (grossDiff ?? 0) * 0.5 +
-        (ptsDiff ?? 0) * 10 +
+        (exBase === opBase ? (ptsDiff ?? 0) * 10 : 0) +
         durDiff * 0.3 +
         alreadyProfitBonus +
+        familyPenalty +
         // Slight preference for most recent matching session ops when multiple identical trades exist
         (unusedOpsChrono.length - 1 - idx) * 0.01;
 

@@ -78,6 +78,9 @@ public sealed class BundleStatusResponse
     public string connectorVersion { get; set; } = EngineConstants.Version;
     public string phase { get; set; } = "IDLE";
     public bool inPosition { get; set; }
+    public string? side { get; set; }
+    public long? startedMs { get; set; }
+    public long? lastClosedMs { get; set; }
     public double actualHz { get; set; }
     public int? activeBundleId { get; set; }
     public int sealedCount { get; set; }
@@ -237,7 +240,7 @@ public sealed class BundlePopEmptyResponse
 
 public static class EngineConstants
 {
-    public const string Version = "2.0.0";
+    public const string Version = "2.0.1";
     public const int Port = 8765;
     public const int Win11MinBuild = 22000;
 }

@@ -377,6 +377,155 @@ export function resolveTrueBundleSide(params: {
 }
 
 /**
+ * Distinguishes B3 full contracts (DOL R$50/pt, IND R$1/pt — always traded in multiples of 5 contracts)
+ * from mini contracts (WDO R$10/pt, WIN R$0.20/pt) that share identical price levels (~5.040 / ~128.000).
+ * Uses mathematical consistency between financial P&L (Res. Aberto / ΔRes. do Dia) and price points
+ * so a 25-contract DOLFUT trade (+R$ 4.750 / +3,80 pts) is never misread as WDO (+19,00 pts).
+ */
+export function inferMiniVsFullAsset(params: {
+  ativoBase: string;
+  maxQtd: number;
+  qtdSamples: DecodedQtdPoint[];
+  medioSamples: DecodedNumericPoint[];
+  ultimoSamples: DecodedNumericPoint[];
+  resAbertoSamples: DecodedNumericPoint[];
+  deltaRd: number | null;
+  rtdTicksBySym?: Record<string, RtdBundleTick[]>;
+  rtdEntrySnapshot?: Record<string, RtdEntrySnapshot>;
+  preferReplay: boolean;
+  startedMs: number;
+  closedMs: number;
+  workspace: Partial<Workspace>;
+}): string {
+  const base = (params.ativoBase || '').toUpperCase().trim();
+  const family =
+    base === 'WDO' || base === 'DOL'
+      ? { mini: 'WDO', full: 'DOL', vpMini: 10, vpFull: 50, tick: 0.5 }
+      : base === 'WIN' || base === 'IND'
+        ? { mini: 'WIN', full: 'IND', vpMini: 0.2, vpFull: 1.0, tick: 5 }
+        : null;
+  if (!family) return base;
+
+  // B3 full contracts (DOL, IND) strictly trade in multiples of 5 contracts.
+  if (params.maxQtd < 5 || params.maxQtd % 5 !== 0) {
+    return family.mini;
+  }
+
+  const refPrice = params.medioSamples[0]?.value ?? null;
+  const rtdMini = extractMatchedRtdUltimoSamples({
+    rtdTicksBySym: params.rtdTicksBySym,
+    rtdEntrySnapshot: params.rtdEntrySnapshot,
+    ativoBase: family.mini,
+    preferReplay: params.preferReplay,
+    startedMs: params.startedMs,
+    closedMs: params.closedMs,
+    refPrice,
+  });
+  const rtdFull = extractMatchedRtdUltimoSamples({
+    rtdTicksBySym: params.rtdTicksBySym,
+    rtdEntrySnapshot: params.rtdEntrySnapshot,
+    ativoBase: family.full,
+    preferReplay: params.preferReplay,
+    startedMs: params.startedMs,
+    closedMs: params.closedMs,
+    refPrice,
+  });
+
+  // Collect best price timeline available for the family (both mini & full quote the same price scale)
+  const priceTimeline =
+    (rtdFull?.samples.length ?? 0) >= (rtdMini?.samples.length ?? 0) && (rtdFull?.samples.length ?? 0) > 0
+      ? rtdFull!.samples
+      : (rtdMini?.samples.length ?? 0) > 0
+        ? rtdMini!.samples
+        : params.ultimoSamples;
+
+  // Signal 1: Direct implied valor_ponto = |Res. Aberto| / (|ultimo - medio| * qtd)
+  if (params.resAbertoSamples.length > 0 && priceTimeline.length > 0 && refPrice != null && refPrice > 0) {
+    let fullVotes = 0;
+    let miniVotes = 0;
+    for (const ra of params.resAbertoSamples) {
+      if (!Number.isFinite(ra.value) || Math.abs(ra.value) < family.vpMini * params.maxQtd * 0.4) continue;
+      // Find nearest medio, ultimo, and qtd around ra.tsMs
+      let nearestU: DecodedNumericPoint | null = null;
+      let bestDt = 1200;
+      for (const u of priceTimeline) {
+        const dt = Math.abs(u.tsMs - ra.tsMs);
+        if (dt < bestDt) {
+          bestDt = dt;
+          nearestU = u;
+        }
+      }
+      if (!nearestU) continue;
+      let curMed = refPrice;
+      for (const m of params.medioSamples) {
+        if (m.tsMs <= ra.tsMs + 150) curMed = m.value;
+      }
+      let curQty = params.maxQtd;
+      for (const q of params.qtdSamples) {
+        if (q.tsMs <= ra.tsMs + 150) curQty = q.qty;
+      }
+      const dPts = Math.abs(nearestU.value - curMed);
+      if (dPts < family.tick || curQty < 5) continue;
+      const vpImplied = Math.abs(ra.value) / (dPts * curQty);
+      if (vpImplied >= family.vpFull * 0.65 && vpImplied <= family.vpFull * 1.45) {
+        fullVotes += 1;
+      } else if (vpImplied >= family.vpMini * 0.6 && vpImplied <= family.vpMini * 1.55) {
+        miniVotes += 1;
+      }
+    }
+    if (fullVotes >= 1 && fullVotes > miniVotes) return family.full;
+    if (miniVotes >= 1 && miniVotes > fullVotes) return family.mini;
+  }
+
+  // Signal 2: ΔRes. do Dia vs observed price excursion (catches 5x mismatch even with zero mid-trade Res. Aberto)
+  if (
+    params.deltaRd != null &&
+    Number.isFinite(params.deltaRd) &&
+    Math.abs(params.deltaRd) >= family.vpFull * params.maxQtd * family.tick * 0.8 &&
+    refPrice != null &&
+    refPrice > 0 &&
+    priceTimeline.length > 0
+  ) {
+    const absRd = Math.abs(params.deltaRd);
+    const ptsIfMini = absRd / (params.maxQtd * family.vpMini);
+    const ptsIfFull = absRd / (params.maxQtd * family.vpFull);
+
+    let maxMove = 0;
+    for (const u of priceTimeline) {
+      const mv = Math.abs(u.value - refPrice);
+      if (mv > maxMove) maxMove = mv;
+    }
+    const lastMove = Math.abs(priceTimeline[priceTimeline.length - 1].value - refPrice);
+
+    // If mini implies far more points than the market EVER moved during the trade, while full fits inside real price range
+    if (maxMove >= family.tick && ptsIfMini > maxMove * 1.45 && ptsIfFull <= maxMove * 1.25) {
+      return family.full;
+    }
+    if (
+      lastMove >= family.tick &&
+      Math.abs(ptsIfFull - lastMove) <= Math.max(family.tick * 3, lastMove * 0.3) &&
+      Math.abs(ptsIfMini - lastMove) > Math.max(family.tick * 6, lastMove * 0.8)
+    ) {
+      return family.full;
+    }
+    if (
+      lastMove >= family.tick &&
+      Math.abs(ptsIfMini - lastMove) <= Math.max(family.tick * 3, lastMove * 0.3) &&
+      Math.abs(ptsIfFull - lastMove) > Math.max(family.tick * 4, lastMove * 0.5)
+    ) {
+      return family.mini;
+    }
+  }
+
+  // Signal 3: Only the full-contract RTD stream has live ticks for this window (e.g. DOLFUT_G_0 Replay)
+  if ((rtdFull?.samples.length ?? 0) >= 2 && (rtdMini?.samples.length ?? 0) === 0) {
+    return family.full;
+  }
+
+  return base;
+}
+
+/**
  * Deterministically reconstructs an exact Operation draft offline from a sealed 90 Hz lossless trade bundle.
  * Runs when the trader is flat so 0% OCR CPU touches live Profit Pro execution, while preserving every tick.
  */
@@ -423,12 +572,35 @@ export function reconstructTradeFromBundle(input: DecodedTradeBundleInput): Reco
 
   const refPrice = medioClean[0]?.value ?? null;
   const maxQtd = qtdClean.reduce((acc, s) => Math.max(acc, s.qty), 1);
+  const deltaRd = rdBefore != null && rdAfter != null ? rdAfter - rdBefore : null;
+  const preferReplay = input.preferReplay ?? mode === 'TREINO';
+
+  // Auto-disambiguate Mini vs Full contract (WDO vs DOL, WIN vs IND) BEFORE matching RTD & filtering money!
+  const inferredBase = inferMiniVsFullAsset({
+    ativoBase,
+    maxQtd,
+    qtdSamples: qtdClean,
+    medioSamples: medioClean,
+    ultimoSamples: input.ultimoSamples,
+    resAbertoSamples: input.resAbertoSamples,
+    deltaRd,
+    rtdTicksBySym: input.rtdTicksBySym,
+    rtdEntrySnapshot: input.rtdEntrySnapshot,
+    preferReplay,
+    startedMs,
+    closedMs: safeClosedMs,
+    workspace,
+  });
+  if (inferredBase && inferredBase !== ativoBase) {
+    ativoBase = inferredBase;
+    resolvedAtivo = `${inferredBase}FUT`;
+  }
 
   const matchedRtd = extractMatchedRtdUltimoSamples({
     rtdTicksBySym: input.rtdTicksBySym,
     rtdEntrySnapshot: input.rtdEntrySnapshot,
     ativoBase,
-    preferReplay: input.preferReplay ?? mode === 'TREINO',
+    preferReplay,
     startedMs,
     closedMs: safeClosedMs,
     refPrice,
@@ -448,7 +620,6 @@ export function reconstructTradeFromBundle(input: DecodedTradeBundleInput): Reco
   const sortedRa = [...input.resAbertoSamples]
     .filter((s) => Number.isFinite(s.value))
     .sort((a, b) => a.tsMs - b.tsMs);
-  const deltaRd = rdBefore != null && rdAfter != null ? rdAfter - rdBefore : null;
   const raClean = filterPlausibleHighFreqMoneyItems({
     samples: sortedRa,
     maxContratos: maxQtd,

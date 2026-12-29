@@ -242,14 +242,14 @@ describe('rtdBridge', () => {
     assert.doesNotMatch(py, /flip_candidate_side/);
   });
 
-  it('tracks connector version 2.0.0, tolerates transient localhost failures, exposes pill diagnostics, detaches RTD immediately on 3-tick exit, and eliminates DWM/CPU stalls', () => {
-    assert.equal(CONNECTOR_VERSION, '2.0.0');
+  it('tracks connector version 2.0.1, tolerates transient localhost failures, exposes pill diagnostics, detaches RTD immediately on 3-tick exit, and eliminates DWM/CPU stalls', () => {
+    assert.equal(CONNECTOR_VERSION, '2.0.1');
     assert.equal(shouldMarkBridgeUnreachable(1), false);
     assert.equal(shouldMarkBridgeUnreachable(2), false);
     assert.equal(shouldMarkBridgeUnreachable(3), true);
 
     const py = buildWindowsRtdBridgeScript(8765);
-    assert.match(py, /CONNECTOR_VERSION = "2\.0\.0"/);
+    assert.match(py, /CONNECTOR_VERSION = "2\.0\.1"/);
     assert.match(py, /class _NullStream:/);
     assert.match(py, /connector-error\.log/);
     assert.match(py, /_rtdDetached/);

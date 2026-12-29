@@ -23,14 +23,15 @@ public sealed class SealedTradeBundle
 {
     public int BundleId { get; init; }
     public string Side { get; init; } = "COMPRA";
-    public long OpenedMs { get; init; }
+    public long StartedMs { get; init; }
     public long ClosedMs { get; set; }
+    public List<CapturedMaskFrame> RdBefore { get; } = new();
+    public List<CapturedMaskFrame> RdAfter { get; } = new();
     public Dictionary<string, List<CapturedMaskFrame>> Frames { get; } = new()
     {
         ["qtd"] = new(),
         ["medio"] = new(),
         ["res_aberto"] = new(),
-        ["res_dia"] = new(),
         ["ultimo"] = new(),
     };
     public Dictionary<string, RtdQuoteDto> RtdEntrySnapshot { get; init; } = new();
@@ -43,7 +44,8 @@ public sealed class SealedTradeBundle
 ///   without yellow border even if another window covers the Boleta.
 /// - Windows 10: reads directly from screen pixels (zero yellow border!) and activates low-rate
 ///   PrintWindow(hwnd, PW_RENDERFULLCONTENT) (3 Hz) ONLY during seconds when occlusion is detected.
-/// - Pixel-diff short-circuit (0% work when unchanged) + optional Profit One `ultimo` micro-crop when RTD is absent.
+/// - Per-mask pixel-diff deduplication while in position (captures EVERY Res. Aberto & Ultimo tick for
+///   exact MEP/MEN even while Qtd stays constant!), plus rolling pre-entry rdBefore and post-close rdAfter.
 /// - Emits zlib-compressed DVBD v1 binary bundles 100% compatible with parseDvbdBundleArrayBuffer().
 /// </summary>
 public sealed class BoletaWatcher : IDisposable
@@ -52,6 +54,7 @@ public sealed class BoletaWatcher : IDisposable
     private readonly CancellationTokenSource _cts = new();
     private readonly object _lock = new();
     private readonly Queue<SealedTradeBundle> _sealedQueue = new();
+    private readonly List<CapturedMaskFrame> _idleRdRing = new();
     private readonly bool _isWin11 = Environment.OSVersion.Version.Build >= EngineConstants.Win11MinBuild;
 
     private bool _enabled;
@@ -63,6 +66,9 @@ public sealed class BoletaWatcher : IDisposable
 
     private string _phase = "IDLE";
     private bool _inPosition;
+    private string? _activeSide;
+    private long? _activeStartedMs;
+    private long? _lastClosedMs;
     private double _actualHz;
     private int _nextBundleId = 1;
     private int? _activeBundleId;
@@ -110,7 +116,10 @@ public sealed class BoletaWatcher : IDisposable
             if (req.reset)
             {
                 _sealedQueue.Clear();
+                _idleRdRing.Clear();
                 _inPosition = false;
+                _activeSide = null;
+                _activeStartedMs = null;
                 _phase = "IDLE";
                 _activeBundleId = null;
             }
@@ -151,6 +160,9 @@ public sealed class BoletaWatcher : IDisposable
                 connectorVersion = EngineConstants.Version,
                 phase = _phase,
                 inPosition = _inPosition,
+                side = _activeSide,
+                startedMs = _activeStartedMs,
+                lastClosedMs = _lastClosedMs,
                 actualHz = Math.Round(_actualHz, 1),
                 activeBundleId = _activeBundleId,
                 sealedCount = _sealedQueue.Count,
@@ -215,9 +227,9 @@ public sealed class BoletaWatcher : IDisposable
         SealedTradeBundle? active = null;
         int openStreak = 0;
         int flatStreak = 0;
-        string? lastQtdHash = null;
         int loopCount = 0;
         long hzWindowStart = sw.ElapsedMilliseconds;
+        long lastIdleRdMs = 0;
         bool hiTimer = false;
 
         while (!_cts.Token.IsCancellationRequested)
@@ -244,6 +256,7 @@ public sealed class BoletaWatcher : IDisposable
                 }
                 if (active != null)
                 {
+                    CapturePostCloseResDia(active, rois, hwnd);
                     SealActiveBundle(active);
                     active = null;
                 }
@@ -253,6 +266,8 @@ public sealed class BoletaWatcher : IDisposable
                 {
                     _phase = "IDLE";
                     _inPosition = false;
+                    _activeSide = null;
+                    _activeStartedMs = null;
                     _actualHz = 0;
                     _activeBundleId = null;
                 }
@@ -272,10 +287,6 @@ public sealed class BoletaWatcher : IDisposable
             byte[]? qtdBgra = CaptureBoletaRoiSmart(qtdRoi, hwnd, nowMs);
             if (qtdBgra != null)
             {
-                string hash = FastFrameHash(qtdBgra);
-                bool changed = hash != lastQtdHash;
-                lastQtdHash = hash;
-
                 var (buyPx, redPx, brightPx, isWhiteOccluded) = AnalyzePillPixels(qtdBgra, qtdRoi.width, qtdRoi.height);
                 string? side = DetectPillSide(buyPx, redPx, qtdRoi.width, qtdRoi.height);
 
@@ -289,6 +300,30 @@ public sealed class BoletaWatcher : IDisposable
 
                 if (active == null)
                 {
+                    // Sample Res. do Dia at ~2 Hz while flat so every new trade gets clean rdBefore baselines
+                    if (!isWhiteOccluded && side == null && nowMs - lastIdleRdMs >= 500 &&
+                        rois.TryGetValue("res_dia", out var rdRoi) && rdRoi.width > 0 && rdRoi.height > 0)
+                    {
+                        lastIdleRdMs = nowMs;
+                        byte[]? rdBgra = CaptureBoletaRoiSmart(rdRoi, hwnd, nowMs);
+                        if (rdBgra != null)
+                        {
+                            var rdFrame = new CapturedMaskFrame
+                            {
+                                TsMs = nowMs,
+                                Hash = FastFrameHash(rdBgra),
+                                Width = rdRoi.width,
+                                Height = rdRoi.height,
+                                Bgra = rdBgra,
+                            };
+                            lock (_lock)
+                            {
+                                _idleRdRing.Add(rdFrame);
+                                if (_idleRdRing.Count > 5) _idleRdRing.RemoveRange(0, _idleRdRing.Count - 5);
+                            }
+                        }
+                    }
+
                     if (side != null && !isWhiteOccluded)
                     {
                         openStreak++;
@@ -300,15 +335,21 @@ public sealed class BoletaWatcher : IDisposable
                             {
                                 BundleId = id,
                                 Side = side,
-                                OpenedMs = nowMs,
+                                StartedMs = nowMs,
                                 RtdEntrySnapshot = entrySnap,
                             };
-                            CaptureAllActiveMasks(active, rois, hwnd, nowMs, includeUltimoFallback: !_rtd.IsRtdConnected);
+                            lock (_lock)
+                            {
+                                foreach (var f in _idleRdRing) active.RdBefore.Add(f);
+                            }
+                            CaptureAllActiveMasks(active, rois, hwnd, nowMs, qtdBgra, includeUltimoFallback: !_rtd.IsRtdConnected);
                             openStreak = 0;
                             flatStreak = 0;
                             lock (_lock)
                             {
                                 _inPosition = true;
+                                _activeSide = side;
+                                _activeStartedMs = nowMs;
                                 _phase = "IN_POSITION";
                                 _activeBundleId = id;
                             }
@@ -321,23 +362,29 @@ public sealed class BoletaWatcher : IDisposable
                 }
                 else
                 {
-                    // In position at up to 90 Hz: pixel-diff skips redundant copies!
-                    if (changed && !isWhiteOccluded)
+                    // CRITICAL: While in position, ALWAYS poll Res. Aberto, Medio, Qtd (and Ultimo fallback)
+                    // on every tick — each mask deduplicates by its OWN pixel hash so constant Qtd never
+                    // freezes Res. Aberto/Ultimo capture (preserves exact MEP & MEN peaks!).
+                    if (!isWhiteOccluded)
                     {
-                        CaptureAllActiveMasks(active, rois, hwnd, nowMs, includeUltimoFallback: !_rtd.IsRtdConnected);
+                        CaptureAllActiveMasks(active, rois, hwnd, nowMs, qtdBgra, includeUltimoFallback: !_rtd.IsRtdConnected);
                     }
                     if (side == null && !isWhiteOccluded)
                     {
                         flatStreak++;
                         if (flatStreak >= 3)
                         {
-                            CaptureAllActiveMasks(active, rois, hwnd, nowMs, includeUltimoFallback: !_rtd.IsRtdConnected);
+                            CapturePostCloseResDia(active, rois, hwnd);
                             SealActiveBundle(active);
+                            long closedAt = active.ClosedMs;
                             active = null;
                             flatStreak = 0;
                             lock (_lock)
                             {
                                 _inPosition = false;
+                                _activeSide = null;
+                                _activeStartedMs = null;
+                                _lastClosedMs = closedAt;
                                 _phase = "IDLE";
                                 _activeBundleId = null;
                             }
@@ -407,19 +454,25 @@ public sealed class BoletaWatcher : IDisposable
         Dictionary<string, RoiRectDto> rois,
         nint hwnd,
         long nowMs,
+        byte[]? preCapturedQtdBgra,
         bool includeUltimoFallback)
     {
         string[] kinds = includeUltimoFallback
-            ? new[] { "qtd", "medio", "res_aberto", "res_dia", "ultimo" }
-            : new[] { "qtd", "medio", "res_aberto", "res_dia" };
+            ? new[] { "qtd", "medio", "res_aberto", "ultimo" }
+            : new[] { "qtd", "medio", "res_aberto" };
 
         foreach (var kind in kinds)
         {
             if (!rois.TryGetValue(kind, out var r) || r.width <= 0 || r.height <= 0) continue;
             var list = bundle.Frames[kind];
-            if (list.Count >= 180) continue;
-            byte[]? bgra = CaptureBoletaRoiSmart(r, hwnd, nowMs);
+            int cap = kind == "res_aberto" || kind == "ultimo" ? 420 : 180;
+            if (list.Count >= cap) continue;
+
+            byte[]? bgra = (kind == "qtd" && preCapturedQtdBgra != null)
+                ? preCapturedQtdBgra
+                : CaptureBoletaRoiSmart(r, hwnd, nowMs);
             if (bgra == null) continue;
+
             string hash = FastFrameHash(bgra);
             if (list.Count > 0 && list[^1].Hash == hash) continue;
             list.Add(new CapturedMaskFrame
@@ -428,6 +481,30 @@ public sealed class BoletaWatcher : IDisposable
                 Hash = hash,
                 Width = r.width,
                 Height = r.height,
+                Bgra = bgra,
+            });
+        }
+    }
+
+    private void CapturePostCloseResDia(
+        SealedTradeBundle bundle,
+        Dictionary<string, RoiRectDto> rois,
+        nint hwnd)
+    {
+        if (!rois.TryGetValue("res_dia", out var rdRoi) || rdRoi.width <= 0 || rdRoi.height <= 0) return;
+        // Take 3 post-close settling samples (~120ms apart) so Profit Pro finishes updating Res. do Dia
+        for (int i = 0; i < 3; i++)
+        {
+            if (i > 0 && _cts.Token.WaitHandle.WaitOne(120)) break;
+            long ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            byte[]? bgra = CaptureBoletaRoiSmart(rdRoi, hwnd, ts);
+            if (bgra == null) continue;
+            bundle.RdAfter.Add(new CapturedMaskFrame
+            {
+                TsMs = ts,
+                Hash = FastFrameHash(bgra),
+                Width = rdRoi.width,
+                Height = rdRoi.height,
                 Bgra = bgra,
             });
         }
@@ -476,6 +553,26 @@ public sealed class BoletaWatcher : IDisposable
         return Convert.ToHexString(digest[..6]).ToLowerInvariant();
     }
 
+    private static void AppendFrameListJson(StringBuilder sb, MemoryStream dataStream, List<CapturedMaskFrame> list)
+    {
+        sb.Append('[');
+        for (int i = 0; i < list.Count; i++)
+        {
+            if (i > 0) sb.Append(',');
+            var f = list[i];
+            long offset = dataStream.Position;
+            dataStream.Write(f.Bgra, 0, f.Bgra.Length);
+            sb.Append("{\"tsMs\":").Append(f.TsMs)
+              .Append(",\"hash\":\"").Append(f.Hash).Append('"')
+              .Append(",\"width\":").Append(f.Width)
+              .Append(",\"height\":").Append(f.Height)
+              .Append(",\"offset\":").Append(offset)
+              .Append(",\"length\":").Append(f.Bgra.Length)
+              .Append(",\"bgra\":true}");
+        }
+        sb.Append(']');
+    }
+
     private static byte[] SerializeDvbdV1Zlib(SealedTradeBundle bundle, int remaining)
     {
         using var dataStream = new MemoryStream();
@@ -486,8 +583,13 @@ public sealed class BoletaWatcher : IDisposable
         sb.Append(",\"pixelFormat\":\"BGRA\"");
         sb.Append(",\"bundleId\":").Append(bundle.BundleId);
         sb.Append(",\"side\":\"").Append(bundle.Side).Append('"');
-        sb.Append(",\"openedMs\":").Append(bundle.OpenedMs);
+        sb.Append(",\"startedMs\":").Append(bundle.StartedMs);
         sb.Append(",\"closedMs\":").Append(bundle.ClosedMs);
+
+        sb.Append(",\"rdBefore\":");
+        AppendFrameListJson(sb, dataStream, bundle.RdBefore);
+        sb.Append(",\"rdAfter\":");
+        AppendFrameListJson(sb, dataStream, bundle.RdAfter);
 
         sb.Append(",\"frames\":{");
         bool firstKind = true;
@@ -495,21 +597,8 @@ public sealed class BoletaWatcher : IDisposable
         {
             if (!firstKind) sb.Append(',');
             firstKind = false;
-            sb.Append('"').Append(kv.Key).Append("\":[");
-            for (int i = 0; i < kv.Value.Count; i++)
-            {
-                if (i > 0) sb.Append(',');
-                var f = kv.Value[i];
-                long offset = dataStream.Position;
-                dataStream.Write(f.Bgra, 0, f.Bgra.Length);
-                sb.Append("{\"tsMs\":").Append(f.TsMs)
-                  .Append(",\"hash\":\"").Append(f.Hash).Append('"')
-                  .Append(",\"width\":").Append(f.Width)
-                  .Append(",\"height\":").Append(f.Height)
-                  .Append(",\"offset\":").Append(offset)
-                  .Append(",\"bgra\":true}");
-            }
-            sb.Append(']');
+            sb.Append('"').Append(kv.Key).Append("\":");
+            AppendFrameListJson(sb, dataStream, kv.Value);
         }
         sb.Append('}');
 

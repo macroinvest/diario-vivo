@@ -579,6 +579,48 @@ export function AnalyticsView({
               </div>
             </div>
           </div>
+
+          {(() => {
+            const voiceOps = operations
+              .map((op) => {
+                const traderLines = (op.live_transcript ?? []).filter((t) => t.role === 'trader' && t.text.trim());
+                return { op, traderLines };
+              })
+              .filter((x) => x.traderLines.length > 0)
+              .slice(0, 6);
+            if (voiceOps.length === 0) return null;
+            return (
+              <div
+                data-testid="analytics-voice-reports-card"
+                className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11161E] p-4 space-y-2.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                    Falas Captadas em Operação (Alimentando Relatórios &amp; Ficha IA)
+                  </h3>
+                  <span className="text-[11px] font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                    {voiceOps.length} operação(ões) narrada(s)
+                  </span>
+                </div>
+                <div className="divide-y divide-slate-100 dark:divide-slate-800/70 text-xs">
+                  {voiceOps.map(({ op, traderLines }) => (
+                    <div key={op.id} className="py-2 flex flex-col sm:flex-row sm:items-baseline gap-1 sm:gap-3">
+                      <div className="shrink-0 font-mono text-[11px] text-slate-500 tabular-nums">
+                        {op.started_at.slice(0, 16).replace('T', ' ')} ·{' '}
+                        <span className="font-semibold text-slate-700 dark:text-slate-200">
+                          {op.corretora?.ativo_base || op.corretora?.ativo || '—'}
+                        </span>
+                        {op.ficha?.emocional_palavra ? ` · ${op.ficha.emocional_palavra}` : ''}
+                      </div>
+                      <p className="text-slate-700 dark:text-slate-300 line-clamp-2">
+                        “{traderLines.map((l) => l.text.trim()).join(' · ')}”
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
         </div>
       )}
 

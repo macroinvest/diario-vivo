@@ -41,7 +41,9 @@ public sealed unsafe class ProfitRtdClient : IDisposable
         "WDOFUT_G_0",
         "WINFUT_G_0",
         "DOLFUT_F_0",
+        "DOLFUT_G_0",
         "INDFUT_F_0",
+        "INDFUT_G_0",
     };
 
     private static readonly string[] WatchedFields =

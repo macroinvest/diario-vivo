@@ -850,6 +850,8 @@ export function AoVivoView({
     >
   >(new Map());
   const bundleCreatedOpMapRef = useRef<Map<number, Operation>>(new Map());
+  const bundleTranscriptMapRef = useRef<Map<number, TranscriptLine[]>>(new Map());
+  const preEntryVoiceBufferRef = useRef<Array<{ line: TranscriptLine; tsMs: number }>>([]);
   const pendingBundlePostTradeRef = useRef<{
     bundleId: number;
     fallbackTimer: number | null;
@@ -1258,6 +1260,7 @@ export function AoVivoView({
 
   const pushFeedRef = useRef<((role: TranscriptLine['role'], text: string) => TranscriptLine) | null>(null);
   const handlePostTradeTraderReplyRef = useRef<((line: TranscriptLine) => void) | null>(null);
+  const ensureMicStreamRef = useRef<(() => Promise<boolean>) | null>(null);
 
   // Lightweight VU volume meter (DOM refs directly -> 0 re-renders) + continuous 1.5s-pause VAD
   // voice chunker for near-real-time (~2s) B3 cloud transcription decoupled from video recording!
@@ -1281,7 +1284,7 @@ export function AoVivoView({
         micStreamActive &&
         !micMuted &&
         micStreamRef.current &&
-        (desktopMode || speechUnsupportedRef.current)
+        (desktopMode || speechUnsupportedRef.current || tracked.inPosition)
     );
 
     if (!micStreamActive || micMuted || !micStreamRef.current || (previewHidden && !vadEligible)) {
@@ -1361,13 +1364,39 @@ export function AoVivoView({
           const line = pushFeedRef.current?.('trader', cleaned);
           if (line) {
             setOpenTrade((prev) => (prev ? { ...prev, transcript: [...prev.transcript, line] } : prev));
-            if (trackedRef.current.inPosition) {
+            const activeBId = bundleActiveIdRef.current;
+            const pendingBId = pendingBundlePostTradeRef.current?.bundleId ?? null;
+            if (trackedRef.current.inPosition || activeBId != null) {
               trackedRef.current = {
                 ...trackedRef.current,
                 transcript: [...trackedRef.current.transcript, line].slice(-100),
               };
+              if (activeBId != null) {
+                const prevList = bundleTranscriptMapRef.current.get(activeBId) ?? [];
+                bundleTranscriptMapRef.current.set(activeBId, [...prevList, line].slice(-100));
+              }
+            } else if (pendingBId != null) {
+              const prevList = bundleTranscriptMapRef.current.get(pendingBId) ?? [];
+              bundleTranscriptMapRef.current.set(pendingBId, [...prevList, line].slice(-100));
+              const alreadyOp = bundleCreatedOpMapRef.current.get(pendingBId);
+              if (alreadyOp && onUpdateOperation) {
+                const mergedLines = [...(alreadyOp.live_transcript ?? []), line].slice(-100);
+                const updatedOp: Operation = { ...alreadyOp, protocolo_verbal: true, live_transcript: mergedLines };
+                bundleCreatedOpMapRef.current.set(pendingBId, updatedOp);
+                void onUpdateOperation(alreadyOp.id, {
+                  protocolo_verbal: true,
+                  live_transcript: mergedLines,
+                });
+              }
             } else if (pendingPostTradeRef.current) {
               handlePostTradeTraderReplyRef.current?.(line);
+            } else {
+              // Keep rolling 25s pre-entry spoken reasoning buffer to attach to the next trade
+              const cutoff = nowTs - 25_000;
+              preEntryVoiceBufferRef.current = [
+                ...preEntryVoiceBufferRef.current.filter((item) => item.tsMs >= cutoff),
+                { line, tsMs: nowTs },
+              ].slice(-20);
             }
           }
         }
@@ -1432,8 +1461,10 @@ export function AoVivoView({
     micMuted,
     micStreamActive,
     micStreamVersion,
+    onUpdateOperation,
     previewHidden,
     sessionActive,
+    tracked.inPosition,
   ]);
 
   // Helper to create a lightweight 24 kbps audio-only MediaRecorder on the active mic stream
@@ -1485,10 +1516,19 @@ export function AoVivoView({
   );
 
   const startLocalTradeVoiceCapture = useCallback(() => {
-    // Only needed when browser WebSpeech is unavailable (Desktop Electron or WebSpeech network failure)
-    if (!desktopMode && !speechUnsupportedRef.current) return;
+    // Keep mic open and record continuous audio throughout every trade (Desktop AND Web)
+    // so everything the trader says feeds live_transcript, ficha técnica and all reports!
     if (localVoiceRecorderRef.current) return;
-    if (!micStreamRef.current || micMutedRef.current) return;
+    if (micMutedRef.current) return;
+    if (!micStreamRef.current) {
+      // Auto-open microphone on trade entry when not manually muted
+      void ensureMicStreamRef.current?.().then((ok) => {
+        if (ok && micStreamRef.current && !micMutedRef.current && !localVoiceRecorderRef.current) {
+          localVoiceRecorderRef.current = createAudioOnlyRecorder(micStreamRef.current);
+        }
+      });
+      return;
+    }
     // Snapshot the latest 15s circular pre-roll voice blob (if valid) so reasoning spoken while
     // placing orders in the book is automatically attached to the trade!
     const livePre = voicePreRollRecRef.current;
@@ -1510,7 +1550,7 @@ export function AoVivoView({
     }
     lastVoicePreRollBlobRef.current = null;
     localVoiceRecorderRef.current = createAudioOnlyRecorder(micStreamRef.current);
-  }, [createAudioOnlyRecorder, desktopMode]);
+  }, [createAudioOnlyRecorder]);
 
   // Rolling 15s circular voice pre-roll (single tiny 48 kbps audio-only MediaRecorder rotated every 15s).
   // Runs ONLY while session is active, mic is live & unmuted, and flat (0% video/GPU overhead).
@@ -2105,9 +2145,19 @@ export function AoVivoView({
 
         const spoken = parts.join(' ').trim();
         if (spoken) {
-          const line = pushFeed('trader', spoken);
-          const cls = classifyPostTradeAnswer(spoken);
-          const nextTranscript = [...next.transcript, line].slice(-100);
+          const existingLines = next.transcript ?? [];
+          const existingNorm = existingLines
+            .filter((t) => t.role === 'trader')
+            .map((t) => t.text.toLowerCase().trim())
+            .join(' ');
+          const alreadyCovered = existingNorm.length >= spoken.length * 0.7 && existingNorm.includes(spoken.toLowerCase().slice(0, 24));
+          const line = alreadyCovered ? null : pushFeed('trader', spoken);
+          const nextTranscript = line ? [...existingLines, line].slice(-100) : existingLines.slice(-100);
+          const fullTraderText = nextTranscript
+            .filter((t) => t.role === 'trader')
+            .map((t) => t.text)
+            .join(' ');
+          const cls = classifyPostTradeAnswer(fullTraderText || spoken);
           const nextFicha = { ...(next.ficha ?? {}) };
           if (cls.emocional_palavra && !nextFicha.emocional_palavra) {
             nextFicha.emocional_palavra = cls.emocional_palavra;
@@ -2448,6 +2498,7 @@ export function AoVivoView({
     },
     [notify, pushFeed, refreshMicDevices]
   );
+  ensureMicStreamRef.current = () => ensureMicStream();
 
   const handleSelectMicDevice = useCallback(
     async (deviceId: string) => {
@@ -4794,9 +4845,19 @@ export function AoVivoView({
 
           const resAbertoSamples = await decodeHighFreqStream(resAbertoFrames, 'res_aberto');
 
-          // Zero OCR on 'ultimo' when exact in-process RTD ticks already cover this asset
+          // Zero OCR on 'ultimo' when exact in-process RTD ticks already cover this asset (or its mini/full sibling)
           const preferReplay = modeRef.current === 'TREINO';
-          const matchedRtd = extractMatchedRtdUltimoSamples({
+          const siblingAssetBase =
+            activeAssetBase === 'WDO'
+              ? 'DOL'
+              : activeAssetBase === 'DOL'
+                ? 'WDO'
+                : activeAssetBase === 'WIN'
+                  ? 'IND'
+                  : activeAssetBase === 'IND'
+                    ? 'WIN'
+                    : null;
+          const matchedRtdPrimary = extractMatchedRtdUltimoSamples({
             rtdTicksBySym,
             rtdEntrySnapshot,
             ativoBase: activeAssetBase,
@@ -4804,8 +4865,21 @@ export function AoVivoView({
             startedMs,
             closedMs,
           });
+          const matchedRtdSibling = siblingAssetBase
+            ? extractMatchedRtdUltimoSamples({
+                rtdTicksBySym,
+                rtdEntrySnapshot,
+                ativoBase: siblingAssetBase,
+                preferReplay,
+                startedMs,
+                closedMs,
+              })
+            : null;
           let ultimoSamples: DecodedNumericPoint[];
-          if (matchedRtd && matchedRtd.samples.length >= 2) {
+          if (
+            (matchedRtdPrimary && matchedRtdPrimary.samples.length >= 2) ||
+            (matchedRtdSibling && matchedRtdSibling.samples.length >= 2)
+          ) {
             ultimoSamples = [];
             for (let i = 0; i < ultimoFrames.length; i++) ultimoFrames[i].buf = null;
           } else {
@@ -4814,6 +4888,9 @@ export function AoVivoView({
 
           const curOpKey = activeOpKeyRef.current || null;
           const curOpObj = curOpKey ? workspaceRef.current.operacionais?.[curOpKey] ?? null : null;
+          const liveSpokenForBundle = bundleTranscriptMapRef.current.get(bundleId) ?? [];
+          bundleTranscriptMapRef.current.delete(bundleId);
+
           const reconstructed = reconstructTradeFromBundle({
             bundleId,
             side,
@@ -4835,7 +4912,15 @@ export function AoVivoView({
             activeOpKey: curOpKey,
             activeOperacional: curOpObj,
             priorFeeCt: priorFeeCtRef.current,
+            extraTranscript: liveSpokenForBundle,
           });
+
+          if (reconstructed.draft && liveSpokenForBundle.some((t) => t.role === 'trader')) {
+            reconstructed.draft = {
+              ...reconstructed.draft,
+              protocolo_verbal: true,
+            };
+          }
 
           if (reconstructed.rdAfter != null) {
             setLiveResDia(reconstructed.rdAfter);
@@ -5184,6 +5269,21 @@ export function AoVivoView({
                   }
                   bundleInPositionRef.current = true;
                   bundleActiveIdRef.current = st.activeBundleId;
+
+                  // Seed this trade's live voice transcript with any pre-entry reasoning spoken in the last 25s
+                  if (st.activeBundleId != null) {
+                    const preCutoff = Date.now() - 25_000;
+                    const recentPre = preEntryVoiceBufferRef.current
+                      .filter((item) => item.tsMs >= preCutoff)
+                      .map((item) => ({
+                        ...item.line,
+                        text: item.line.text.startsWith('[Pré-entrada]')
+                          ? item.line.text
+                          : `[Pré-entrada] ${item.line.text}`,
+                      }));
+                    preEntryVoiceBufferRef.current = [];
+                    bundleTranscriptMapRef.current.set(st.activeBundleId, recentPre);
+                  }
 
                   const activeAsset = (
                     ocrAssetRef.current ||
@@ -7505,10 +7605,13 @@ export function AoVivoView({
               data-testid="live-feed-scroll"
               className="h-56 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0B0F14] p-3 space-y-2 text-xs"
             >
-              {desktopMode && tracked.inPosition && micStreamActive && !micMuted && (
-                <div className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
+              {tracked.inPosition && micStreamActive && !micMuted && (
+                <div
+                  data-testid="live-trade-mic-open-banner"
+                  className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] text-emerald-700 dark:text-emerald-300 flex items-center gap-2"
+                >
                   <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse shrink-0" />
-                  <span>Gravando áudio e tela — transcrição automática ao zerar (0 tokens)</span>
+                  <span>Microfone aberto durante a operação — captando tudo que você fala para os relatórios</span>
                 </div>
               )}
               {feed.length === 0 ? (

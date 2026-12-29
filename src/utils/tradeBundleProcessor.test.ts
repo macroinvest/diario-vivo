@@ -328,4 +328,52 @@ describe('tradeBundleProcessor (Lossless Capture-Only -> Offline High-Precision 
     assert.equal(disambig.symbol, 'WDOFUT_F_0');
     assert.equal(disambig.samples.length, 2);
   });
+
+  it('reproduces Video_Project_57 DOLFUT 25V trade (+3.80 pts, +R$ 4.750, MEP +7.80, MEN -3.70) even when workspace defaults to WDO', () => {
+    const t0 = 1_760_000_000_000;
+    const res = reconstructTradeFromBundle({
+      bundleId: 57,
+      side: 'VENDA',
+      startedMs: t0,
+      closedMs: t0 + 11_000,
+      ativo: 'WDOFUT',
+      ativoBase: 'WDO', // Workspace defaulted to WDO while trader operated DOLFUT!
+      rdBeforeValues: [0, 0, 0],
+      rdAfterValues: [4636.38, 4636.38, 4636.38],
+      qtdSamples: [
+        { tsMs: t0 + 50, qty: 25, side: 'VENDA' },
+        { tsMs: t0 + 5000, qty: 25, side: 'VENDA' },
+        { tsMs: t0 + 10900, qty: 25, side: 'VENDA' },
+      ],
+      medioSamples: [
+        { tsMs: t0 + 50, value: 5042.8 },
+        { tsMs: t0 + 5000, value: 5042.8 },
+      ],
+      resAbertoSamples: [
+        { tsMs: t0 + 1500, value: -4625.0 }, // MEN -3.70 pts on DOL (25 * 50 * -3.70 = -4625)
+        { tsMs: t0 + 6000, value: 9750.0 },  // MEP +7.80 pts on DOL (25 * 50 * +7.80 = +9750)
+        { tsMs: t0 + 10800, value: 4750.0 }, // Exit +3.80 pts on DOL (25 * 50 * +3.80 = +4750)
+      ],
+      ultimoSamples: [
+        { tsMs: t0 + 50, value: 5042.8 },
+        { tsMs: t0 + 1500, value: 5046.5 }, // +3.70 against short -> MEN -3.70
+        { tsMs: t0 + 6000, value: 5035.0 }, // -7.80 in favor of short -> MEP +7.80
+        { tsMs: t0 + 10800, value: 5039.0 }, // exit at 5039.0 -> +3.80 pts
+      ],
+      workspace: WDO_WORKSPACE,
+      mode: 'TREINO',
+      activeOpKey: 'EXAUSTAO_LOTAO',
+      activeOperacional: null,
+      extraTranscript: [{ time: '09:00:40', role: 'trader', text: 'Exaustão de lotão no dólar cheio, vendi 25.' }],
+    });
+
+    assert.ok(res.draft);
+    assert.equal(res.draft.corretora?.ativo_base, 'DOL');
+    assert.equal(res.draft.corretora?.qtd, 25);
+    assert.equal(res.draft.corretora?.res_bruto, 4750);
+    assert.equal(res.draft.corretora?.res_pontos, 3.8);
+    assert.equal(res.draft.ficha?.mep, 7.8);
+    assert.equal(res.draft.ficha?.men, -3.7);
+    assert.ok((res.draft.live_transcript ?? []).some((t) => t.text.includes('Exaustão de lotão')));
+  });
 });
