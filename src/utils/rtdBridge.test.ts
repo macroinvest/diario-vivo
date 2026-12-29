@@ -6,6 +6,7 @@ import {
   buildWindowsRtdBridgeScript,
   computeTurboTargetHz,
   deriveFichaFromRtd,
+  evaluateComRtdActivationGuard,
   getRtdPriceBoundsInWindow,
   parseRtdBridgePayload,
   parseRtdNumber,
@@ -242,14 +243,16 @@ describe('rtdBridge', () => {
     assert.doesNotMatch(py, /flip_candidate_side/);
   });
 
-  it('tracks connector version 2.0.1, tolerates transient localhost failures, exposes pill diagnostics, detaches RTD immediately on 3-tick exit, and eliminates DWM/CPU stalls', () => {
-    assert.equal(CONNECTOR_VERSION, '2.0.1');
+  it('tracks connector version 2.0.3, tolerates transient localhost failures, exposes pill diagnostics, detaches RTD immediately on 3-tick exit, and eliminates DWM/CPU stalls', () => {
+    assert.equal(CONNECTOR_VERSION, '2.0.3');
     assert.equal(shouldMarkBridgeUnreachable(1), false);
     assert.equal(shouldMarkBridgeUnreachable(2), false);
     assert.equal(shouldMarkBridgeUnreachable(3), true);
 
     const py = buildWindowsRtdBridgeScript(8765);
-    assert.match(py, /CONNECTOR_VERSION = "2\.0\.1"/);
+    assert.match(py, /CONNECTOR_VERSION = "2\.0\.3"/);
+    assert.match(py, /def _can_safely_activate_rtd\(/);
+    assert.match(py, /rtd_armed = False/);
     assert.match(py, /class _NullStream:/);
     assert.match(py, /connector-error\.log/);
     assert.match(py, /_rtdDetached/);
@@ -315,6 +318,70 @@ describe('rtdBridge', () => {
     assert.equal(patch.saldo_agressao, 'Negativo');
     assert.deepEqual(patch.alinhamento_interno, ['Saldo Agressão']);
     assert.deepEqual(patch.ponto_interesse, ['AJUSTE', 'PTEC']);
+  });
+
+  it('never allows COM RTD activation to auto-launch Profit or BlackArrow across all Registry & process states', () => {
+    // 1. App startup (standby, not armed) -> ALWAYS blocked even if Profit is open
+    const standby = evaluateComRtdActivationGuard({
+      armed: false,
+      localServer32: '"C:\\Users\\Trader\\AppData\\Roaming\\Nelogica\\Profit\\profitchart.exe" /automation',
+      runningProcesses: [{ pid: 1001, name: 'profitchart', hasVisibleWindow: true, ageSec: 120 }],
+    });
+    assert.equal(standby.allow, false);
+    assert.equal(standby.clsCtx, 'NONE');
+
+    // 2. Armed, neither Profit nor BlackArrow open -> BLOCKED (zero launch)
+    const closedAll = evaluateComRtdActivationGuard({
+      armed: true,
+      localServer32: '"C:\\Users\\Trader\\AppData\\Roaming\\Nelogica\\Profit\\profitchart.exe"',
+      runningProcesses: [{ pid: 500, name: 'explorer', hasVisibleWindow: true, ageSec: 500 }],
+    });
+    assert.equal(closedAll.allow, false);
+
+    // 3. Armed, ONLY Profit open, but Registry LocalServer32 points to BlackArrow.exe -> BLOCKED so BlackArrow never opens!
+    const blackArrowMismatch = evaluateComRtdActivationGuard({
+      armed: true,
+      localServer32: '"C:\\Users\\Trader\\AppData\\Roaming\\Nelogica\\BlackArrow\\BlackArrow.exe"',
+      runningProcesses: [{ pid: 2001, name: 'profitchart', hasVisibleWindow: true, ageSec: 120 }],
+    });
+    assert.equal(blackArrowMismatch.allow, false);
+    assert.match(blackArrowMismatch.reason || '', /BlackArrow/i);
+
+    // 4. Armed, Profit open with live window (>= 6s) and LocalServer32 points to profitchart.exe -> ALLOWED
+    const profitReady = evaluateComRtdActivationGuard({
+      armed: true,
+      localServer32: '"C:\\Users\\Trader\\AppData\\Roaming\\Nelogica\\Profit\\profitchart.exe"',
+      runningProcesses: [{ pid: 2001, name: 'profitchart', hasVisibleWindow: true, ageSec: 45 }],
+    });
+    assert.equal(profitReady.allow, true);
+    assert.equal(profitReady.clsCtx, 'LOCAL_SERVER');
+    assert.equal(profitReady.hostPid, 2001);
+
+    // 5. Same Profit PID previously failed COM/ServerStart (RTD disabled in Profit) -> LATCHED/BLOCKED (no retry loop!)
+    const latched = evaluateComRtdActivationGuard({
+      armed: true,
+      localServer32: '"C:\\Users\\Trader\\AppData\\Roaming\\Nelogica\\Profit\\profitchart.exe"',
+      runningProcesses: [{ pid: 2001, name: 'profitchart', hasVisibleWindow: true, ageSec: 90 }],
+      failedHostPid: 2001,
+    });
+    assert.equal(latched.allow, false);
+
+    // 6. InprocServer32 DLL exists -> strictly uses INPROC_ONLY (never CLSCTX_LOCAL_SERVER) and only when matching platform is open
+    const inprocReady = evaluateComRtdActivationGuard({
+      armed: true,
+      inprocServer32: 'C:\\Users\\Trader\\AppData\\Roaming\\Nelogica\\Profit\\rtdtrading.dll',
+      runningProcesses: [{ pid: 3001, name: 'profitchart', hasVisibleWindow: true, ageSec: 30 }],
+    });
+    assert.equal(inprocReady.allow, true);
+    assert.equal(inprocReady.clsCtx, 'INPROC_ONLY');
+    assert.equal(inprocReady.hostPid, 3001);
+
+    const inprocClosed = evaluateComRtdActivationGuard({
+      armed: true,
+      inprocServer32: 'C:\\Users\\Trader\\AppData\\Roaming\\Nelogica\\BlackArrow\\rtdtrading.dll',
+      runningProcesses: [{ pid: 3001, name: 'profitchart', hasVisibleWindow: true, ageSec: 30 }],
+    });
+    assert.equal(inprocClosed.allow, false);
   });
 });
 

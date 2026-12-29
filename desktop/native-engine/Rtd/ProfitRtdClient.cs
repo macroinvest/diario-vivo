@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -10,14 +11,27 @@ namespace DiarioVivo.Engine.Rtd;
 /// Lean Profit Pro COM RTD client + Documents\DiarioVivo\ProfitExports CSV watcher + Clipboard audit watcher.
 /// Uses NativeAOT-safe raw COM vtables (zero [ComImport], zero Excel needed) to call:
 ///   IRtdServer::ServerStart -> ConnectData -> RefreshData -> Heartbeat -> ServerTerminate.
-/// Subscribes only to essential B3 trading columns (HOR, ULT, NEG, QTD, OCP, OVD, VOC, VOV, AGC, AGV, SAGR, VWAP, AJU, PRIO)
-/// across live & replay mini-futures symbols so tick updates arrive with minimal server load and exact MEP/MEN precision.
+/// Strictly NEVER launches Profit, BlackArrow, or any trading platform automatically:
+///   1. Starts in passive standby (_rtdArmed = false) until an active Ao Vivo session arms RTD.
+///   2. Inspects Windows Registry (LocalServer32 / InprocServer32) for RTDTrading.RTDServer BEFORE CoCreateInstance.
+///   3. Refuses to call CoCreateInstance unless the exact registered host platform is ALREADY running with a live window.
+///   4. Latches failed host PIDs so a non-RTD running platform is never hammered into opening a second instance.
 /// </summary>
 public sealed unsafe class ProfitRtdClient : IDisposable
 {
     private const uint CLSCTX_LOCAL_SERVER = 0x4;
     private const uint CLSCTX_INPROC_SERVER = 0x1;
     private const uint COINIT_APARTMENTTHREADED = 0x2;
+
+    // Sign-extended predefined Win32 HKEY handles (exact match for 64-bit Windows winreg.h)
+    private static readonly nint HKEY_CLASSES_ROOT = new(unchecked((int)0x80000000));
+    private static readonly nint HKEY_CURRENT_USER = new(unchecked((int)0x80000001));
+    private static readonly nint HKEY_LOCAL_MACHINE = new(unchecked((int)0x80000002));
+    private const uint KEY_READ = 0x20019;
+    private const uint KEY_WOW64_64KEY = 0x0100;
+    private const uint KEY_WOW64_32KEY = 0x0200;
+    private const uint REG_SZ = 1;
+    private const uint REG_EXPAND_SZ = 2;
 
     private const ushort VT_I2 = 2;
     private const ushort VT_I4 = 3;
@@ -52,6 +66,12 @@ public sealed unsafe class ProfitRtdClient : IDisposable
         "AGC", "AGV", "SAGR", "VWAP", "AJU", "PRIO",
     };
 
+    private static readonly string[] ProfitPlatformPrefixes =
+    {
+        "profitchart", "profitpro", "profitone", "profitultra", "profitplus", "profit",
+        "clearpro", "ricotrader", "torotrader", "genialtrader", "xptrader", "vector",
+    };
+
     [StructLayout(LayoutKind.Explicit, Size = 24)]
     private struct Variant24
     {
@@ -63,6 +83,42 @@ public sealed unsafe class ProfitRtdClient : IDisposable
         [FieldOffset(8)] public double r8Val;
         [FieldOffset(8)] public nint ptrVal;
     }
+
+    private readonly struct ProcSnapshot
+    {
+        public readonly int Pid;
+        public readonly string NameLower;
+        public readonly bool HasVisibleWindow;
+        public readonly double AgeSec;
+
+        public ProcSnapshot(int pid, string nameLower, bool hasVisibleWindow, double ageSec)
+        {
+            Pid = pid;
+            NameLower = nameLower;
+            HasVisibleWindow = hasVisibleWindow;
+            AgeSec = ageSec;
+        }
+    }
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int RegOpenKeyExW(
+        nint hKey,
+        string lpSubKey,
+        uint ulOptions,
+        uint samDesired,
+        out nint phkResult);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int RegQueryValueExW(
+        nint hKey,
+        string? lpValueName,
+        nint lpReserved,
+        out uint lpType,
+        char* lpData,
+        ref uint lpcbData);
+
+    [DllImport("advapi32.dll")]
+    private static extern int RegCloseKey(nint hKey);
 
     [DllImport("ole32.dll")]
     private static extern int CoInitializeEx(nint pvReserved, uint dwCoInit);
@@ -124,7 +180,9 @@ public sealed unsafe class ProfitRtdClient : IDisposable
     private readonly Dictionary<int, (string Symbol, string Field)> _topicMap = new();
     private bool _collectingTradeTicks;
     private bool _connected;
-    private string? _lastError = "Aguardando conexão com RTDTrading.RTDServer...";
+    private volatile bool _rtdArmed;
+    private int _failedHostPid;
+    private string? _lastError = "RTD em espera — conecta apenas quando você iniciar uma sessão Ao Vivo com o Profit já aberto.";
 
     private uint _lastClipSeq;
     private int _auditClipSeq;
@@ -161,6 +219,28 @@ public sealed unsafe class ProfitRtdClient : IDisposable
             Priority = ThreadPriority.BelowNormal,
         };
         _clipThread.Start();
+    }
+
+    public void SetArmed(bool armed)
+    {
+        lock (_lock)
+        {
+            bool wasArmed = _rtdArmed;
+            _rtdArmed = armed;
+            if (armed && !wasArmed)
+            {
+                // Fresh live session allows one clean probe against the already-running platform
+                _failedHostPid = 0;
+            }
+            else if (!armed)
+            {
+                _failedHostPid = 0;
+                if (!_connected)
+                {
+                    _lastError = "RTD em espera — conecta apenas quando você iniciar uma sessão Ao Vivo com o Profit já aberto.";
+                }
+            }
+        }
     }
 
     public bool IsRtdConnected
@@ -354,25 +434,61 @@ public sealed unsafe class ProfitRtdClient : IDisposable
         {
             while (!_cts.Token.IsCancellationRequested)
             {
+                if (!_rtdArmed)
+                {
+                    lock (_lock)
+                    {
+                        _connected = false;
+                        _lastError = "RTD em espera — conecta apenas durante sessão Ao Vivo com o Profit já aberto.";
+                    }
+                    if (_cts.Token.WaitHandle.WaitOne(600)) break;
+                    continue;
+                }
+
                 int hrClsid = CLSIDFromProgID("RTDTrading.RTDServer", out Guid clsid);
                 if (hrClsid < 0)
                 {
                     lock (_lock)
                     {
                         _connected = false;
-                        _lastError = "Profit Pro RTD não registrado (Modo Profit One ativo se configurado).";
+                        _lastError = "Profit Pro RTD não registrado (Modo visual 90 Hz ativo normalmente).";
                     }
                     if (_cts.Token.WaitHandle.WaitOne(5000)) break;
                     continue;
                 }
 
+                if (!TryResolveSafeComActivation(clsid, out uint safeClsCtx, out int hostPid, out string? blockReason))
+                {
+                    lock (_lock)
+                    {
+                        _connected = false;
+                        _lastError = blockReason ?? "Aguardando plataforma aberta pelo usuário (nunca abrimos Profit/BlackArrow automaticamente).";
+                    }
+                    if (_cts.Token.WaitHandle.WaitOne(2500)) break;
+                    continue;
+                }
+
+                int latchedFailPid;
+                lock (_lock) latchedFailPid = _failedHostPid;
+                if (hostPid > 0 && latchedFailPid == hostPid)
+                {
+                    lock (_lock)
+                    {
+                        _connected = false;
+                        _lastError = "Profit aberto sem RTD ativo (ative Exportar em Tempo Real no Profit e reinicie a sessão).";
+                    }
+                    if (_cts.Token.WaitHandle.WaitOne(2500)) break;
+                    continue;
+                }
+
                 Guid iid = IID_IRtdServer;
-                int hrCreate = CoCreateInstance(ref clsid, nint.Zero, CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER, ref iid, out nint rtdServer);
+                int hrCreate = CoCreateInstance(ref clsid, nint.Zero, safeClsCtx, ref iid, out nint rtdServer);
                 if (hrCreate < 0 || rtdServer == nint.Zero)
                 {
                     lock (_lock)
                     {
                         _connected = false;
+                        if (hostPid > 0) _failedHostPid = hostPid;
                         _lastError = "Aguardando Profit Pro com Exportar em Tempo Real (RTD) ativo...";
                     }
                     if (_cts.Token.WaitHandle.WaitOne(3000)) break;
@@ -395,6 +511,7 @@ public sealed unsafe class ProfitRtdClient : IDisposable
                         lock (_lock)
                         {
                             _connected = false;
+                            if (hostPid > 0) _failedHostPid = hostPid;
                             _lastError = "Profit Pro RTD não iniciou (ative Exportar em Tempo Real no Profit).";
                         }
                         if (_cts.Token.WaitHandle.WaitOne(3000)) break;
@@ -418,12 +535,23 @@ public sealed unsafe class ProfitRtdClient : IDisposable
                     lock (_lock)
                     {
                         _connected = true;
+                        _failedHostPid = 0;
                         _lastError = null;
                     }
 
                     long lastHbTick = Environment.TickCount64;
                     while (!_cts.Token.IsCancellationRequested)
                     {
+                        if (!_rtdArmed)
+                        {
+                            lock (_lock)
+                            {
+                                _connected = false;
+                                _lastError = "Sessão Ao Vivo encerrada — RTD em espera.";
+                            }
+                            break;
+                        }
+
                         bool needRefresh = _rtdUpdatePending;
                         _rtdUpdatePending = false;
 
@@ -433,16 +561,26 @@ public sealed unsafe class ProfitRtdClient : IDisposable
                         }
 
                         long nowTick = Environment.TickCount64;
-                        if (nowTick - lastHbTick >= 2000)
+                        if (nowTick - lastHbTick >= 1500)
                         {
                             lastHbTick = nowTick;
+                            if (hostPid > 0 && !IsPidStillAlive(hostPid))
+                            {
+                                lock (_lock)
+                                {
+                                    _connected = false;
+                                    _lastError = "Plataforma fechada pelo usuário — RTD desconectado sem reabrir.";
+                                }
+                                break;
+                            }
+
                             int hrHb = heartbeat(rtdServer, out int alive);
                             if (hrHb < 0 || alive <= 0)
                             {
                                 lock (_lock)
                                 {
                                     _connected = false;
-                                    _lastError = "Profit Pro RTD desconectado — reconectando...";
+                                    _lastError = "Profit Pro RTD desconectado — aguardando plataforma ativa...";
                                 }
                                 break;
                             }
@@ -466,6 +604,319 @@ public sealed unsafe class ProfitRtdClient : IDisposable
         finally
         {
             CoUninitialize();
+        }
+    }
+
+    /// <summary>
+    /// Inspects Windows Registry (LocalServer32 / InprocServer32) for RTDTrading.RTDServer and verifies that the
+    /// exact registered trading platform is ALREADY running with a live main window before allowing CoCreateInstance.
+    /// Guarantees Diário Vivo NEVER launches Profit, BlackArrow, or any Nelogica app automatically.
+    /// </summary>
+    private static bool TryResolveSafeComActivation(Guid clsid, out uint clsCtx, out int hostPid, out string? blockReason)
+    {
+        clsCtx = 0;
+        hostPid = 0;
+        blockReason = null;
+
+        ResolveComServerPaths(clsid, out string? localServer, out string? inprocServer);
+        if (string.IsNullOrWhiteSpace(localServer) && string.IsNullOrWhiteSpace(inprocServer))
+        {
+            blockReason = "Servidor COM RTDTrading.RTDServer sem executável/DLL no registro.";
+            return false;
+        }
+
+        var procs = SnapshotRunningProcesses();
+
+        // Priority 1: If InprocServer32 (DLL) exists, prefer CLSCTX_INPROC_SERVER ONLY so SCM never launches any .exe
+        if (!string.IsNullOrWhiteSpace(inprocServer))
+        {
+            string? dirHint = DetectPlatformHintFromPath(inprocServer);
+            int pid = FindReadyPlatformPid(procs, dirHint);
+            if (pid > 0)
+            {
+                clsCtx = CLSCTX_INPROC_SERVER;
+                hostPid = pid;
+                return true;
+            }
+            blockReason = dirHint == "blackarrow"
+                ? "RTD registrado para BlackArrow (fechado) — Diário Vivo não abre plataformas automaticamente."
+                : "Aguardando Profit aberto pelo usuário (Diário Vivo nunca abre o Profit/BlackArrow sozinho).";
+            return false;
+        }
+
+        // Priority 2: LocalServer32 only — STRICTLY require the exact registered executable/platform to ALREADY be running!
+        string targetExe = ExtractExeBaseName(localServer!);
+        if (string.IsNullOrWhiteSpace(targetExe))
+        {
+            blockReason = "Caminho LocalServer32 do RTD inválido — ativação COM bloqueada por segurança.";
+            return false;
+        }
+
+        bool targetIsHelper = targetExe.Contains("rtd", StringComparison.OrdinalIgnoreCase)
+            || targetExe.Equals("nelogicartd", StringComparison.OrdinalIgnoreCase);
+
+        if (!targetIsHelper)
+        {
+            // Direct platform LocalServer32 (e.g. profitchart.exe or BlackArrow.exe):
+            // ONLY allow if THIS EXACT executable is already open with a visible window for >= 6s.
+            int exactPid = FindExactRunningPid(procs, targetExe, requireVisibleWindow: true, minAgeSec: 6.0);
+            if (exactPid > 0)
+            {
+                clsCtx = CLSCTX_LOCAL_SERVER;
+                hostPid = exactPid;
+                return true;
+            }
+
+            blockReason = targetExe.Contains("blackarrow", StringComparison.OrdinalIgnoreCase)
+                ? "RTD no Windows está apontando para BlackArrow (fechado) — bloqueado para não abrir o BlackArrow."
+                : $"Aguardando {targetExe}.exe já aberto pelo usuário (Diário Vivo nunca abre plataformas automaticamente).";
+            return false;
+        }
+
+        // Helper executable (e.g. ...\Profit\rtdserver.exe or ...\BlackArrow\rtdserver.exe):
+        string? helperHint = DetectPlatformHintFromPath(localServer!);
+        int platformPid = FindReadyPlatformPid(procs, helperHint);
+        if (platformPid <= 0)
+        {
+            blockReason = helperHint == "blackarrow"
+                ? "RTD do Windows aponta para BlackArrow (fechado) — bloqueado para não abrir o BlackArrow."
+                : "Aguardando Profit já aberto pelo usuário (Diário Vivo nunca abre o Profit/BlackArrow automaticamente).";
+            return false;
+        }
+
+        // If the helper path doesn't clearly belong to Profit or BlackArrow, also require the helper process itself to already be running
+        if (helperHint == null)
+        {
+            int helperPid = FindExactRunningPid(procs, targetExe, requireVisibleWindow: false, minAgeSec: 0);
+            if (helperPid <= 0)
+            {
+                blockReason = $"Aguardando {targetExe}.exe ativo (ative Exportar em Tempo Real no Profit).";
+                return false;
+            }
+        }
+
+        clsCtx = CLSCTX_LOCAL_SERVER;
+        hostPid = platformPid;
+        return true;
+    }
+
+    private static void ResolveComServerPaths(Guid clsid, out string? localServer32, out string? inprocServer32)
+    {
+        string brace = clsid.ToString("B").ToUpperInvariant();
+        string[] localSubKeys = { $@"Software\Classes\CLSID\{brace}\LocalServer32", $@"CLSID\{brace}\LocalServer32" };
+        string[] inprocSubKeys = { $@"Software\Classes\CLSID\{brace}\InprocServer32", $@"CLSID\{brace}\InprocServer32" };
+
+        localServer32 = TryReadClsidValue(localSubKeys[0], localSubKeys[1]);
+        inprocServer32 = TryReadClsidValue(inprocSubKeys[0], inprocSubKeys[1]);
+    }
+
+    private static string? TryReadClsidValue(string softwareClassesKey, string hkcrKey)
+    {
+        uint[] views = { KEY_WOW64_64KEY, KEY_WOW64_32KEY, 0 };
+        foreach (uint view in views)
+        {
+            string? v = TryReadRegistryDefaultString(HKEY_CURRENT_USER, softwareClassesKey, view);
+            if (!string.IsNullOrWhiteSpace(v)) return v;
+        }
+        foreach (uint view in views)
+        {
+            string? v = TryReadRegistryDefaultString(HKEY_LOCAL_MACHINE, softwareClassesKey, view);
+            if (!string.IsNullOrWhiteSpace(v)) return v;
+        }
+        foreach (uint view in views)
+        {
+            string? v = TryReadRegistryDefaultString(HKEY_CLASSES_ROOT, hkcrKey, view);
+            if (!string.IsNullOrWhiteSpace(v)) return v;
+        }
+        return null;
+    }
+
+    private static string? TryReadRegistryDefaultString(nint rootKey, string subKey, uint wowView)
+    {
+        if (RegOpenKeyExW(rootKey, subKey, 0, KEY_READ | wowView, out nint hKey) != 0 || hKey == nint.Zero)
+            return null;
+        try
+        {
+            uint type = 0;
+            uint cbData = 0;
+            int rc = RegQueryValueExW(hKey, null, nint.Zero, out type, null, ref cbData);
+            if (rc != 0 || cbData == 0 || cbData > 65536 || (type != REG_SZ && type != REG_EXPAND_SZ))
+                return null;
+
+            int charCount = (int)(cbData / 2) + 2;
+            var buf = new char[charCount];
+            fixed (char* pBuf = buf)
+            {
+                uint cbRead = (uint)(charCount * 2);
+                rc = RegQueryValueExW(hKey, null, nint.Zero, out type, pBuf, ref cbRead);
+                if (rc != 0) return null;
+                int len = (int)(cbRead / 2);
+                while (len > 0 && buf[len - 1] == '\0') len--;
+                if (len <= 0) return null;
+                string raw = new string(buf, 0, len).Trim();
+                if (type == REG_EXPAND_SZ)
+                {
+                    raw = Environment.ExpandEnvironmentVariables(raw).Trim();
+                }
+                return string.IsNullOrWhiteSpace(raw) ? null : raw;
+            }
+        }
+        finally
+        {
+            RegCloseKey(hKey);
+        }
+    }
+
+    private static string ExtractExeBaseName(string commandLine)
+    {
+        string s = commandLine.Trim();
+        if (string.IsNullOrEmpty(s)) return "";
+        string pathPart;
+        if (s.StartsWith('"'))
+        {
+            int endQuote = s.IndexOf('"', 1);
+            pathPart = endQuote > 1 ? s.Substring(1, endQuote - 1) : s.Trim('"');
+        }
+        else
+        {
+            int exeIdx = s.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
+            if (exeIdx >= 0)
+            {
+                pathPart = s.Substring(0, exeIdx + 4);
+            }
+            else
+            {
+                int sp = s.IndexOf(' ');
+                pathPart = sp > 0 ? s.Substring(0, sp) : s;
+            }
+        }
+        try
+        {
+            return Path.GetFileNameWithoutExtension(pathPart).Trim().ToLowerInvariant();
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    private static string? DetectPlatformHintFromPath(string path)
+    {
+        string low = path.ToLowerInvariant();
+        if (low.Contains("blackarrow")) return "blackarrow";
+        if (low.Contains("profit")) return "profit";
+        return null;
+    }
+
+    private static List<ProcSnapshot> SnapshotRunningProcesses()
+    {
+        var list = new List<ProcSnapshot>(64);
+        DateTime nowUtc = DateTime.UtcNow;
+        Process[] all;
+        try
+        {
+            all = Process.GetProcesses();
+        }
+        catch
+        {
+            return list;
+        }
+
+        foreach (var p in all)
+        {
+            try
+            {
+                string nameLower = (p.ProcessName ?? "").Trim().ToLowerInvariant();
+                if (string.IsNullOrEmpty(nameLower)) continue;
+                bool hasWin = false;
+                try
+                {
+                    hasWin = p.MainWindowHandle != nint.Zero && !string.IsNullOrWhiteSpace(p.MainWindowTitle);
+                }
+                catch
+                {
+                    hasWin = false;
+                }
+                double ageSec = 10.0;
+                try
+                {
+                    ageSec = Math.Max(0, (nowUtc - p.StartTime.ToUniversalTime()).TotalSeconds);
+                }
+                catch
+                {
+                    // Protected/elevated process StartTime inaccessible; rely on MainWindowHandle check
+                    ageSec = 10.0;
+                }
+                list.Add(new ProcSnapshot(p.Id, nameLower, hasWin, ageSec));
+            }
+            catch
+            {
+                // Process exited or restricted
+            }
+            finally
+            {
+                try { p.Dispose(); } catch { /* ignore */ }
+            }
+        }
+        return list;
+    }
+
+    private static int FindExactRunningPid(List<ProcSnapshot> procs, string exeBaseLower, bool requireVisibleWindow, double minAgeSec)
+    {
+        foreach (var p in procs)
+        {
+            if (!p.NameLower.Equals(exeBaseLower, StringComparison.Ordinal)) continue;
+            if (requireVisibleWindow && !p.HasVisibleWindow) continue;
+            if (p.AgeSec < minAgeSec) continue;
+            return p.Pid;
+        }
+        return 0;
+    }
+
+    private static int FindReadyPlatformPid(List<ProcSnapshot> procs, string? hint)
+    {
+        foreach (var p in procs)
+        {
+            if (!p.HasVisibleWindow || p.AgeSec < 6.0) continue;
+            if (hint == "blackarrow")
+            {
+                if (p.NameLower.Contains("blackarrow", StringComparison.Ordinal)) return p.Pid;
+                continue;
+            }
+            if (hint == "profit")
+            {
+                if (p.NameLower.Contains("blackarrow", StringComparison.Ordinal)) continue;
+                if (IsProfitPlatformProcess(p.NameLower)) return p.Pid;
+                continue;
+            }
+            if (IsProfitPlatformProcess(p.NameLower) || p.NameLower.Contains("blackarrow", StringComparison.Ordinal))
+            {
+                return p.Pid;
+            }
+        }
+        return 0;
+    }
+
+    private static bool IsProfitPlatformProcess(string nameLower)
+    {
+        foreach (var prefix in ProfitPlatformPrefixes)
+        {
+            if (nameLower.Equals(prefix, StringComparison.Ordinal) || nameLower.StartsWith(prefix, StringComparison.Ordinal))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool IsPidStillAlive(int pid)
+    {
+        try
+        {
+            using var p = Process.GetProcessById(pid);
+            return !p.HasExited;
+        }
+        catch
+        {
+            return false;
         }
     }
 

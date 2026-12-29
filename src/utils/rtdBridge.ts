@@ -15,7 +15,7 @@ export const DEFAULT_BUNDLE_POP_URL = 'http://127.0.0.1:8765/bundle-pop';
 export const DEFAULT_BUNDLE_PROBE_URL = 'http://127.0.0.1:8765/bundle-probe';
 export const TURBO_IDLE_HZ = 30;
 export const TURBO_IN_POSITION_HZ = 90;
-export const CONNECTOR_VERSION = '2.0.1';
+export const CONNECTOR_VERSION = '2.0.3';
 
 export function computeTurboTargetHz(inPosition: boolean): number {
   return inPosition ? TURBO_IN_POSITION_HZ : TURBO_IDLE_HZ;
@@ -27,6 +27,214 @@ export function computeTurboTargetHz(inPosition: boolean): number {
  */
 export function shouldMarkBridgeUnreachable(consecutiveFailures: number, threshold = 3): boolean {
   return consecutiveFailures >= Math.max(1, threshold);
+}
+
+export interface RunningPlatformProc {
+  pid: number;
+  name: string;
+  hasVisibleWindow: boolean;
+  ageSec: number;
+}
+
+export interface ComRtdGuardInput {
+  armed: boolean;
+  localServer32?: string | null;
+  inprocServer32?: string | null;
+  runningProcesses: RunningPlatformProc[];
+  failedHostPid?: number;
+}
+
+export interface ComRtdGuardDecision {
+  allow: boolean;
+  clsCtx: 'INPROC_ONLY' | 'LOCAL_SERVER' | 'NONE';
+  hostPid: number;
+  reason?: string;
+}
+
+const PROFIT_PLATFORM_PREFIXES = [
+  'profitchart',
+  'profitpro',
+  'profitone',
+  'profitultra',
+  'profitplus',
+  'profit',
+  'clearpro',
+  'ricotrader',
+  'torotrader',
+  'genialtrader',
+  'xptrader',
+  'vector',
+];
+
+function extractWindowsExeBaseName(cmdLine: string): string {
+  const s = cmdLine.trim();
+  if (!s) return '';
+  let pathPart = s;
+  if (s.startsWith('"')) {
+    const endQuote = s.indexOf('"', 1);
+    pathPart = endQuote > 1 ? s.slice(1, endQuote) : s.replace(/^"+|"+$/g, '');
+  } else {
+    const exeIdx = s.toLowerCase().indexOf('.exe');
+    if (exeIdx >= 0) {
+      pathPart = s.slice(0, exeIdx + 4);
+    } else {
+      const sp = s.indexOf(' ');
+      pathPart = sp > 0 ? s.slice(0, sp) : s;
+    }
+  }
+  const base = pathPart.split(/[\\/]/).pop() ?? '';
+  return base.replace(/\.exe$/i, '').trim().toLowerCase();
+}
+
+function detectPlatformHint(serverPath: string): 'blackarrow' | 'profit' | null {
+  const low = serverPath.toLowerCase();
+  if (low.includes('blackarrow')) return 'blackarrow';
+  if (low.includes('profit')) return 'profit';
+  return null;
+}
+
+function isProfitPlatformName(nameLower: string): boolean {
+  return PROFIT_PLATFORM_PREFIXES.some((p) => nameLower === p || nameLower.startsWith(p));
+}
+
+function findReadyPlatformProc(
+  procs: RunningPlatformProc[],
+  hint: 'blackarrow' | 'profit' | null
+): RunningPlatformProc | null {
+  for (const p of procs) {
+    const low = p.name.trim().toLowerCase().replace(/\.exe$/i, '');
+    if (!p.hasVisibleWindow || p.ageSec < 6) continue;
+    if (hint === 'blackarrow') {
+      if (low.includes('blackarrow')) return p;
+      continue;
+    }
+    if (hint === 'profit') {
+      if (low.includes('blackarrow')) continue;
+      if (isProfitPlatformName(low)) return p;
+      continue;
+    }
+    if (isProfitPlatformName(low) || low.includes('blackarrow')) return p;
+  }
+  return null;
+}
+
+/**
+ * Pure mirror of the Windows NativeAOT COM RTD zero-auto-launch guard.
+ * Guarantees Diário Vivo NEVER calls CoCreateInstance in a way that launches Profit or BlackArrow.
+ */
+export function evaluateComRtdActivationGuard(input: ComRtdGuardInput): ComRtdGuardDecision {
+  if (!input.armed) {
+    return {
+      allow: false,
+      clsCtx: 'NONE',
+      hostPid: 0,
+      reason: 'RTD em espera — conecta apenas durante sessão Ao Vivo com o Profit já aberto.',
+    };
+  }
+  const localServer = (input.localServer32 ?? '').trim();
+  const inprocServer = (input.inprocServer32 ?? '').trim();
+  if (!localServer && !inprocServer) {
+    return {
+      allow: false,
+      clsCtx: 'NONE',
+      hostPid: 0,
+      reason: 'Servidor COM RTDTrading.RTDServer sem executável/DLL no registro.',
+    };
+  }
+
+  const checkLatch = (pid: number): ComRtdGuardDecision | null => {
+    if (pid > 0 && input.failedHostPid && input.failedHostPid === pid) {
+      return {
+        allow: false,
+        clsCtx: 'NONE',
+        hostPid: pid,
+        reason: 'Profit aberto sem RTD ativo (ative Exportar em Tempo Real no Profit e reinicie a sessão).',
+      };
+    }
+    return null;
+  };
+
+  if (inprocServer) {
+    const hint = detectPlatformHint(inprocServer);
+    const plat = findReadyPlatformProc(input.runningProcesses, hint);
+    if (!plat) {
+      return {
+        allow: false,
+        clsCtx: 'NONE',
+        hostPid: 0,
+        reason:
+          hint === 'blackarrow'
+            ? 'RTD registrado para BlackArrow (fechado) — Diário Vivo não abre plataformas automaticamente.'
+            : 'Aguardando Profit aberto pelo usuário (Diário Vivo nunca abre o Profit/BlackArrow sozinho).',
+      };
+    }
+    const latched = checkLatch(plat.pid);
+    if (latched) return latched;
+    return { allow: true, clsCtx: 'INPROC_ONLY', hostPid: plat.pid };
+  }
+
+  const targetExe = extractWindowsExeBaseName(localServer);
+  if (!targetExe) {
+    return {
+      allow: false,
+      clsCtx: 'NONE',
+      hostPid: 0,
+      reason: 'Caminho LocalServer32 do RTD inválido — ativação COM bloqueada por segurança.',
+    };
+  }
+
+  const isHelper = targetExe.includes('rtd') || targetExe === 'nelogicartd';
+  if (!isHelper) {
+    const exact = input.runningProcesses.find(
+      (p) =>
+        p.name.trim().toLowerCase().replace(/\.exe$/i, '') === targetExe &&
+        p.hasVisibleWindow &&
+        p.ageSec >= 6
+    );
+    if (!exact) {
+      return {
+        allow: false,
+        clsCtx: 'NONE',
+        hostPid: 0,
+        reason: targetExe.includes('blackarrow')
+          ? 'RTD no Windows está apontando para BlackArrow (fechado) — bloqueado para não abrir o BlackArrow.'
+          : `Aguardando ${targetExe}.exe já aberto pelo usuário (Diário Vivo nunca abre plataformas automaticamente).`,
+      };
+    }
+    const latched = checkLatch(exact.pid);
+    if (latched) return latched;
+    return { allow: true, clsCtx: 'LOCAL_SERVER', hostPid: exact.pid };
+  }
+
+  const helperHint = detectPlatformHint(localServer);
+  const plat = findReadyPlatformProc(input.runningProcesses, helperHint);
+  if (!plat) {
+    return {
+      allow: false,
+      clsCtx: 'NONE',
+      hostPid: 0,
+      reason:
+        helperHint === 'blackarrow'
+          ? 'RTD do Windows aponta para BlackArrow (fechado) — bloqueado para não abrir o BlackArrow.'
+          : 'Aguardando Profit já aberto pelo usuário (Diário Vivo nunca abre o Profit/BlackArrow automaticamente).',
+    };
+  }
+  if (!helperHint) {
+    const helperRunning = input.runningProcesses.some(
+      (p) => p.name.trim().toLowerCase().replace(/\.exe$/i, '') === targetExe
+    );
+    if (!helperRunning) {
+      return {
+        allow: false,
+        clsCtx: 'NONE',
+        hostPid: 0,
+        reason: `Aguardando ${targetExe}.exe ativo (ative Exportar em Tempo Real no Profit).`,
+      };
+    }
+  }
+  const latched = checkLatch(plat.pid);
+  if (latched) return latched;
+  return { allow: true, clsCtx: 'LOCAL_SERVER', hostPid: plat.pid };
 }
 
 export interface RtdTickSample {
@@ -864,6 +1072,8 @@ uia_status = {
     "rowsCount": 0,
     "lastCheckedMs": 0,
 }
+rtd_armed = False
+rtd_failed_host_exe = None
 latest_payload = {
     "ok": False,
     "source": "PROFIT_RTD",
@@ -871,7 +1081,7 @@ latest_payload = {
     "tsMs": int(time.time() * 1000),
     "exportWatchDir": str(EXPORT_WATCH_DIR),
     "quotes": {},
-    "error": "Aguardando conexão com RTDTrading.RTDServer...",
+    "error": "RTD em espera — conecta apenas durante sessão Ao Vivo com o Profit já aberto.",
 }
 
 # ---- Turbo 120-200 Hz Native Windows GDI BitBlt Capture (LAST + Res. Aberto) ----
@@ -2556,13 +2766,127 @@ def call_refresh_data(server):
     raise last_err
 
 
+def _list_running_exe_names():
+    names = set()
+    try:
+        TH32CS_SNAPPROCESS = 0x00000002
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", ctypes.c_wchar * 260),
+            ]
+        snap = ctypes.windll.kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if snap and snap != ctypes.c_void_p(-1).value:
+            try:
+                pe = PROCESSENTRY32W()
+                pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+                if ctypes.windll.kernel32.Process32FirstW(snap, ctypes.byref(pe)):
+                    while True:
+                        nm = str(pe.szExeFile or "").strip().lower()
+                        if nm.endswith(".exe"):
+                            nm = nm[:-4]
+                        if nm:
+                            names.add(nm)
+                        if not ctypes.windll.kernel32.Process32NextW(snap, ctypes.byref(pe)):
+                            break
+            finally:
+                ctypes.windll.kernel32.CloseHandle(snap)
+    except Exception:
+        pass
+    return names
+
+
+def _can_safely_activate_rtd():
+    try:
+        import winreg
+        clsid = None
+        for root, path in (
+            (winreg.HKEY_CURRENT_USER, r"Software\\Classes\\RTDTrading.RTDServer\\CLSID"),
+            (winreg.HKEY_LOCAL_MACHINE, r"Software\\Classes\\RTDTrading.RTDServer\\CLSID"),
+            (winreg.HKEY_CLASSES_ROOT, r"RTDTrading.RTDServer\\CLSID"),
+        ):
+            try:
+                with winreg.OpenKey(root, path) as k:
+                    clsid = winreg.QueryValue(k, None)
+                    if clsid:
+                        break
+            except OSError:
+                continue
+        if not clsid:
+            return False, None, "Profit Pro RTD não registrado."
+        local_srv = None
+        inproc_srv = None
+        for root, prefix in (
+            (winreg.HKEY_CURRENT_USER, f"Software\\\\Classes\\\\CLSID\\\\{clsid}"),
+            (winreg.HKEY_LOCAL_MACHINE, f"Software\\\\Classes\\\\CLSID\\\\{clsid}"),
+            (winreg.HKEY_CLASSES_ROOT, f"CLSID\\\\{clsid}"),
+        ):
+            if not local_srv:
+                try:
+                    with winreg.OpenKey(root, f"{prefix}\\\\LocalServer32") as k:
+                        local_srv = winreg.QueryValue(k, None)
+                except OSError:
+                    pass
+            if not inproc_srv:
+                try:
+                    with winreg.OpenKey(root, f"{prefix}\\\\InprocServer32") as k:
+                        inproc_srv = winreg.QueryValue(k, None)
+                except OSError:
+                    pass
+        running = _list_running_exe_names()
+        profit_running = any(n.startswith(("profitchart", "profit", "clearpro", "ricotrader", "torotrader", "genialtrader", "xptrader", "vector")) for n in running)
+        blackarrow_running = any("blackarrow" in n for n in running)
+        srv_str = (inproc_srv or local_srv or "").strip()
+        if not srv_str:
+            return False, None, "Servidor COM RTD sem executável/DLL no registro."
+        low = srv_str.lower()
+        if "blackarrow" in low:
+            if blackarrow_running:
+                return True, "blackarrow", None
+            return False, None, "RTD do Windows aponta para BlackArrow (fechado) — bloqueado para não abrir automaticamente."
+        if "profit" in low:
+            if profit_running:
+                return True, "profit", None
+            return False, None, "Aguardando Profit já aberto pelo usuário (nunca abrimos plataformas automaticamente)."
+        if profit_running or blackarrow_running:
+            return True, "nelogica", None
+        return False, None, "Aguardando plataforma aberta pelo usuário (nunca abrimos Profit/BlackArrow automaticamente)."
+    except Exception:
+        return False, None, "Verificação segura do RTD indisponível."
+
+
 def rtd_worker_loop():
-    global latest_payload
+    global latest_payload, rtd_failed_host_exe
     comtypes.CoInitialize()
     backoff_sec = 2.0
     while True:
         server = None
         try:
+            with state_lock:
+                armed_now = bool(rtd_armed)
+            if not armed_now:
+                with state_lock:
+                    latest_payload["ok"] = False
+                    latest_payload["error"] = "RTD em espera — conecta apenas durante sessão Ao Vivo com o Profit já aberto."
+                    latest_payload["tsMs"] = int(time.time() * 1000)
+                time.sleep(0.8)
+                continue
+            can_open, host_tag, block_msg = _can_safely_activate_rtd()
+            if not can_open:
+                with state_lock:
+                    latest_payload["ok"] = False
+                    latest_payload["error"] = block_msg or "Aguardando Profit aberto pelo usuário."
+                    latest_payload["tsMs"] = int(time.time() * 1000)
+                time.sleep(2.5)
+                continue
             server = comtypes.client.CreateObject("RTDTrading.RTDServer", interface=IRtdServer)
             cb = RtdCallback()
             cb_ptr = cb.QueryInterface(IRTDUpdateEvent)
@@ -2901,6 +3225,9 @@ class RtdHttpHandler(BaseHTTPRequestHandler):
                     if not bundle_state["enabled"]:
                         bundle_state["actualHz"] = 0.0
                     is_enabled_now = bool(bundle_state["enabled"])
+                with state_lock:
+                    global rtd_armed
+                    rtd_armed = bool(enabled)
                 bundle_wake_event.set()
                 if not is_enabled_now:
                     # Wait briefly so bundle_capture_loop finishes sealing any open/settling trade before HTTP 200 returns
@@ -3084,6 +3411,14 @@ class RtdHttpHandler(BaseHTTPRequestHandler):
                     pass
                 return
         elif route in ("/rtd", "/health", "/"):
+            arm_vals = qs.get("arm")
+            if arm_vals:
+                with state_lock:
+                    global rtd_armed
+                    if arm_vals[0] == "1":
+                        rtd_armed = True
+                    elif arm_vals[0] == "0":
+                        rtd_armed = False
             with state_lock:
                 body = json.dumps(latest_payload, ensure_ascii=False, default=str).encode("utf-8")
         else:

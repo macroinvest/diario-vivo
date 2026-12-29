@@ -256,7 +256,7 @@ export async function captureDesktopDisplayStream(
     throw new Error('Captura nativa indisponível neste ambiente.');
   }
 
-  const maxFrameRate = options.isPrimaryOcr ? 10 : 4;
+  const maxFrameRate = options.isPrimaryOcr ? 4 : 2;
   const maxWidth = options.isPrimaryOcr
     ? Math.min(1920, Math.max(640, display.width || 1920))
     : Math.min(1280, Math.max(640, display.width || 1280));

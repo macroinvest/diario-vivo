@@ -87,8 +87,13 @@ public sealed class LocalBridgeServer : IDisposable
             switch (path)
             {
                 case "/rtd":
+                {
+                    string? armParam = req.QueryString["arm"];
+                    if (armParam == "1") _rtd.SetArmed(true);
+                    else if (armParam == "0") _rtd.SetArmed(false);
                     WriteJson(res, _rtd.GetSnapshot(), EngineJsonContext.Default.RtdResponse);
                     return;
+                }
 
                 case "/hf-monitors":
                     WriteJson(res, new HfMonitorsResponse
@@ -112,6 +117,8 @@ public sealed class LocalBridgeServer : IDisposable
                     if (req.HttpMethod.Equals("POST", StringComparison.OrdinalIgnoreCase))
                     {
                         var cfg = ReadJson(req, EngineJsonContext.Default.BundleConfigRequest) ?? new BundleConfigRequest();
+                        _rtd.SetArmed(cfg.enabled);
+                        _video.SetArmed(cfg.enabled);
                         WriteJson(res, _boleta.Configure(cfg), EngineJsonContext.Default.BundleConfigResponse);
                         return;
                     }

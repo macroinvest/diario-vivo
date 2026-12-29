@@ -957,7 +957,8 @@ export function AoVivoView({
       const abortId = window.setTimeout(() => ctrl.abort(), 1200);
       try {
         const activeRtdAsset = (ocrAssetRef.current || workspaceRef.current.ativos?.[0]?.ticker || 'WDO').trim();
-        const rtdUrl = `${DEFAULT_RTD_BRIDGE_URL}?asset=${encodeURIComponent(activeRtdAsset)}`;
+        const armParam = sessionActiveRef.current ? '1' : '0';
+        const rtdUrl = `${DEFAULT_RTD_BRIDGE_URL}?asset=${encodeURIComponent(activeRtdAsset)}&arm=${armParam}`;
         const resp = await fetch(rtdUrl, {
           method: 'GET',
           cache: 'no-store',
@@ -5403,6 +5404,51 @@ export function AoVivoView({
     drainSealedBundles,
     pushFeed,
   ]);
+
+  // Zero-Lag Desktop GPU Relief: when the native .NET AOT engine is handling BOTH Boleta capture
+  // and 4-screen mosaic recording during a live session, suspend Chromium's redundant desktopCapturer
+  // <video> tracks so the integrated GPU and Windows DWM have zero Electron decode overhead.
+  useEffect(() => {
+    const shouldSuspendElectronVideo =
+      desktopMode &&
+      sessionActive &&
+      bundleModeActive &&
+      Boolean(nativeVideoStatus?.running) &&
+      editingSlot === null;
+
+    const applyTrackState = (enabled: boolean) => {
+      for (const sc of screens) {
+        sc.stream.getVideoTracks().forEach((t) => {
+          if (t.readyState === 'live' && t.enabled !== enabled) {
+            t.enabled = enabled;
+          }
+        });
+        const el = videoRefs.current.get(sc.id);
+        if (el) {
+          if (!enabled) {
+            if (!el.paused) el.pause();
+          } else {
+            el.play().catch(() => {});
+          }
+        }
+      }
+    };
+
+    if (!shouldSuspendElectronVideo) {
+      applyTrackState(true);
+      return;
+    }
+
+    // Brief 2.5s grace delay lets initial Res. Dia OCR read finish before suspending tracks
+    const timer = window.setTimeout(() => {
+      applyTrackState(false);
+    }, 2500);
+
+    return () => {
+      window.clearTimeout(timer);
+      applyTrackState(true);
+    };
+  }, [desktopMode, sessionActive, bundleModeActive, nativeVideoStatus?.running, editingSlot, screens]);
 
   // Windows Native Turbo GDI Capture (legacy fallback when Desktop Lossless Bundle Mode is NOT active)
   useEffect(() => {

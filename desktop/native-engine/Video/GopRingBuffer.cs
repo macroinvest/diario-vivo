@@ -135,6 +135,22 @@ public sealed class GopRingBuffer
         }
     }
 
+    public bool HasActivePins
+    {
+        get { lock (_lock) return _pins.Count > 0; }
+    }
+
+    public void ClearIdle()
+    {
+        lock (_lock)
+        {
+            if (_pins.Count > 0) return;
+            _buckets.Clear();
+            _currentBucket = null;
+            _totalBytes = 0;
+        }
+    }
+
     public (double bufferedSec, long ramKb, int activePins) GetStats()
     {
         lock (_lock)
