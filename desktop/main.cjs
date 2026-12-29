@@ -4,6 +4,7 @@ const { spawn, execFile } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
+const https = require('node:https');
 const path = require('node:path');
 const { Readable } = require('node:stream');
 const {
@@ -94,8 +95,246 @@ let updateState = {
 };
 
 const CONNECTOR_PORT = 8765;
+const LOCAL_UI_PREFERRED_PORT = 18765;
+let localUiServer = null;
+let localUiBaseUrl = null;
 let connectorProc = null;
 let connectorStopping = false;
+
+const STATIC_MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.wasm': 'application/wasm',
+};
+
+function resolveBundledWebDistDir() {
+  if (process.env.DIARIO_VIVO_APP_URL) return null;
+  const candidates = [];
+  if (app.isPackaged && process.resourcesPath) {
+    candidates.push(path.join(process.resourcesPath, 'web-dist'));
+  }
+  candidates.push(path.join(__dirname, 'web-dist'));
+  for (const dir of candidates) {
+    try {
+      if (fs.existsSync(path.join(dir, 'index.html'))) {
+        return path.resolve(dir);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+function proxyApiRequestToCloud(req, res, pathname, search) {
+  let cloudOriginUrl;
+  let targetUrl;
+  try {
+    cloudOriginUrl = new URL(CONFIG.appUrl);
+    targetUrl = new URL(`${pathname}${search || ''}`, cloudOriginUrl);
+    if (targetUrl.origin !== cloudOriginUrl.origin || !targetUrl.pathname.startsWith('/api/')) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'Destino de API não autorizado.' }));
+      return;
+    }
+  } catch {
+    res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: 'URL de nuvem inválida.' }));
+    return;
+  }
+
+  const MAX_PROXY_BODY = 16 * 1024 * 1024;
+  const chunks = [];
+  let totalBytes = 0;
+  let aborted = false;
+
+  req.on('data', (chunk) => {
+    if (aborted) return;
+    totalBytes += chunk.length;
+    if (totalBytes > MAX_PROXY_BODY) {
+      aborted = true;
+      res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'Payload muito grande.' }));
+      req.destroy();
+      return;
+    }
+    chunks.push(chunk);
+  });
+
+  req.on('end', () => {
+    if (aborted) return;
+    const bodyBuf = chunks.length > 0 ? Buffer.concat(chunks) : null;
+    const forwardHeaders = {};
+    if (req.headers.authorization) forwardHeaders.authorization = String(req.headers.authorization);
+    if (req.headers['content-type']) forwardHeaders['content-type'] = String(req.headers['content-type']);
+    if (req.headers.accept) forwardHeaders.accept = String(req.headers.accept);
+    if (bodyBuf && bodyBuf.length > 0) forwardHeaders['content-length'] = String(bodyBuf.length);
+
+    const transport = targetUrl.protocol === 'https:' ? https : http;
+    const upstreamReq = transport.request(
+      targetUrl,
+      {
+        method: req.method || 'GET',
+        headers: forwardHeaders,
+        timeout: 45_000,
+      },
+      (upstreamRes) => {
+        const resHeaders = {};
+        if (upstreamRes.headers['content-type']) resHeaders['content-type'] = upstreamRes.headers['content-type'];
+        if (upstreamRes.headers['retry-after']) resHeaders['retry-after'] = upstreamRes.headers['retry-after'];
+        res.writeHead(upstreamRes.statusCode || 502, resHeaders);
+        upstreamRes.pipe(res);
+      }
+    );
+
+    upstreamReq.on('timeout', () => {
+      upstreamReq.destroy();
+      if (!res.headersSent) {
+        res.writeHead(504, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: 'Tempo esgotado ao contactar servidor na nuvem.' }));
+      }
+    });
+
+    upstreamReq.on('error', () => {
+      if (!res.headersSent) {
+        res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: 'Servidor de IA na nuvem indisponível no momento.' }));
+      }
+    });
+
+    if (bodyBuf && bodyBuf.length > 0) {
+      upstreamReq.write(bodyBuf);
+    }
+    upstreamReq.end();
+  });
+}
+
+async function startLocalBundledUiServer() {
+  const webDistDir = resolveBundledWebDistDir();
+  if (!webDistDir) return null;
+
+  const handler = (req, res) => {
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    } catch {
+      res.writeHead(400);
+      res.end();
+      return;
+    }
+
+    const pathname = parsedUrl.pathname || '/';
+    if (pathname.startsWith('/api/')) {
+      proxyApiRequestToCloud(req, res, pathname, parsedUrl.search);
+      return;
+    }
+
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.writeHead(405);
+      res.end();
+      return;
+    }
+
+    let decodedPath;
+    try {
+      decodedPath = decodeURIComponent(pathname);
+    } catch {
+      res.writeHead(400);
+      res.end();
+      return;
+    }
+
+    const rel = decodedPath.replace(/^\/+/, '') || 'index.html';
+    const candidate = path.resolve(webDistDir, rel);
+    const inBounds = candidate === webDistDir || candidate.startsWith(webDistDir + path.sep);
+    if (!inBounds) {
+      res.writeHead(403);
+      res.end();
+      return;
+    }
+
+    let filePath = candidate;
+    let stat = null;
+    try {
+      stat = fs.statSync(filePath);
+      if (stat.isDirectory()) {
+        filePath = path.join(filePath, 'index.html');
+        stat = fs.statSync(filePath);
+      }
+    } catch {
+      stat = null;
+    }
+
+    // SPA fallback for client-side routes without file extension
+    if (!stat && !path.basename(rel).includes('.')) {
+      filePath = path.join(webDistDir, 'index.html');
+      try {
+        stat = fs.statSync(filePath);
+      } catch {
+        stat = null;
+      }
+    }
+
+    if (!stat || !stat.isFile()) {
+      res.writeHead(404);
+      res.end('Not found');
+      return;
+    }
+
+    const ext = path.extname(filePath).toLowerCase();
+    const mime = STATIC_MIME_TYPES[ext] || 'application/octet-stream';
+    res.writeHead(200, {
+      'Content-Type': mime,
+      'Content-Length': stat.size,
+      'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=31536000, immutable',
+    });
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    fs.createReadStream(filePath).pipe(res);
+  };
+
+  for (let port = LOCAL_UI_PREFERRED_PORT; port <= LOCAL_UI_PREFERRED_PORT + 10; port++) {
+    const started = await new Promise((resolve) => {
+      const srv = http.createServer(handler);
+      srv.once('error', () => resolve(null));
+      srv.listen(port, '127.0.0.1', () => resolve(srv));
+    });
+    if (started) {
+      localUiServer = started;
+      localUiBaseUrl = `http://127.0.0.1:${port}`;
+      if (!CONFIG.allowedOrigins.includes(localUiBaseUrl)) {
+        CONFIG.allowedOrigins.push(localUiBaseUrl);
+      }
+      appendConnectorLog(`Bundled local UI server listening on ${localUiBaseUrl} (${webDistDir})`);
+      return localUiBaseUrl;
+    }
+  }
+  return null;
+}
+
+function stopLocalBundledUiServer() {
+  if (localUiServer) {
+    try {
+      localUiServer.close();
+    } catch {
+      // ignore
+    }
+    localUiServer = null;
+  }
+}
 let connectorRestartCount = 0;
 let connectorState = {
   bundled: false,
@@ -786,6 +1025,17 @@ function registerIpcHandlers() {
             replayMetaCache.set(cacheKey, { sig: metaSig, meta });
           }
 
+          let mosaicLayout = meta?.mosaicLayout ?? null;
+          if (!mosaicLayout) {
+            const layoutPath = `${filePath}.layout.json`;
+            try {
+              const rawLayout = await fs.promises.readFile(layoutPath, 'utf8');
+              mosaicLayout = JSON.parse(rawLayout);
+            } catch {
+              mosaicLayout = null;
+            }
+          }
+
           const replayUrl = `${REPLAY_SCHEME}://local/${encodeURIComponent(wsId)}/${encodeURIComponent(entry.name)}`;
           return {
             opId: meta?.opId ?? null,
@@ -798,6 +1048,7 @@ function registerIpcHandlers() {
             resolution: meta?.resolution,
             fps: meta?.fps,
             replayUrl,
+            mosaicLayout,
           };
         })
       );
@@ -1266,7 +1517,7 @@ function createMainWindow() {
     mainWindow = null;
   });
 
-  void mainWindow.loadURL(CONFIG.appUrl);
+  void mainWindow.loadURL(localUiBaseUrl || CONFIG.appUrl);
 }
 
 const gotSingleLock = app.requestSingleInstanceLock();
@@ -1280,9 +1531,10 @@ if (!gotSingleLock) {
     }
   });
 
-  app.whenReady().then(() => {
+  app.whenReady().then(async () => {
     setupReplayProtocol();
     registerIpcHandlers();
+    await startLocalBundledUiServer();
     void startNativeConnector(false);
     createMainWindow();
     setupAutoUpdater();
@@ -1297,6 +1549,7 @@ if (!gotSingleLock) {
   app.on('before-quit', () => {
     cancelActiveExternalGoogleSignIn();
     stopNativeConnector();
+    stopLocalBundledUiServer();
   });
 
   app.on('activate', () => {

@@ -182,10 +182,24 @@ import {
 } from '../utils/localSpeech.ts';
 import {
   disposeLocalSpeechWorker,
-  preloadLocalSpeechWorker,
   transcribeAudioBlobWithFallback,
   type LocalSpeechProgress,
 } from '../services/localSpeechService.ts';
+import {
+  createInitialVoiceVadState,
+  isDuplicateLiveVoiceLine,
+  stepVoiceVad,
+  type LiveVoicePhase,
+} from '../utils/voiceVad.ts';
+import {
+  DEFAULT_NATIVE_VIDEO_FLUSH_URL,
+  DEFAULT_NATIVE_VIDEO_PIN_URL,
+  DEFAULT_NATIVE_VIDEO_STATUS_URL,
+  formatNativeVideoBadge,
+  parseNativeVideoStatus,
+  shouldUseNativeExternalRecorder,
+  type NativeVideoStatusPayload,
+} from '../utils/nativeVideoBridge.ts';
 import {
   validateVisualAuditMatch,
   type ProfitAuditSource,
@@ -798,6 +812,14 @@ export function AoVivoView({
   // Desktop Capture-Only Lossless Bundle Engine + Idle Precision Queue + Idle-Only Whisper Queue
   const [bundleModeActive, setBundleModeActive] = useState(false);
   const [bundleEngineError, setBundleEngineError] = useState<string | null>(null);
+  const [nativeVideoStatus, setNativeVideoStatus] = useState<NativeVideoStatusPayload | null>(null);
+  const nativeVideoStatusRef = useRef<NativeVideoStatusPayload | null>(null);
+  nativeVideoStatusRef.current = nativeVideoStatus;
+  const nativeVideoPinKeyRef = useRef<string | null>(null);
+  const [liveVoicePhase, setLiveVoicePhase] = useState<LiveVoicePhase>('idle');
+  const recentLiveVoiceLinesRef = useRef<Array<{ text: string; tsMs: number }>>([]);
+  const vadActiveRecRef = useRef<{ recorder: MediaRecorder; chunks: Blob[] } | null>(null);
+  const vadInFlightRef = useRef<number>(0);
   const [bundleDiag, setBundleDiag] = useState<{
     connectorVersion?: string;
     phase?: string;
@@ -816,7 +838,16 @@ export function AoVivoView({
   const bundleLastClosedMsRef = useRef<number>(0);
   const bundleDrainingRef = useRef(false);
   const bundleRecordingsMapRef = useRef<
-    Map<number, { tracks: RecordedSlotTrack[]; screenCount: number; audioBlob: Blob | null; preEntryBlob?: Blob | null }>
+    Map<
+      number,
+      {
+        tracks: RecordedSlotTrack[];
+        screenCount: number;
+        audioBlob: Blob | null;
+        preEntryBlob?: Blob | null;
+        nativeVideoPinKey?: string | null;
+      }
+    >
   >(new Map());
   const bundleCreatedOpMapRef = useRef<Map<number, Operation>>(new Map());
   const pendingBundlePostTradeRef = useRef<{
@@ -995,6 +1026,59 @@ export function AoVivoView({
     };
   }, [rtdEnabled]);
 
+  // Poll Native Windows Video GOP Ring status (127.0.0.1:8765/video/status) + surface Electron connector diagnostics
+  useEffect(() => {
+    if (!desktopMode) {
+      setNativeVideoStatus(null);
+      return;
+    }
+    let cancelled = false;
+    let timerId: number | null = null;
+    const pollNativeVideo = async () => {
+      if (cancelled) return;
+      if (!bridgeReachable) {
+        setNativeVideoStatus(null);
+        const dApi = getDesktopApi();
+        if (dApi?.getConnectorStatus) {
+          try {
+            const st = await dApi.getConnectorStatus();
+            if (!cancelled) {
+              if (st?.error) {
+                setBundleEngineError(st.error);
+              } else if (!st?.running) {
+                setBundleEngineError('Conector local parado (porta 8765 offline)');
+              } else {
+                setBundleEngineError('Aguardando conector responder na porta 8765...');
+              }
+            }
+          } catch {
+            // ignore
+          }
+        }
+      } else {
+        try {
+          const resp = await fetch(DEFAULT_NATIVE_VIDEO_STATUS_URL, { method: 'GET', cache: 'no-store' });
+          if (resp.ok && !cancelled) {
+            const parsed = parseNativeVideoStatus(await resp.json());
+            setNativeVideoStatus(parsed);
+          } else if (!cancelled) {
+            setNativeVideoStatus(null);
+          }
+        } catch {
+          if (!cancelled) setNativeVideoStatus(null);
+        }
+      }
+      if (!cancelled) {
+        timerId = window.setTimeout(() => void pollNativeVideo(), bridgeReachable ? 2500 : 4000);
+      }
+    };
+    void pollNativeVideo();
+    return () => {
+      cancelled = true;
+      if (timerId != null) window.clearTimeout(timerId);
+    };
+  }, [desktopMode, bridgeReachable]);
+
   // Camada 3: Poll local Windows Connector for Auto-Sync Clipboard (Ctrl+A/Ctrl+C) + CSV folder + UIA status
   useEffect(() => {
     if (!rtdEnabled || !bridgeReachable) return;
@@ -1172,7 +1256,11 @@ export function AoVivoView({
     return () => md.removeEventListener('devicechange', onChange);
   }, [refreshMicDevices]);
 
-  // Lightweight VU volume meter updating DOM refs directly (zero AoVivoView re-renders at 8.3 Hz)
+  const pushFeedRef = useRef<((role: TranscriptLine['role'], text: string) => TranscriptLine) | null>(null);
+  const handlePostTradeTraderReplyRef = useRef<((line: TranscriptLine) => void) | null>(null);
+
+  // Lightweight VU volume meter (DOM refs directly -> 0 re-renders) + continuous 1.5s-pause VAD
+  // voice chunker for near-real-time (~2s) B3 cloud transcription decoupled from video recording!
   useEffect(() => {
     const paintMicBar = (pct: number, active: boolean) => {
       const widthStr = active ? `${Math.max(4, pct)}%` : '0%';
@@ -1188,8 +1276,17 @@ export function AoVivoView({
       }
     };
 
-    if (!micStreamActive || micMuted || previewHidden || !micStreamRef.current) {
+    const vadEligible = Boolean(
+      sessionActive &&
+        micStreamActive &&
+        !micMuted &&
+        micStreamRef.current &&
+        (desktopMode || speechUnsupportedRef.current)
+    );
+
+    if (!micStreamActive || micMuted || !micStreamRef.current || (previewHidden && !vadEligible)) {
       paintMicBar(0, false);
+      setLiveVoicePhase('idle');
       return;
     }
     const AudioCtx =
@@ -1199,6 +1296,91 @@ export function AoVivoView({
     let closed = false;
     let ctx: AudioContext | null = null;
     let timerId: number | null = null;
+    let vadState = createInitialVoiceVadState();
+
+    const startVadChunkRecorder = () => {
+      if (vadActiveRecRef.current || localDictateRecorderRef.current || !micStreamRef.current) return;
+      const tracks = micStreamRef.current.getAudioTracks().filter((t) => t.readyState === 'live');
+      if (tracks.length === 0 || typeof MediaRecorder === 'undefined') return;
+      try {
+        const audioStream = new MediaStream(tracks);
+        const preferredMimes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus'];
+        const mimeType = preferredMimes.find((m) => MediaRecorder.isTypeSupported?.(m)) || '';
+        const recorder = new MediaRecorder(
+          audioStream,
+          mimeType ? { mimeType, audioBitsPerSecond: 48_000 } : { audioBitsPerSecond: 48_000 }
+        );
+        const chunks: Blob[] = [];
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+        };
+        recorder.start(500);
+        vadActiveRecRef.current = { recorder, chunks };
+      } catch {
+        vadActiveRecRef.current = null;
+      }
+    };
+
+    const stopVadChunkRecorder = async (shouldTranscribe: boolean) => {
+      const entry = vadActiveRecRef.current;
+      vadActiveRecRef.current = null;
+      if (!entry) return;
+      const { recorder, chunks } = entry;
+      if (recorder.state !== 'inactive') {
+        await new Promise<void>((resolve) => {
+          const safety = window.setTimeout(resolve, 900);
+          recorder.onstop = () => {
+            window.clearTimeout(safety);
+            resolve();
+          };
+          try {
+            recorder.stop();
+          } catch {
+            window.clearTimeout(safety);
+            resolve();
+          }
+        });
+      }
+      if (!shouldTranscribe || closed || chunks.length === 0) return;
+      const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+      if (blob.size < 450) return;
+
+      vadInFlightRef.current += 1;
+      setLiveVoicePhase('transcribing');
+      try {
+        const authHeaders = await getFirebaseAuthHeaders();
+        const idToken = authHeaders.Authorization?.replace(/^Bearer\s+/i, '') || null;
+        const { text } = await transcribeAudioBlobWithFallback(blob, { idToken });
+        const cleaned = (text || '').trim();
+        const nowTs = Date.now();
+        if (!closed && cleaned && !isDuplicateLiveVoiceLine(cleaned, recentLiveVoiceLinesRef.current, nowTs)) {
+          recentLiveVoiceLinesRef.current = [
+            ...recentLiveVoiceLinesRef.current.slice(-14),
+            { text: cleaned, tsMs: nowTs },
+          ];
+          const line = pushFeedRef.current?.('trader', cleaned);
+          if (line) {
+            setOpenTrade((prev) => (prev ? { ...prev, transcript: [...prev.transcript, line] } : prev));
+            if (trackedRef.current.inPosition) {
+              trackedRef.current = {
+                ...trackedRef.current,
+                transcript: [...trackedRef.current.transcript, line].slice(-100),
+              };
+            } else if (pendingPostTradeRef.current) {
+              handlePostTradeTraderReplyRef.current?.(line);
+            }
+          }
+        }
+      } catch {
+        // Non-fatal transient transcription failure; post-trade fallback still covers it
+      } finally {
+        vadInFlightRef.current = Math.max(0, vadInFlightRef.current - 1);
+        if (!closed && vadInFlightRef.current === 0) {
+          setLiveVoicePhase(vadState.speaking ? 'listening' : 'idle');
+        }
+      }
+    };
+
     try {
       ctx = new AudioCtx();
       const source = ctx.createMediaStreamSource(micStreamRef.current);
@@ -1216,19 +1398,43 @@ export function AoVivoView({
           sumSq += v * v;
         }
         const rms = Math.sqrt(sumSq / data.length);
-        const pct = Math.min(100, Math.round(rms * 320));
-        paintMicBar(pct, true);
-      }, 120);
+        if (!previewHidden) {
+          const pct = Math.min(100, Math.round(rms * 320));
+          paintMicBar(pct, true);
+        }
+        if (vadEligible && !localDictateRecorderRef.current) {
+          const step = stepVoiceVad(vadState, rms, Date.now());
+          vadState = step.next;
+          if (step.action === 'speech_started') {
+            startVadChunkRecorder();
+            if (vadInFlightRef.current === 0) setLiveVoicePhase('listening');
+          } else if (step.action === 'flush_clip') {
+            void stopVadChunkRecorder(true);
+          } else if (step.action === 'discard_clip') {
+            void stopVadChunkRecorder(false);
+            if (vadInFlightRef.current === 0) setLiveVoicePhase('idle');
+          }
+        }
+      }, 100);
     } catch {
       paintMicBar(0, false);
     }
     return () => {
       closed = true;
       if (timerId != null) window.clearInterval(timerId);
+      void stopVadChunkRecorder(false);
       if (ctx) void ctx.close().catch(() => {});
       paintMicBar(0, false);
+      setLiveVoicePhase('idle');
     };
-  }, [micStreamActive, micMuted, previewHidden, micStreamVersion]);
+  }, [
+    desktopMode,
+    micMuted,
+    micStreamActive,
+    micStreamVersion,
+    previewHidden,
+    sessionActive,
+  ]);
 
   // Helper to create a lightweight 24 kbps audio-only MediaRecorder on the active mic stream
   const createAudioOnlyRecorder = useCallback((stream: MediaStream): { recorder: MediaRecorder; chunks: Blob[] } | null => {
@@ -1474,6 +1680,7 @@ export function AoVivoView({
     }
     return entry;
   }, []);
+  pushFeedRef.current = pushFeed;
 
   const registerVideoRef = useCallback((id: string, el: HTMLVideoElement | null) => {
     if (el) {
@@ -1555,6 +1762,25 @@ export function AoVivoView({
   );
 
   const startAutoRecorder = useCallback((): { started: boolean; preRollSec: number } => {
+    // Zero-Video Electron path: when the native Windows D3D11/MediaFoundation GOP ring engine
+    // is running, pin the trade in 0ms with ZERO Chromium MediaRecorder overhead!
+    if (shouldUseNativeExternalRecorder({ desktopMode, nativeVideoStatus: nativeVideoStatusRef.current })) {
+      const pinKey = `pin_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      nativeVideoPinKeyRef.current = pinKey;
+      const preRollSec = Math.round(nativeVideoStatusRef.current?.ringBufferedSec ?? 30);
+      setRecordingNow(true);
+      void fetch(DEFAULT_NATIVE_VIDEO_PIN_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tradeKey: pinKey,
+          workspaceId: workspaceRef.current.id,
+          entryMs: Date.now(),
+        }),
+      }).catch(() => {});
+      return { started: true, preRollSec };
+    }
+
     const activeScreens = screensRef.current
       .filter((s) => s.stream.getVideoTracks().some((t) => t.readyState === 'live'))
       .sort((a, b) => a.slot - b.slot);
@@ -1616,7 +1842,7 @@ export function AoVivoView({
     setRecordingNow(true);
     startLocalTradeVoiceCapture();
     return { started: true, preRollSec: 0 };
-  }, [discardRecorderBank, hasActiveRecorder, startLocalTradeVoiceCapture, startSlotRecorder]);
+  }, [desktopMode, discardRecorderBank, hasActiveRecorder, startLocalTradeVoiceCapture, startSlotRecorder]);
 
   const stopAutoRecorderAndGetBlobs = useCallback(async (): Promise<{
     tracks: RecordedSlotTrack[];
@@ -1982,6 +2208,30 @@ export function AoVivoView({
     const preEntryBlob = pendingPreEntryAudioRef.current;
     pendingPreEntryAudioRef.current = null;
 
+    const activeNativePin = nativeVideoPinKeyRef.current;
+    if (activeNativePin) {
+      nativeVideoPinKeyRef.current = null;
+      setRecordingNow(false);
+      const baseFileName = buildReplayFileName(pending.op).replace(/\.webm$/i, '_MOSAIC.mp4');
+      void fetch(DEFAULT_NATIVE_VIDEO_FLUSH_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tradeKey: activeNativePin,
+          workspaceId: workspaceRef.current.id,
+          opId: pending.op.id,
+          fileName: baseFileName,
+          flushMs: Date.now(),
+        }),
+      })
+        .then(async (resp) => {
+          if (resp.ok) {
+            pushFeed('sistema', 'Replay nativo 4 telas (.mp4) salvo sem recodificação na aba Replays.');
+          }
+        })
+        .catch(() => {});
+    }
+
     const recordedResult = hasActiveRecorder() ? await stopAutoRecorderAndGetBlobs() : null;
     if (recordedResult && recordedResult.tracks.length > 0) {
       queueReplayUpload(pending.op, recordedResult.tracks, recordedResult.screenCount);
@@ -2078,6 +2328,7 @@ export function AoVivoView({
     },
     [finalizePendingPostTrade, onUpdateOperation, pushFeed]
   );
+  handlePostTradeTraderReplyRef.current = handlePostTradeTraderReply;
 
   const toggleManualRecording = useCallback(async () => {
     if (hasActiveRecorder()) {
@@ -2169,15 +2420,14 @@ export function AoVivoView({
         });
         syncAllRecorderAudio();
         void refreshMicDevices();
-        if (desktopMode && !sessionActiveRef.current) {
-          preloadLocalSpeechWorker((prog) => setLocalSttState(prog));
-        }
+        // Never eagerly preload ~150MB local Whisper WASM while online: cloud B3 VAD transcription
+        // handles speech in ~2s with 0% local RAM/CPU, loading Whisper lazily only if offline.
         const activeLabel = stream.getAudioTracks()[0]?.label;
         pushFeed(
           'sistema',
           activeLabel
-            ? `Microfone conectado (${activeLabel}) — áudio no replay e transcrição local (0 tokens).`
-            : 'Microfone conectado — áudio no replay e transcrição local (0 tokens).'
+            ? `Microfone conectado (${activeLabel}) — voz contínua ativa (transcrição em ~2s).`
+            : 'Microfone conectado — voz contínua ativa (transcrição em ~2s).'
         );
         return true;
       } catch (err) {
@@ -4242,10 +4492,29 @@ export function AoVivoView({
 
     const recordedResult = hasActiveRecorder() ? await stopAutoRecorderAndGetBlobs() : null;
     const audioBlob = voiceRecEntry ? await stopAudioOnlyRecorder(voiceRecEntry) : null;
+    const nativePinKey = nativeVideoPinKeyRef.current;
+    if (nativePinKey) {
+      nativeVideoPinKeyRef.current = null;
+      setRecordingNow(false);
+    }
 
     const createdOp = bundleCreatedOpMapRef.current.get(pending.bundleId);
     if (createdOp) {
       bundleCreatedOpMapRef.current.delete(pending.bundleId);
+      if (nativePinKey) {
+        const mp4Name = buildReplayFileName(createdOp).replace(/\.webm$/i, '_MOSAIC.mp4');
+        void fetch(DEFAULT_NATIVE_VIDEO_FLUSH_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            tradeKey: nativePinKey,
+            workspaceId: workspaceRef.current.id,
+            opId: createdOp.id,
+            fileName: mp4Name,
+            flushMs: Date.now(),
+          }),
+        }).catch(() => {});
+      }
       if (recordedResult && recordedResult.tracks.length > 0) {
         queueReplayUpload(createdOp, recordedResult.tracks, recordedResult.screenCount);
       }
@@ -4260,12 +4529,13 @@ export function AoVivoView({
       return;
     }
 
-    if ((recordedResult && recordedResult.tracks.length > 0) || audioBlob || preEntryBlob) {
+    if ((recordedResult && recordedResult.tracks.length > 0) || audioBlob || preEntryBlob || nativePinKey) {
       bundleRecordingsMapRef.current.set(pending.bundleId, {
         tracks: recordedResult?.tracks ?? [],
         screenCount: recordedResult?.screenCount ?? 0,
         audioBlob,
         preEntryBlob,
+        nativeVideoPinKey: nativePinKey,
       });
     }
   }, [
@@ -4589,6 +4859,20 @@ export function AoVivoView({
               const savedRec = bundleRecordingsMapRef.current.get(bundleId);
               if (savedRec) {
                 bundleRecordingsMapRef.current.delete(bundleId);
+                if (savedRec.nativeVideoPinKey) {
+                  const mp4Name = buildReplayFileName(created).replace(/\.webm$/i, '_MOSAIC.mp4');
+                  void fetch(DEFAULT_NATIVE_VIDEO_FLUSH_URL, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      tradeKey: savedRec.nativeVideoPinKey,
+                      workspaceId: workspaceRef.current.id,
+                      opId: created.id,
+                      fileName: mp4Name,
+                      flushMs: Date.now(),
+                    }),
+                  }).catch(() => {});
+                }
                 if (savedRec.tracks.length > 0) {
                   queueReplayUpload(created, savedRec.tracks, savedRec.screenCount);
                 }
@@ -4645,7 +4929,13 @@ export function AoVivoView({
 
     if (!canUseBundleMode) {
       setBundleModeActive(false);
-      setBundleEngineError(null);
+      if (desktopMode && sessionActive && aiEnabled && !bridgeReachable) {
+        setBundleEngineError((prev) => prev || 'Conector nativo offline na porta 8765');
+      } else if (desktopMode && sessionActive && aiEnabled && !boletaCalib.hasQtd) {
+        setBundleEngineError('Calibre a máscara Qtd Conta para ativar 90 Hz');
+      } else {
+        setBundleEngineError(null);
+      }
       bundleModeActiveRef.current = false;
       bundleInPositionRef.current = false;
       bundleActiveIdRef.current = null;
@@ -6847,14 +7137,23 @@ export function AoVivoView({
                     )}
                   </>
                 )}
+                {nativeVideoStatus?.running && (
+                  <span
+                    data-testid="native-video-badge"
+                    title={`Buffer circular em RAM: ${nativeVideoStatus.ringBufferedSec}s (${Math.round(nativeVideoStatus.ringRamKb / 1024)} MB) · Boleta: ${nativeVideoStatus.boletaBackend}`}
+                    className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-700 dark:text-sky-300 shrink-0"
+                  >
+                    {formatNativeVideoBadge(nativeVideoStatus)}
+                  </span>
+                )}
                 {recordingNow && (
                   <span className="text-[10px] font-bold uppercase tracking-wider text-rose-500 animate-pulse shrink-0">
                     ● {postTradeTailActive ? 'Pós-trade (+10s)' : 'Gravando'}
                   </span>
                 )}
-                {!recordingNow && preRollReady && (
+                {!recordingNow && (nativeVideoStatus?.running || preRollReady) && (
                   <span className="text-[10px] font-mono font-semibold text-emerald-600 dark:text-emerald-400 shrink-0">
-                    · Pré-roll 20s
+                    · Pré-roll {nativeVideoStatus?.running ? `${Math.round(nativeVideoStatus.ringBufferedSec || 30)}s RAM` : '20s'}
                   </span>
                 )}
                 {liveResDia != null && (
@@ -7293,16 +7592,27 @@ export function AoVivoView({
               >
                 {micStreamActive && !micMuted ? 'Silenciar' : 'Ligar mic'}
               </button>
-              <span className="text-[10px] text-slate-500 hidden sm:inline">
-                {localSttState?.status === 'loading_model'
-                  ? `Whisper ${localSttState.progressPct ?? 0}%`
-                  : localSttState?.status === 'transcribing'
-                    ? 'Transcrevendo (0 tokens)...'
-                    : micStreamActive && !micMuted
-                      ? desktopMode
-                        ? 'Gravando voz local (transcreve ao zerar)'
-                        : 'Sinal ao vivo (0 tokens)'
-                      : 'Ative para captar voz'}
+              <span
+                data-testid="live-voice-phase-label"
+                className={`text-[10px] hidden sm:inline font-medium ${
+                  liveVoicePhase === 'listening'
+                    ? 'text-emerald-600 dark:text-emerald-400 animate-pulse'
+                    : liveVoicePhase === 'transcribing' || localSttState?.status === 'transcribing'
+                      ? 'text-sky-600 dark:text-sky-400 animate-pulse'
+                      : 'text-slate-500'
+                }`}
+              >
+                {liveVoicePhase === 'listening'
+                  ? 'Ouvindo...'
+                  : liveVoicePhase === 'transcribing' || localSttState?.status === 'transcribing'
+                    ? 'Transcrevendo...'
+                    : localSttState?.status === 'loading_model'
+                      ? `Whisper offline ${localSttState.progressPct ?? 0}%`
+                      : micStreamActive && !micMuted
+                        ? desktopMode
+                          ? 'Voz contínua ativa (~2s após pausa)'
+                          : 'Sinal ao vivo'
+                        : 'Ative para captar voz'}
               </span>
             </div>
 

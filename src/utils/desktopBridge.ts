@@ -1,4 +1,5 @@
 import type { SensorSlotConfig } from '../types/diario.ts';
+import type { MosaicVideoLayout } from './mosaicPlayer.ts';
 
 export interface DesktopDisplayBounds {
   x: number;
@@ -31,6 +32,7 @@ export interface DesktopReplayFileRecord {
   resolution?: string;
   fps?: number;
   replayUrl: string;
+  mosaicLayout?: MosaicVideoLayout | null;
 }
 
 export interface DesktopSaveReplayInput {

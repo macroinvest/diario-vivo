@@ -14,6 +14,10 @@ extraResources:
     to: connector
     filter:
       - "**/*"
+  - from: web-dist
+    to: web-dist
+    filter:
+      - "**/*"
 forceCodeSigning: false
 win:
   target:

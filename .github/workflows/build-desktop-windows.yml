@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       app_version:
-        description: 'Versão do instalador (ex: 1.0.0, 1.0.1 — deixe vazio para usar a do package.json)'
+        description: 'Versão do instalador (ex: 2.0.0 — deixe vazio para usar a do package.json)'
         required: false
-        default: '1.0.14'
+        default: '2.0.0'
         type: string
       publish_release:
         description: 'Publicar Release no GitHub para ativar Auto-Update?'
@@ -38,6 +38,11 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Setup .NET 8 SDK (for NativeAOT Windows Engine)
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
       - name: Sync desktop version from git tag or manual input
         env:
           MANUAL_VER: ${{ inputs.app_version }}
@@ -52,22 +57,26 @@ jobs:
             Write-Host "Versão definida manualmente para v$($env:MANUAL_VER)"
           }
 
-      - name: Setup Python 3.12 (for Native Windows Connector)
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Build Native Windows Connector (diario-vivo-connector.exe)
+      - name: Build Bundled Web Frontend (desktop/web-dist)
         working-directory: .
         shell: pwsh
         run: |
-          node --experimental-strip-types desktop/scripts/export-connector.mjs
-          python -m pip install --upgrade pip --no-cache-dir
-          python -m pip install --no-cache-dir comtypes pyinstaller
-          New-Item -ItemType Directory -Force -Path desktop/connector-bin | Out-Null
-          python -m PyInstaller --onedir --noconsole --clean --name diario-vivo-connector --distpath desktop/connector-bin --workpath desktop/connector-build --specpath desktop/connector-build --hidden-import comtypes --hidden-import comtypes.client --hidden-import comtypes.automation --hidden-import comtypes.server --hidden-import comtypes.server.localserver desktop/connector/diario_vivo_connector.py
+          npm install --no-audit --no-fund
+          npm run build
+          if (Test-Path "desktop/web-dist") { Remove-Item -Recurse -Force "desktop/web-dist" }
+          Copy-Item -Recurse -Force "dist" "desktop/web-dist"
+          if (-not (Test-Path "desktop/web-dist/index.html")) {
+            throw "Falha ao empacotar frontend local em desktop/web-dist"
+          }
+
+      - name: Build Native Windows Engine (.NET 8 NativeAOT — ~5 MB, Zero GPL, Zero Python)
+        working-directory: .
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path desktop/connector-bin/diario-vivo-connector | Out-Null
+          dotnet publish desktop/native-engine/DiarioVivoEngine.csproj -c Release -r win-x64 -o desktop/connector-bin/diario-vivo-connector
           if (-not (Test-Path "desktop/connector-bin/diario-vivo-connector/diario-vivo-connector.exe")) {
-            throw "Falha ao compilar diario-vivo-connector.exe"
+            throw "Falha ao compilar diario-vivo-connector.exe (NativeAOT)"
           }
           Get-Item "desktop/connector-bin/diario-vivo-connector/diario-vivo-connector.exe" | Select-Object Name, Length
 

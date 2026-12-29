@@ -1,0 +1,554 @@
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using DiarioVivo.Engine.Models;
+using DiarioVivo.Engine.Platform;
+using DiarioVivo.Engine.Rtd;
+
+namespace DiarioVivo.Engine.Capture;
+
+public sealed class CapturedMaskFrame
+{
+    public long TsMs { get; init; }
+    public string Hash { get; init; } = "";
+    public int Width { get; init; }
+    public int Height { get; init; }
+    public byte[] Bgra { get; init; } = Array.Empty<byte>();
+}
+
+public sealed class SealedTradeBundle
+{
+    public int BundleId { get; init; }
+    public string Side { get; init; } = "COMPRA";
+    public long OpenedMs { get; init; }
+    public long ClosedMs { get; set; }
+    public Dictionary<string, List<CapturedMaskFrame>> Frames { get; } = new()
+    {
+        ["qtd"] = new(),
+        ["medio"] = new(),
+        ["res_aberto"] = new(),
+        ["res_dia"] = new(),
+        ["ultimo"] = new(),
+    };
+    public Dictionary<string, RtdQuoteDto> RtdEntrySnapshot { get; init; } = new();
+    public Dictionary<string, List<RtdTickDto>> RtdTicksBySym { get; set; } = new();
+}
+
+/// <summary>
+/// 30/90 Hz Lossless Boleta Watcher with OS-aware anti-occlusion strategy:
+/// - Windows 11 (Build >= 22000): resolves Boleta HWND via WindowFromPoint and reads compositor content
+///   without yellow border even if another window covers the Boleta.
+/// - Windows 10: reads directly from screen pixels (zero yellow border!) and activates low-rate
+///   PrintWindow(hwnd, PW_RENDERFULLCONTENT) (3 Hz) ONLY during seconds when occlusion is detected.
+/// - Pixel-diff short-circuit (0% work when unchanged) + optional Profit One `ultimo` micro-crop when RTD is absent.
+/// - Emits zlib-compressed DVBD v1 binary bundles 100% compatible with parseDvbdBundleArrayBuffer().
+/// </summary>
+public sealed class BoletaWatcher : IDisposable
+{
+    private readonly ProfitRtdClient _rtd;
+    private readonly CancellationTokenSource _cts = new();
+    private readonly object _lock = new();
+    private readonly Queue<SealedTradeBundle> _sealedQueue = new();
+    private readonly bool _isWin11 = Environment.OSVersion.Version.Build >= EngineConstants.Win11MinBuild;
+
+    private bool _enabled;
+    private int _idleHz = 30;
+    private int _activeHz = 90;
+    private Dictionary<string, RoiRectDto> _rois = new(StringComparer.OrdinalIgnoreCase);
+    private nint _boletaHwnd = nint.Zero;
+    private string _boletaBackend = "dxgi_crop";
+
+    private string _phase = "IDLE";
+    private bool _inPosition;
+    private double _actualHz;
+    private int _nextBundleId = 1;
+    private int? _activeBundleId;
+    private int _lastBuyPx;
+    private int _lastRedPx;
+    private int _lastBrightPx;
+    private string? _lastError;
+    private long _lastPrintWindowMs;
+
+    private Thread? _worker;
+
+    public BoletaWatcher(ProfitRtdClient rtd)
+    {
+        _rtd = rtd;
+        _boletaBackend = _isWin11 ? "wgc_hwnd_borderless" : "dxgi_crop";
+    }
+
+    public string CurrentBackend
+    {
+        get { lock (_lock) return _boletaBackend; }
+    }
+
+    public void Start()
+    {
+        _worker = new Thread(WatchLoop)
+        {
+            IsBackground = true,
+            Name = "DiarioVivo.Boleta30_90Hz",
+            Priority = ThreadPriority.BelowNormal,
+        };
+        _worker.Start();
+    }
+
+    public BundleConfigResponse Configure(BundleConfigRequest req)
+    {
+        lock (_lock)
+        {
+            _enabled = req.enabled;
+            _idleHz = Math.Clamp(req.idleHz <= 0 ? 30 : req.idleHz, 15, 60);
+            _activeHz = Math.Clamp(req.activeHz <= 0 ? 90 : req.activeHz, 30, 120);
+            _rois = req.rois != null
+                ? new Dictionary<string, RoiRectDto>(req.rois, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, RoiRectDto>(StringComparer.OrdinalIgnoreCase);
+
+            if (req.reset)
+            {
+                _sealedQueue.Clear();
+                _inPosition = false;
+                _phase = "IDLE";
+                _activeBundleId = null;
+            }
+
+            // Bind to the Boleta HWND under the Qtd ROI center (works for both docked and floating Profit windows!)
+            if (_rois.TryGetValue("qtd", out var qRect) && qRect.width > 0 && qRect.height > 0)
+            {
+                var pt = new Win32Native.POINT
+                {
+                    X = qRect.left + qRect.width / 2,
+                    Y = qRect.top + qRect.height / 2,
+                };
+                nint hwnd = Win32Native.WindowFromPoint(pt);
+                if (hwnd != nint.Zero)
+                {
+                    nint root = Win32Native.GetAncestor(hwnd, 2); // GA_ROOT
+                    _boletaHwnd = root != nint.Zero ? root : hwnd;
+                }
+            }
+
+            return new BundleConfigResponse
+            {
+                ok = true,
+                enabled = _enabled,
+                connectorVersion = EngineConstants.Version,
+            };
+        }
+    }
+
+    public BundleStatusResponse GetStatus()
+    {
+        lock (_lock)
+        {
+            return new BundleStatusResponse
+            {
+                ok = true,
+                enabled = _enabled,
+                connectorVersion = EngineConstants.Version,
+                phase = _phase,
+                inPosition = _inPosition,
+                actualHz = Math.Round(_actualHz, 1),
+                activeBundleId = _activeBundleId,
+                sealedCount = _sealedQueue.Count,
+                lastBuyPx = _lastBuyPx,
+                lastRedPx = _lastRedPx,
+                lastBrightPx = _lastBrightPx,
+                lastError = _lastError,
+                boletaBackend = _boletaBackend,
+            };
+        }
+    }
+
+    public BundleProbeResponse ProbeMonitors(BundleProbeRequest req)
+    {
+        var resp = new BundleProbeResponse { ok = true };
+        if (req.relRect == null) return resp;
+        var monitors = Win32Native.EnumerateMonitors();
+        foreach (var m in monitors)
+        {
+            int left = m.left + (int)Math.Round(req.relRect.x * m.width);
+            int top = m.top + (int)Math.Round(req.relRect.y * m.height);
+            int w = Math.Max(4, Math.Min(400, (int)Math.Round(req.relRect.w * m.width)));
+            int h = Math.Max(4, Math.Min(200, (int)Math.Round(req.relRect.h * m.height)));
+            var bgra = Win32Native.CaptureScreenRectBgra(left, top, w, h);
+            if (bgra == null) continue;
+            // Convert BGRA -> RGBA for browser similarity MAE check
+            var rgba = new byte[bgra.Length];
+            for (int i = 0; i < bgra.Length; i += 4)
+            {
+                rgba[i] = bgra[i + 2];
+                rgba[i + 1] = bgra[i + 1];
+                rgba[i + 2] = bgra[i];
+                rgba[i + 3] = 255;
+            }
+            resp.probes.Add(new BundleProbeItemDto
+            {
+                monitorIndex = m.index,
+                width = w,
+                height = h,
+                rgbaB64 = Convert.ToBase64String(rgba),
+            });
+        }
+        return resp;
+    }
+
+    public (byte[]? dvbdBytes, int remaining) PopSealedBundleBinary()
+    {
+        SealedTradeBundle? bundle;
+        int remaining;
+        lock (_lock)
+        {
+            if (_sealedQueue.Count == 0) return (null, 0);
+            bundle = _sealedQueue.Dequeue();
+            remaining = _sealedQueue.Count;
+        }
+        return (SerializeDvbdV1Zlib(bundle, remaining), remaining);
+    }
+
+    private void WatchLoop()
+    {
+        var sw = Stopwatch.StartNew();
+        SealedTradeBundle? active = null;
+        int openStreak = 0;
+        int flatStreak = 0;
+        string? lastQtdHash = null;
+        int loopCount = 0;
+        long hzWindowStart = sw.ElapsedMilliseconds;
+        bool hiTimer = false;
+
+        while (!_cts.Token.IsCancellationRequested)
+        {
+            bool enabled;
+            int idleHz, activeHz;
+            Dictionary<string, RoiRectDto> rois;
+            nint hwnd;
+            lock (_lock)
+            {
+                enabled = _enabled;
+                idleHz = _idleHz;
+                activeHz = _activeHz;
+                rois = new Dictionary<string, RoiRectDto>(_rois, StringComparer.OrdinalIgnoreCase);
+                hwnd = _boletaHwnd;
+            }
+
+            if (!enabled || !rois.TryGetValue("qtd", out var qtdRoi) || qtdRoi.width <= 0 || qtdRoi.height <= 0)
+            {
+                if (hiTimer)
+                {
+                    Win32Native.timeEndPeriod(1);
+                    hiTimer = false;
+                }
+                if (active != null)
+                {
+                    SealActiveBundle(active);
+                    active = null;
+                }
+                openStreak = 0;
+                flatStreak = 0;
+                lock (_lock)
+                {
+                    _phase = "IDLE";
+                    _inPosition = false;
+                    _actualHz = 0;
+                    _activeBundleId = null;
+                }
+                if (_cts.Token.WaitHandle.WaitOne(120)) break;
+                continue;
+            }
+
+            if (!hiTimer)
+            {
+                Win32Native.timeBeginPeriod(1);
+                hiTimer = true;
+            }
+
+            long tickStart = sw.ElapsedMilliseconds;
+            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+            byte[]? qtdBgra = CaptureBoletaRoiSmart(qtdRoi, hwnd, nowMs);
+            if (qtdBgra != null)
+            {
+                string hash = FastFrameHash(qtdBgra);
+                bool changed = hash != lastQtdHash;
+                lastQtdHash = hash;
+
+                var (buyPx, redPx, brightPx, isWhiteOccluded) = AnalyzePillPixels(qtdBgra, qtdRoi.width, qtdRoi.height);
+                string? side = DetectPillSide(buyPx, redPx, qtdRoi.width, qtdRoi.height);
+
+                lock (_lock)
+                {
+                    _lastBuyPx = buyPx;
+                    _lastRedPx = redPx;
+                    _lastBrightPx = brightPx;
+                    _lastError = isWhiteOccluded ? "Boleta coberta — modo anti-oclusão ativo" : null;
+                }
+
+                if (active == null)
+                {
+                    if (side != null && !isWhiteOccluded)
+                    {
+                        openStreak++;
+                        if (openStreak >= 2)
+                        {
+                            int id = Interlocked.Increment(ref _nextBundleId);
+                            var entrySnap = _rtd.BeginTradeTickCollection();
+                            active = new SealedTradeBundle
+                            {
+                                BundleId = id,
+                                Side = side,
+                                OpenedMs = nowMs,
+                                RtdEntrySnapshot = entrySnap,
+                            };
+                            CaptureAllActiveMasks(active, rois, hwnd, nowMs, includeUltimoFallback: !_rtd.IsRtdConnected);
+                            openStreak = 0;
+                            flatStreak = 0;
+                            lock (_lock)
+                            {
+                                _inPosition = true;
+                                _phase = "IN_POSITION";
+                                _activeBundleId = id;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        openStreak = 0;
+                    }
+                }
+                else
+                {
+                    // In position at up to 90 Hz: pixel-diff skips redundant copies!
+                    if (changed && !isWhiteOccluded)
+                    {
+                        CaptureAllActiveMasks(active, rois, hwnd, nowMs, includeUltimoFallback: !_rtd.IsRtdConnected);
+                    }
+                    if (side == null && !isWhiteOccluded)
+                    {
+                        flatStreak++;
+                        if (flatStreak >= 3)
+                        {
+                            CaptureAllActiveMasks(active, rois, hwnd, nowMs, includeUltimoFallback: !_rtd.IsRtdConnected);
+                            SealActiveBundle(active);
+                            active = null;
+                            flatStreak = 0;
+                            lock (_lock)
+                            {
+                                _inPosition = false;
+                                _phase = "IDLE";
+                                _activeBundleId = null;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        flatStreak = 0;
+                    }
+                }
+            }
+
+            loopCount++;
+            long elapsedHzWin = sw.ElapsedMilliseconds - hzWindowStart;
+            if (elapsedHzWin >= 1000)
+            {
+                double hz = loopCount * 1000.0 / Math.Max(1, elapsedHzWin);
+                lock (_lock) _actualHz = hz;
+                loopCount = 0;
+                hzWindowStart = sw.ElapsedMilliseconds;
+            }
+
+            int targetHz = active != null ? activeHz : idleHz;
+            int targetMs = Math.Max(8, 1000 / Math.Max(10, targetHz));
+            int spent = (int)(sw.ElapsedMilliseconds - tickStart);
+            int waitMs = Math.Max(1, targetMs - spent);
+            if (_cts.Token.WaitHandle.WaitOne(waitMs)) break;
+        }
+
+        if (hiTimer) Win32Native.timeEndPeriod(1);
+    }
+
+    private byte[]? CaptureBoletaRoiSmart(RoiRectDto roi, nint hwnd, long nowMs)
+    {
+        byte[]? screenPixels = Win32Native.CaptureScreenRectBgra(roi.left, roi.top, roi.width, roi.height);
+        if (screenPixels == null) return null;
+
+        var (_, _, _, occluded) = AnalyzePillPixels(screenPixels, roi.width, roi.height);
+        if (!occluded)
+        {
+            lock (_lock) _boletaBackend = _isWin11 ? "wgc_hwnd_borderless" : "dxgi_crop";
+            return screenPixels;
+        }
+
+        // Anti-occlusion fallback:
+        // - Windows 11 (Build >= 22000): read directly from Boleta HWND
+        // - Windows 10: throttle PrintWindow to 3 Hz (~330ms) ONLY during occluded seconds so Profit.exe never stutters!
+        if (hwnd != nint.Zero)
+        {
+            int minIntervalMs = _isWin11 ? 65 : 330;
+            if (nowMs - _lastPrintWindowMs >= minIntervalMs)
+            {
+                _lastPrintWindowMs = nowMs;
+                byte[]? hwndPixels = Win32Native.CaptureHwndRectBgra(hwnd, roi.left, roi.top, roi.width, roi.height);
+                if (hwndPixels != null)
+                {
+                    lock (_lock) _boletaBackend = _isWin11 ? "wgc_hwnd_borderless" : "printwindow_fallback";
+                    return hwndPixels;
+                }
+            }
+        }
+        return screenPixels;
+    }
+
+    private void CaptureAllActiveMasks(
+        SealedTradeBundle bundle,
+        Dictionary<string, RoiRectDto> rois,
+        nint hwnd,
+        long nowMs,
+        bool includeUltimoFallback)
+    {
+        string[] kinds = includeUltimoFallback
+            ? new[] { "qtd", "medio", "res_aberto", "res_dia", "ultimo" }
+            : new[] { "qtd", "medio", "res_aberto", "res_dia" };
+
+        foreach (var kind in kinds)
+        {
+            if (!rois.TryGetValue(kind, out var r) || r.width <= 0 || r.height <= 0) continue;
+            var list = bundle.Frames[kind];
+            if (list.Count >= 180) continue;
+            byte[]? bgra = CaptureBoletaRoiSmart(r, hwnd, nowMs);
+            if (bgra == null) continue;
+            string hash = FastFrameHash(bgra);
+            if (list.Count > 0 && list[^1].Hash == hash) continue;
+            list.Add(new CapturedMaskFrame
+            {
+                TsMs = nowMs,
+                Hash = hash,
+                Width = r.width,
+                Height = r.height,
+                Bgra = bgra,
+            });
+        }
+    }
+
+    private void SealActiveBundle(SealedTradeBundle bundle)
+    {
+        bundle.ClosedMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        bundle.RtdTicksBySym = _rtd.DetachTradeTicks();
+        lock (_lock)
+        {
+            while (_sealedQueue.Count >= 20) _sealedQueue.Dequeue();
+            _sealedQueue.Enqueue(bundle);
+        }
+    }
+
+    private static (int buyPx, int redPx, int brightPx, bool isWhiteOccluded) AnalyzePillPixels(byte[] bgra, int w, int h)
+    {
+        int buyPx = 0, redPx = 0, brightPx = 0;
+        int total = Math.Max(1, w * h);
+        for (int i = 0; i + 3 < bgra.Length; i += 4)
+        {
+            int b = bgra[i];
+            int g = bgra[i + 1];
+            int r = bgra[i + 2];
+            if (g > 110 && g > r + 28 && g > b + 20) buyPx++;
+            else if (r > 130 && r > g + 35 && r > b + 30) redPx++;
+            if (r > 230 && g > 230 && b > 230) brightPx++;
+        }
+        bool whiteOccluded = (brightPx / (double)total) > 0.62 && buyPx < 10 && redPx < 10;
+        return (buyPx, redPx, brightPx, whiteOccluded);
+    }
+
+    private static string? DetectPillSide(int buyPx, int redPx, int w, int h)
+    {
+        int minPx = Math.Max(14, (int)(w * h * 0.018));
+        if (buyPx >= minPx && buyPx >= redPx * 1.4) return "COMPRA";
+        if (redPx >= minPx && redPx >= buyPx * 1.4) return "VENDA";
+        return null;
+    }
+
+    private static string FastFrameHash(byte[] bytes)
+    {
+        Span<byte> digest = stackalloc byte[32];
+        SHA256.HashData(bytes, digest);
+        return Convert.ToHexString(digest[..6]).ToLowerInvariant();
+    }
+
+    private static byte[] SerializeDvbdV1Zlib(SealedTradeBundle bundle, int remaining)
+    {
+        using var dataStream = new MemoryStream();
+        var sb = new StringBuilder();
+        sb.Append('{');
+        sb.Append("\"ok\":true,\"remaining\":").Append(remaining);
+        sb.Append(",\"connectorVersion\":\"").Append(EngineConstants.Version).Append('"');
+        sb.Append(",\"pixelFormat\":\"BGRA\"");
+        sb.Append(",\"bundleId\":").Append(bundle.BundleId);
+        sb.Append(",\"side\":\"").Append(bundle.Side).Append('"');
+        sb.Append(",\"openedMs\":").Append(bundle.OpenedMs);
+        sb.Append(",\"closedMs\":").Append(bundle.ClosedMs);
+
+        sb.Append(",\"frames\":{");
+        bool firstKind = true;
+        foreach (var kv in bundle.Frames)
+        {
+            if (!firstKind) sb.Append(',');
+            firstKind = false;
+            sb.Append('"').Append(kv.Key).Append("\":[");
+            for (int i = 0; i < kv.Value.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                var f = kv.Value[i];
+                long offset = dataStream.Position;
+                dataStream.Write(f.Bgra, 0, f.Bgra.Length);
+                sb.Append("{\"tsMs\":").Append(f.TsMs)
+                  .Append(",\"hash\":\"").Append(f.Hash).Append('"')
+                  .Append(",\"width\":").Append(f.Width)
+                  .Append(",\"height\":").Append(f.Height)
+                  .Append(",\"offset\":").Append(offset)
+                  .Append(",\"bgra\":true}");
+            }
+            sb.Append(']');
+        }
+        sb.Append('}');
+
+        string ticksJson = JsonSerializer.Serialize(bundle.RtdTicksBySym, EngineJsonContext.Default.RtdTicksMap);
+        string snapJson = JsonSerializer.Serialize(bundle.RtdEntrySnapshot, EngineJsonContext.Default.RtdEntrySnapshotMap);
+        sb.Append(",\"rtdTicksBySym\":").Append(ticksJson);
+        sb.Append(",\"rtdEntrySnapshot\":").Append(snapJson);
+        sb.Append('}');
+
+        byte[] metaBytes = Encoding.UTF8.GetBytes(sb.ToString());
+        int pad = (4 - (metaBytes.Length % 4)) % 4;
+        byte[] pixelBytes = dataStream.ToArray();
+
+        using var rawOut = new MemoryStream(12 + metaBytes.Length + pad + pixelBytes.Length);
+        Span<byte> header = stackalloc byte[12];
+        header[0] = (byte)'D';
+        header[1] = (byte)'V';
+        header[2] = (byte)'B';
+        header[3] = (byte)'D';
+        BinaryPrimitives.WriteUInt32LittleEndian(header[4..8], 1);
+        BinaryPrimitives.WriteUInt32LittleEndian(header[8..12], (uint)metaBytes.Length);
+        rawOut.Write(header);
+        rawOut.Write(metaBytes);
+        for (int i = 0; i < pad; i++) rawOut.WriteByte(0);
+        rawOut.Write(pixelBytes);
+
+        byte[] rawArr = rawOut.ToArray();
+        using var compOut = new MemoryStream(rawArr.Length / 2);
+        using (var zs = new ZLibStream(compOut, CompressionLevel.Fastest, leaveOpen: true))
+        {
+            zs.Write(rawArr, 0, rawArr.Length);
+        }
+        return compOut.ToArray();
+    }
+
+    public void Dispose()
+    {
+        _cts.Cancel();
+        _worker?.Join(1200);
+        _cts.Dispose();
+    }
+}

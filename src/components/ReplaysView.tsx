@@ -56,6 +56,13 @@ import {
   isDesktopApp,
   type DesktopReplayFileRecord,
 } from '../utils/desktopBridge.ts';
+import {
+  buildDefaultMosaicLayout,
+  computeQuadrantZoomTransform,
+  inferReplayMosaicLayout,
+  type MosaicVideoLayout,
+  type MosaicZoomTarget,
+} from '../utils/mosaicPlayer.ts';
 
 function toggleInList(list: string[] | undefined, value: string): string[] {
   const arr = list ?? [];
@@ -120,6 +127,8 @@ export function ReplaysView({
   const [speed, setSpeed] = useState(1);
   const [curTime, setCurTime] = useState(0);
   const [duration, setDuration] = useState(0);
+  const [mosaicZoom, setMosaicZoom] = useState<MosaicZoomTarget>('ALL');
+  const [detectedVideoDims, setDetectedVideoDims] = useState<{ w: number; h: number } | null>(null);
 
   // Ficha & note state
   const [fichaDraft, setFichaDraft] = useState<FichaTecnica>({});
@@ -318,6 +327,8 @@ export function ReplaysView({
     setPlaying(false);
     setCurTime(0);
     setDuration(0);
+    setMosaicZoom('ALL');
+    setDetectedVideoDims(null);
     setPreviewKeyframe(null);
     setSavedVideos([]);
     let cancelled = false;
@@ -344,6 +355,40 @@ export function ReplaysView({
   const embedSrc = !isMultiSaved && !localObjectUrl && !usingDesktopReplays && parsedCloud.embedUrl ? parsedCloud.embedUrl : null;
   const hasNativeControls = Boolean(isMultiSaved ? slotUrls.length > 0 : nativeVideoSrc);
   const hasAnyVideo = Boolean(hasNativeControls || embedSrc);
+  const activeMosaicLayout = useMemo<MosaicVideoLayout | null>(() => {
+    if (isMultiSaved || !nativeVideoSrc) return null;
+    const explicit = primaryDesktop?.mosaicLayout ?? null;
+    const inferred = inferReplayMosaicLayout({
+      explicitLayout: explicit,
+      fileName: activeManualFile?.name ?? primaryDesktop?.fileName ?? primarySaved?.fileName ?? activeFolderMatch?.name ?? null,
+      resolution:
+        primaryDesktop?.resolution ??
+        primarySaved?.resolution ??
+        (detectedVideoDims ? `${detectedVideoDims.w}x${detectedVideoDims.h}` : null),
+      screenCount: primarySaved?.screenCount ?? null,
+    });
+    if (inferred) return inferred;
+    if (detectedVideoDims && detectedVideoDims.w >= 2400 && detectedVideoDims.h >= 1300) {
+      return buildDefaultMosaicLayout(4);
+    }
+    return null;
+  }, [
+    activeFolderMatch?.name,
+    activeManualFile?.name,
+    detectedVideoDims,
+    isMultiSaved,
+    nativeVideoSrc,
+    primaryDesktop?.fileName,
+    primaryDesktop?.mosaicLayout,
+    primaryDesktop?.resolution,
+    primarySaved?.fileName,
+    primarySaved?.resolution,
+    primarySaved?.screenCount,
+  ]);
+  const mosaicTransform = useMemo(
+    () => computeQuadrantZoomTransform(activeMosaicLayout, mosaicZoom),
+    [activeMosaicLayout, mosaicZoom]
+  );
   const totalSavedMb = savedVideos.length
     ? (savedVideos.reduce((acc, v) => acc + v.sizeBytes, 0) / (1024 * 1024)).toFixed(1)
     : usingDesktopReplays
@@ -822,53 +867,108 @@ export function ReplaysView({
               })}
             </div>
           ) : nativeVideoSrc ? (
-            <div className="w-full relative group">
-              {primarySaved && !activeManualFile && (
-                <div className="absolute top-2 right-2 z-10 flex items-center gap-1 rounded-md bg-slate-950/80 border border-slate-700 px-1.5 py-1">
-                  <button
-                    type="button"
-                    onClick={() => requestVideoFullscreen(videoRef.current)}
-                    className="rounded p-1 text-slate-200 hover:bg-slate-800"
-                    title="Tela cheia"
-                    aria-label="Tela cheia"
-                  >
-                    <Maximize2 className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => openVideoInNewWindow(primarySaved, nativeVideoSrc)}
-                    className="rounded p-1 text-slate-200 hover:bg-slate-800"
-                    title="Abrir em nova janela"
-                    aria-label="Abrir em nova janela"
-                  >
-                    <ExternalLink className="w-3.5 h-3.5" />
-                  </button>
+            <div className="w-full relative group space-y-2">
+              {activeMosaicLayout && activeMosaicLayout.quadrants.length > 1 && (
+                <div
+                  data-testid="mosaic-zoom-bar"
+                  className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-slate-800 bg-slate-900/95 px-2.5 py-1.5"
+                >
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                    Mosaico {activeMosaicLayout.width}×{activeMosaicLayout.height}
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setMosaicZoom('ALL')}
+                      className={`rounded px-2 py-0.5 text-[11px] font-semibold transition ${
+                        mosaicZoom === 'ALL'
+                          ? 'bg-emerald-500 text-slate-950'
+                          : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                      }`}
+                    >
+                      Mosaico {activeMosaicLayout.quadrants.length} Telas
+                    </button>
+                    {activeMosaicLayout.quadrants.map((q) => (
+                      <button
+                        key={q.slot}
+                        type="button"
+                        onClick={() => setMosaicZoom(q.slot)}
+                        className={`rounded px-2 py-0.5 text-[11px] font-semibold transition ${
+                          mosaicZoom === q.slot
+                            ? 'bg-sky-500 text-slate-950'
+                            : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                        }`}
+                      >
+                        {q.label || `Tela ${q.slot}`}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               )}
-              <video
-                key={nativeVideoSrc}
-                ref={videoRef}
-                src={nativeVideoSrc}
-                controls
-                onPlay={() => setPlaying(true)}
-                onPause={() => setPlaying(false)}
-                onTimeUpdate={() => setCurTime(videoRef.current?.currentTime ?? 0)}
-                onLoadedMetadata={() => {
-                  const v = videoRef.current;
-                  if (v) {
-                    setDuration(Number.isFinite(v.duration) ? v.duration : 0);
-                    v.playbackRate = speed;
+              <div className="w-full relative overflow-hidden rounded-lg bg-black">
+                {(primarySaved || primaryDesktop) && !activeManualFile && (
+                  <div className="absolute top-2 right-2 z-10 flex items-center gap-1 rounded-md bg-slate-950/80 border border-slate-700 px-1.5 py-1">
+                    <button
+                      type="button"
+                      onClick={() => requestVideoFullscreen(videoRef.current)}
+                      className="rounded p-1 text-slate-200 hover:bg-slate-800"
+                      title="Tela cheia"
+                      aria-label="Tela cheia"
+                    >
+                      <Maximize2 className="w-3.5 h-3.5" />
+                    </button>
+                    {primarySaved && (
+                      <button
+                        type="button"
+                        onClick={() => openVideoInNewWindow(primarySaved, nativeVideoSrc)}
+                        className="rounded p-1 text-slate-200 hover:bg-slate-800"
+                        title="Abrir em nova janela"
+                        aria-label="Abrir em nova janela"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                )}
+                <video
+                  key={nativeVideoSrc}
+                  ref={videoRef}
+                  src={nativeVideoSrc}
+                  controls={mosaicZoom === 'ALL'}
+                  onClick={mosaicZoom !== 'ALL' ? togglePlay : undefined}
+                  onPlay={() => setPlaying(true)}
+                  onPause={() => setPlaying(false)}
+                  onTimeUpdate={() => setCurTime(videoRef.current?.currentTime ?? 0)}
+                  onLoadedMetadata={() => {
+                    const v = videoRef.current;
+                    if (v) {
+                      setDuration(Number.isFinite(v.duration) ? v.duration : 0);
+                      v.playbackRate = speed;
+                      if (v.videoWidth > 0 && v.videoHeight > 0) {
+                        setDetectedVideoDims({ w: v.videoWidth, h: v.videoHeight });
+                      }
+                    }
+                  }}
+                  onDurationChange={() => {
+                    const v = videoRef.current;
+                    if (v && Number.isFinite(v.duration)) {
+                      setDuration(v.duration);
+                    }
+                  }}
+                  onEnded={() => setPlaying(false)}
+                  style={
+                    mosaicZoom !== 'ALL'
+                      ? {
+                          transformOrigin: '0 0',
+                          transform: mosaicTransform.cssTransform,
+                        }
+                      : undefined
                   }
-                }}
-                onDurationChange={() => {
-                  const v = videoRef.current;
-                  if (v && Number.isFinite(v.duration)) {
-                    setDuration(v.duration);
-                  }
-                }}
-                onEnded={() => setPlaying(false)}
-                className="w-full max-h-[420px] rounded-lg bg-black"
-              />
+                  className={`w-full max-h-[420px] bg-black transition-transform duration-150 ${
+                    mosaicZoom !== 'ALL' ? 'cursor-pointer' : 'rounded-lg'
+                  }`}
+                />
+              </div>
             </div>
           ) : (
             <div className="text-center space-y-3 text-slate-400 max-w-sm px-2 py-4">
